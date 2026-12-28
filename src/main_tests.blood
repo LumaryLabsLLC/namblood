@@ -85,9 +85,9 @@ test "the window draws with and without a chain" {
     let empty = App { inputs: ["Interface"], outputs: ["Speakers"] }
     let _ = w.step_with(empty, mut sh, ui.OutlineText {}, draw)
     let loaded = App {
-        chain: [parse_block_info("kind=nam\nname=Test\narchitecture=LSTM\n"), BlockView { kind: "ir", name: "Cab", enabled: false }]
+        chain: [parse_block_info("kind=nam\nname=Test\narchitecture=LSTM\nuid=7\n"), BlockView { kind: "ir", name: "Cab", enabled: false, uid: 8 }, BlockView { kind: "ir", name: "Hall", long: true, uid: 9 }]
         sel: .Some(0)
-        t3k_presets: parse_preset_list("Fuzz\t/x.t3kpreset\n")
+        presets: parse_preset_list("Fuzz\t/x.nbpreset\n")
         running: true
         rig: Rig { source: 1, gate_db: -60.0 }
         lib: Library { tones: parse_records("T\t1\tTone\tme\tamp\tnam\t1\t5\t2\n").tones, signed_in: true, key: "t3k_pub_x" }
@@ -141,4 +141,187 @@ test "gear tags and labels" {
     assert gear_tag("pedal") == "PED"
     assert gear_tag("experimental") == "EXP"
     assert gear_label("cab") == "Cab IR"
+}
+
+test "search text and gear filters" {
+    assert trimmed("  fender twin \n") == "fender twin"
+    assert trimmed("   ") == ""
+    assert !list_needs_sign_in(LIB_TRENDING, "")
+    assert !list_needs_sign_in(LIB_TRENDING, "  ")
+    assert list_needs_sign_in(LIB_TRENDING, "plexi")
+    assert list_needs_sign_in(LIB_LATEST, "")
+    assert gear_filter_labels().len() == 8
+    assert gear_filter_id(0) == ""
+    assert gear_filter_id(1) == "amp-cab"
+    assert gear_filter_id(4) == "pedal"
+    assert gear_filter_id(6) == "space"
+    assert gear_filter_id(99) == ""
+}
+
+test "blocks get controls for what they are" {
+    assert block_role(BlockView { gear: "amp-cab" }) == "amp"
+    assert block_role(BlockView { gear_type: "pedal" }) == "drive"
+    assert block_role(BlockView { gear: "outboard" }) == "studio"
+    assert block_role(BlockView { kind: "ir" }) == "cab"
+    assert block_role(BlockView { kind: "ir", gear: "pedal", long: true }) == "space"
+    assert block_role(BlockView { kind: "ir", gear: "space" }) == "space"
+    assert role_controls("amp").len() == 6
+    assert role_controls("amp")[4].label == "Presence"
+    assert role_controls("space")[1].id == K_BLOCK_PREDELAY
+    assert block_param(K_BLOCK_LOW_CUT) == B_LOW_CUT_HZ
+    assert block_param(K_BLOCK_PREDELAY) == B_PREDELAY_MS
+    assert parse_block_info("kind=ir\nuid=12\nlong=1\n").uid == 12
+    assert parse_block_info("kind=ir\nlong=1\n").long
+}
+
+test "frequency and delay knobs" {
+    assert knob_pos(K_BLOCK_LOW_CUT, 20.0) == 0.0
+    assert knob_pos(K_BLOCK_HIGH_CUT, 20000.0) == 1.0
+    assert knob_at(K_BLOCK_LOW_CUT, 0.0) == 20.0
+    assert knob_at(K_BLOCK_HIGH_CUT, 1.0) == 20000.0
+    // Halfway on a log scale from 20 Hz to 1 kHz is about 141 Hz, stepped to 5 Hz.
+    assert knob_at(K_BLOCK_LOW_CUT, 0.5) == 140.0
+    assert hz_label(20.0, 20.0) == "Off"
+    assert hz_label(140.0, 20.0) == "140 Hz"
+    assert hz_label(6500.0, 20000.0) == "6.5 kHz"
+    assert block_text(BlockView { predelay: 35.4 }, K_BLOCK_PREDELAY) == "35 ms"
+    assert drag_value(K_BLOCK_PREDELAY, 0.0, -100.0) == 125.0
+    assert drag_value(K_BLOCK_HIGH_CUT, 20000.0, 999.0) == 1000.0
+}
+
+test "a dragged card lands on the slot it points at" {
+    assert grid_target(0, 0, 174.0, 82.0, 87.0, 82.0) == Slot { row: 1, col: 2 }
+    assert grid_target(2, 5, -30.0, 20.0, 87.0, 82.0) == Slot { row: 2, col: 5 }
+    assert grid_target(1, 1, -900.0, -900.0, 87.0, 82.0) == Slot { row: 0, col: 0 }
+    assert grid_target(1, 1, 900.0, 900.0, 87.0, 82.0) == Slot { row: 3, col: 7 }
+}
+
+test "cables follow splits and merges" {
+    let r = Routing { split_a: 2, merge_a: 5 }
+    let one: Vec<bool> = [true, false, false, false]
+    let two: Vec<bool> = [true, true, false, false]
+    // Without a branch, row 1 runs straight through and row 2 is a faint guide.
+    assert cable_at(r, one, 0, 2) == Cable { left: true, right: true, live: true }
+    assert !cable_at(r, one, 1, 3).live
+    // With one: row 1 drops at the split and the merge; row 2 runs between them.
+    assert cable_at(r, two, 0, 2).bottom
+    assert cable_at(r, two, 0, 5).bottom
+    assert !cable_at(r, two, 0, 3).bottom
+    assert cable_at(r, two, 1, 2) == Cable { right: true, top: true, live: true }
+    assert cable_at(r, two, 1, 3) == Cable { left: true, right: true, live: true }
+    assert cable_at(r, two, 1, 5) == Cable { left: true, top: true, live: true }
+    assert cable_at(r, two, 1, 6) == Cable { live: true }
+    assert slot_live(r, two, 1, 4)
+    assert !slot_live(r, two, 1, 5)
+    // Path B is dim until it has a block.
+    assert !cable_at(r, two, 2, 0).live
+}
+
+test "splits stay before merges, and pans read naturally" {
+    assert clamp_route(3, 8, true) == (3, 8)
+    assert clamp_route(6, 5, true) == (6, 7)
+    assert clamp_route(4, 3, false) == (2, 3)
+    assert clamp_route(-1, 9, true) == (0, 8)
+    assert pan_label(0.0) == "C"
+    assert pan_label(-0.4) == "L 40"
+    assert pan_label(1.0) == "R 100"
+}
+
+/// The pure half of `update` for card drags: moves blocks in `s.chain` as the engine would.
+fn drag_only(mut s: App, move msg: Msg) {
+    match move msg {
+        Msg.BlockDrag { ix, phase, dx, dy, w, h } => {
+            if chain_drag(mut s, ix, phase, dx, dy, w, h) is .Some(mv) {
+                let (from, to) = mv
+                if block_at(s.chain, to.row, to.col) is .Some(other) {
+                    s.chain[other].row = s.chain[from].row
+                    s.chain[other].col = s.chain[from].col
+                }
+                s.chain[from].row = to.row
+                s.chain[from].col = to.col
+            }
+        }
+        _ => {}
+    }
+}
+
+test "dragging a card with the pointer moves it to another row" {
+    let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
+    let sh = ui.FakeShell {}
+    let s = App {
+        chain: [BlockView { name: "A", uid: 1, row: 0, col: 0 }, BlockView { name: "B", uid: 2, row: 0, col: 1 }]
+        inputs: ["In"]
+        outputs: ["Out"]
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Card A sits right after the IN jack; drag it down a row and two slots right.
+    let x0: f32 = 478.0
+    let y0: f32 = 161.0
+    let path: Vec<ui.Input> = [ui.Input.Move { x: x0, y: y0 }, ui.Input.Down { x: x0, y: y0 }, ui.Input.Move { x: x0 + 30.0, y: y0 + 20.0 }, ui.Input.Move { x: x0 + 120.0, y: y0 + 60.0 }, ui.Input.Move { x: x0 + 174.0, y: y0 + 82.0 }, ui.Input.Up { x: x0 + 174.0, y: y0 + 82.0 }]
+    for ev in path {
+        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
+            drag_only(mut a, move m)
+            c
+        }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    assert s.drag == .None
+    assert s.sel == .Some(0)
+    assert s.chain[0].row == 1
+    assert s.chain[0].col == 2
+    assert s.chain[1].row == 0
+}
+
+test "file sizes read naturally" {
+    assert size_label(0i64) == "0 KB"
+    assert size_label(840000i64) == "840 KB"
+    assert size_label(12400000i64) == "12.4 MB"
+    assert size_label(-5i64) == "0 KB"
+}
+
+test "clicking an empty slot picks it" {
+    let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
+    let sh = ui.FakeShell {}
+    let s = App { inputs: ["In"], outputs: ["Out"] }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Row 2, slot 3 (the grid starts after the IN jack).
+    let x: f32 = 652.0
+    let y: f32 = 242.0
+    let path: Vec<ui.Input> = [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }]
+    for ev in path {
+        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
+            match move m {
+                Msg.SelectSlot { row, col } => { a.slot = .Some(Slot { row, col }) }
+                _ => {}
+            }
+            c
+        }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    assert s.slot == .Some(Slot { row: 1, col: 2 })
+}
+
+test "dropping a card on another block swaps the two" {
+    let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
+    let sh = ui.FakeShell {}
+    let s = App {
+        chain: [BlockView { name: "A", uid: 1, row: 0, col: 0 }, BlockView { name: "B", uid: 2, row: 0, col: 2 }]
+        inputs: ["In"]
+        outputs: ["Out"]
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Card A onto card B, two slots right; the drag goes on while A's own node shrinks away.
+    let x0: f32 = 478.0
+    let y0: f32 = 161.0
+    let path: Vec<ui.Input> = [ui.Input.Move { x: x0, y: y0 }, ui.Input.Down { x: x0, y: y0 }, ui.Input.Move { x: x0 + 40.0, y: y0 }, ui.Input.Move { x: x0 + 120.0, y: y0 + 2.0 }, ui.Input.Move { x: x0 + 174.0, y: y0 }, ui.Input.Up { x: x0 + 174.0, y: y0 }]
+    for ev in path {
+        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
+            drag_only(mut a, move m)
+            c
+        }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    assert s.drag == .None
+    assert s.chain[0].col == 2
+    assert s.chain[1].col == 0
 }

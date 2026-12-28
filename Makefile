@@ -83,6 +83,8 @@ app: $(APP_BIN)
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
 	cp assets/Info.plist "$(APP)/Contents/Info.plist"
 	cp $(APP_BIN) "$(APP)/Contents/MacOS/namblood"
+	cp icon/NAM-Blood-icon.icns "$(APP)/Contents/Resources/NAMBlood.icns"
+	cp icon/NAM-Blood-icon.png "$(APP)/Contents/Resources/NAMBlood-icon.png"
 	codesign --force --sign - --entitlements assets/namblood.entitlements "$(APP)"
 	@echo "built $(APP)"
 

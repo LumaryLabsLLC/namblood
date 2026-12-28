@@ -1,7 +1,7 @@
 // namb_cli: exercise the engine without the UI.
 //   namb_cli IN.wav OUT.wav BLOCK...           render a file through a chain of .nam/.wav blocks
 //   namb_cli --preset PRESET IN.wav OUT.wav     render through a .nbpreset or .t3kpreset
-//   namb_cli --t3k-presets                      list TONE3000 plugin presets on this Mac
+//   namb_cli --presets                      list the presets in ~/Music/NAM Blood/Presets
 //   namb_cli --devices                          list audio devices
 #include <stdio.h>
 #include <string.h>
@@ -30,9 +30,9 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
-  if (argc == 2 && strcmp(argv[1], "--t3k-presets") == 0) {
+  if (argc == 2 && strcmp(argv[1], "--presets") == 0) {
     static uint8_t list[65536];
-    uint64_t n = namb_t3k_presets(list, sizeof list);
+    uint64_t n = namb_presets(list, sizeof list);
     printf("%.*s", (int)(n < sizeof list ? n : sizeof list), list);
     return 0;
   }
@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
   } else {
     fprintf(stderr, "usage: namb_cli IN.wav OUT.wav BLOCK.nam|BLOCK.wav...\n"
                     "       namb_cli --preset PRESET IN.wav OUT.wav\n"
-                    "       namb_cli --t3k-presets | --devices\n");
+                    "       namb_cli --presets | --devices\n");
     return 2;
   }
   for (int i = 0; i < namb_chain_count(); ++i) {

@@ -102,6 +102,26 @@ struct Biquad
     a1 = -2 * cw / a0;
     a2 = (1 - alpha / A) / a0;
   }
+  void set_lowpass(double fs, double f0, double q = 0.7071)
+  {
+    const double w = 2.0 * M_PI * f0 / fs;
+    const double cw = std::cos(w), alpha = std::sin(w) / (2.0 * q), a0 = 1 + alpha;
+    b0 = (1 - cw) / 2 / a0;
+    b1 = (1 - cw) / a0;
+    b2 = b0;
+    a1 = -2 * cw / a0;
+    a2 = (1 - alpha) / a0;
+  }
+  void set_highpass(double fs, double f0, double q = 0.7071)
+  {
+    const double w = 2.0 * M_PI * f0 / fs;
+    const double cw = std::cos(w), alpha = std::sin(w) / (2.0 * q), a0 = 1 + alpha;
+    b0 = (1 + cw) / 2 / a0;
+    b1 = -(1 + cw) / a0;
+    b2 = b0;
+    a1 = -2 * cw / a0;
+    a2 = (1 - alpha) / a0;
+  }
   inline double tick(double x)
   {
     const double y = b0 * x + z1;
@@ -140,6 +160,67 @@ struct ToneStack
     treble.reset();
   }
 };
+
+// A block's voicing on its wet signal, one filter set per channel. Coefficients are
+// recomputed on the audio thread only when a setting changes, and a flat setting costs nothing.
+struct Voice
+{
+  static constexpr int kFilters = 8; // bass, mid, treble, presence, tilt low, tilt high, low cut, high cut
+  Biquad f[2][kFilters];
+  bool on[kFilters] = {};
+  double last[kFilters] = {-1, -1, -1, -1, -1, -1, -1, -1};
+
+  void update(double fs, double bass, double mid, double treble, double presence, double tone, double low_hz,
+              double high_hz)
+  {
+    const double v[kFilters] = {bass, mid, treble, presence, tone, tone, low_hz, high_hz};
+    for (int k = 0; k < kFilters; ++k)
+    {
+      if (v[k] == last[k])
+        continue;
+      last[k] = v[k];
+      const double x = v[k];
+      bool active = k < 6 ? std::abs(x - 5.0) > 0.01 : (k == 6 ? x > 20.5 : x < 19500.0);
+      on[k] = active;
+      if (!active)
+        continue;
+      for (int c = 0; c < 2; ++c)
+      {
+        Biquad& b = f[c][k];
+        switch (k)
+        {
+        case 0: b.set_low_shelf(fs, 120.0, (x - 5.0) * 2.4); break;
+        case 1: b.set_peak(fs, 650.0, (x - 5.0) * 2.0, 0.8); break;
+        case 2: b.set_high_shelf(fs, 2500.0, (x - 5.0) * 2.0); break;
+        case 3: b.set_high_shelf(fs, 5000.0, (x - 5.0) * 2.0); break;
+        case 4: b.set_low_shelf(fs, 700.0, -(x - 5.0) * 1.6); break;
+        case 5: b.set_high_shelf(fs, 2200.0, (x - 5.0) * 2.0); break;
+        case 6: b.set_highpass(fs, std::clamp(x, 20.0, 1000.0)); break;
+        case 7: b.set_lowpass(fs, std::clamp(x, 1000.0, 20000.0)); break;
+        }
+      }
+    }
+  }
+  bool any() const
+  {
+    for (bool o : on)
+      if (o)
+        return true;
+    return false;
+  }
+  void run(int c, double* x, int n)
+  {
+    for (int k = 0; k < kFilters; ++k)
+      if (on[k])
+      {
+        Biquad& b = f[c][k];
+        for (int i = 0; i < n; ++i)
+          x[i] = b.tick(x[i]);
+      }
+  }
+};
+
+constexpr double kMaxPredelayMs = 250.0;
 
 // Noise gate: the level is read before the amp (where hiss is quiet relative to the
 // note) and the gain is applied after it, like a pedal in the amp's effects loop.
@@ -193,7 +274,8 @@ struct Block
   Kind kind = Nam;
   std::shared_ptr<nam::DSP> dsp;
   std::string file, name, title, gear;
-  std::string meta; // "key=value\n" lines from the file
+  std::string image; // the TONE3000 tone's photo (https URL), when known
+  std::string meta;  // "key=value\n" lines from the file
   bool has_loudness = false;
   double loudness_db = 0.0;
   double ir_norm_db = 0.0;  // unit-energy scaling of an IR
@@ -203,16 +285,44 @@ struct Block
   std::atomic<double> params[NAMB_B_COUNT];
   std::atomic<bool> ir_long{false}; // a room or reverb IR: no cab pad
 
-  // Audio thread: smoothed gains.
+  // Audio thread: smoothed gains, voicing and the pre-delay line.
   double in_s = 1.0, wet_s = 1.0, out_s = 1.0, mix_s = 1.0;
+  Voice voice;
+  std::vector<double> delay; // allocated here, never on the audio thread
+  size_t delay_pos = 0;
+
+  // An id that stays with the block as it moves, for the UI.
+  uint64_t uid = 0;
+
+  // UI thread: where the block sits in the grid, and whether the signal reaches it.
+  int row = 0, col = 0;
+  bool live = true;
+  // UI thread: a second model instance for the right channel, loaded the first time the block
+  // gets a stereo signal. The audio thread only sees it through a Chain, which keeps it alive.
+  std::shared_ptr<nam::DSP> dsp_r;
+  // Audio thread: the right channel's pre-delay line.
+  std::vector<double> delay_r;
+  size_t delay_pos_r = 0;
 
   Block()
   {
+    static std::atomic<uint64_t> next{1};
+    uid = next++;
     params[NAMB_B_ENABLED] = 1.0;
     params[NAMB_B_INPUT_DB] = 0.0;
     params[NAMB_B_OUTPUT_DB] = 0.0;
     params[NAMB_B_MIX] = 1.0;
     params[NAMB_B_NORMALIZE] = 1.0;
+    params[NAMB_B_BASS] = 5.0;
+    params[NAMB_B_MID] = 5.0;
+    params[NAMB_B_TREBLE] = 5.0;
+    params[NAMB_B_PRESENCE] = 5.0;
+    params[NAMB_B_TONE] = 5.0;
+    params[NAMB_B_LOW_CUT_HZ] = 20.0;
+    params[NAMB_B_HIGH_CUT_HZ] = 20000.0;
+    params[NAMB_B_PREDELAY_MS] = 0.0;
+    delay.assign(size_t(kMaxPredelayMs / 1000.0 * kRate) + 1, 0.0);
+    delay_r.assign(delay.size(), 0.0);
   }
   double p(int id) const { return params[id].load(std::memory_order_relaxed); }
   bool enabled() const { return p(NAMB_B_ENABLED) > 0.5; }
@@ -235,11 +345,43 @@ struct Block
 
 using BlockPtr = std::shared_ptr<Block>;
 
-// What the audio thread runs: a fixed list, never edited in place.
+// What the audio thread runs: a routing plan over four lanes (one per grid row), compiled on
+// the UI thread and never edited in place.
+//   In    lane a = the input (mono)
+//   Copy  lane b = lane a (a split)
+//   Run   run a block over lane a
+//   Gate  lane a *= the noise gate's gain
+//   Pan   lane a = row a's level and pan applied (becomes stereo)
+//   Mix   lane b = lane b and lane a, each with its row's level and pan (a merge)
+//   Sum   lane b += lane a (two parallel paths meeting at the output)
+struct Op
+{
+  enum Kind
+  {
+    In,
+    Copy,
+    Run,
+    Gate,
+    Pan,
+    Mix,
+    Sum
+  };
+  Kind k = In;
+  int a = 0, b = 0;
+  Block* blk = nullptr;
+  nam::DSP* dl = nullptr; // the block's model for the left (or only) channel
+  nam::DSP* dr = nullptr; // its right-channel instance, when the lane is stereo here
+};
+
 struct Chain
 {
-  std::vector<BlockPtr> blocks;
+  std::vector<BlockPtr> blocks;                // keeps every block alive while this plan runs
+  std::vector<std::shared_ptr<nam::DSP>> keep; // and the right-channel instances it uses
+  std::vector<Op> ops;
+  int out = 0; // the lane that reaches the output
 };
+
+constexpr int kLanes = NAMB_ROWS;
 
 // ---------------------------------------------------------------------------
 // Hand-off of heavy objects from the UI thread to the audio thread.
@@ -265,6 +407,8 @@ struct Hot
   }
 };
 
+std::unique_ptr<nam::DSP> load_dsp(const std::string& path, nam::dspData& data);
+
 struct Engine
 {
   ma_context context{};
@@ -285,11 +429,18 @@ struct Engine
   std::string preset_name;
 
   std::atomic<double> params[NAMB_P_COUNT];
+  // Routing (namb_route_set): row levels and pans are read live; splits, merges and the
+  // path mode are structural and recompile the plan.
+  std::atomic<double> route[NAMB_R_COUNT];
 
   // Audio-thread state.
   Gate gate;
   ToneStack tone, tone_r;
   std::vector<double> buf_in, buf_amp, buf_l, buf_r, buf_gate;
+  std::vector<double> lane_l[kLanes], lane_r[kLanes];
+  bool lane_st[kLanes] = {};
+  std::vector<double> g_in, g_wet, g_dry, g_out; // per-sample block gains
+  double row_l_s[kLanes] = {1, 1, 1, 1}, row_r_s[kLanes] = {1, 1, 1, 1};
   uint64_t di_pos = 0;
   double out_gain_smooth = 1.0, in_gain_smooth = 1.0;
 
@@ -314,58 +465,232 @@ struct Engine
     buf_gate.assign(kMaxBlock, 0.0);
     buf_l.assign(kMaxBlock, 0.0);
     buf_r.assign(kMaxBlock, 0.0);
+    for (int i = 0; i < kLanes; ++i)
+    {
+      lane_l[i].assign(kMaxBlock, 0.0);
+      lane_r[i].assign(kMaxBlock, 0.0);
+    }
+    g_in.assign(kMaxBlock, 0.0);
+    g_wet.assign(kMaxBlock, 0.0);
+    g_dry.assign(kMaxBlock, 0.0);
+    g_out.assign(kMaxBlock, 0.0);
+    reset_route();
+  }
+
+  void reset_route()
+  {
+    for (auto& r : route)
+      r.store(0.0);
+    route[NAMB_R_SPLIT_A] = 0;
+    route[NAMB_R_MERGE_A] = NAMB_COLS;
+    route[NAMB_R_SPLIT_B] = 0;
+    route[NAMB_R_MERGE_B] = NAMB_COLS;
+  }
+  double r(int id) const { return route[id].load(std::memory_order_relaxed); }
+
+  // A row's level and pan as left and right gains (balance law: centre is full on both sides).
+  void row_gains(int row, double& gl, double& gr) const
+  {
+    const double lvl = db_to_gain(std::clamp(r(NAMB_R_LEVEL_DB + row), -60.0, 12.0));
+    const double pan = std::clamp(r(NAMB_R_PAN + row), -1.0, 1.0);
+    gl = lvl * std::min(1.0, 1.0 - pan);
+    gr = lvl * std::min(1.0, 1.0 + pan);
   }
 
   double p(int id) const { return params[id].load(std::memory_order_relaxed); }
 
-  // Runs one block over `cur` (mono, n samples), in place. A stereo IR that ends the chain
-  // leaves its two channels in buf_l/buf_r and sets `stereo`; anywhere else it is summed.
-  void run_block(Block& b, double* cur, int n, bool last, bool& stereo, double smooth)
+  // Runs the model over `x` into o0 (and o1 for a two-channel IR), after the input gain and pre-delay.
+  void model_pass(Block& b, nam::DSP* d, const double* x, std::vector<double>& delay, size_t& pos, int n)
   {
-    const double in_t = db_to_gain(b.p(NAMB_B_INPUT_DB));
-    const double wet_t = db_to_gain(b.wet_db());
-    const double out_t = db_to_gain(b.p(NAMB_B_OUTPUT_DB));
-    const double mix_t = std::clamp(b.p(NAMB_B_MIX), 0.0, 1.0);
-
     for (int i = 0; i < n; ++i)
-    {
-      b.in_s = smooth * b.in_s + (1 - smooth) * in_t;
-      buf_amp[i] = cur[i] * b.in_s;
-    }
+      buf_amp[i] = x[i] * g_in[i];
+    // Pre-delay: the processed signal starts later; the dry signal does not.
+    const size_t dn = delay.size();
+    const size_t lag = size_t(std::clamp(b.p(NAMB_B_PREDELAY_MS), 0.0, kMaxPredelayMs) / 1000.0 * kRate);
+    if (lag > 0 && lag < dn)
+      for (int i = 0; i < n; ++i)
+      {
+        delay[pos] = buf_amp[i];
+        buf_amp[i] = delay[(pos + dn - lag) % dn];
+        pos = (pos + 1) % dn;
+      }
     double* ins[1] = {buf_amp.data()};
-    const bool two = b.dsp->NumOutputChannels() >= 2;
-    if (two)
+    if (d->NumOutputChannels() >= 2)
     {
       double* outs[2] = {buf_l.data(), buf_r.data()};
-      b.dsp->process(ins, outs, n);
+      d->process(ins, outs, n);
     }
     else
     {
       double* outs[1] = {buf_l.data()};
-      b.dsp->process(ins, outs, n);
+      d->process(ins, outs, n);
     }
-    const bool keep_stereo = two && last;
+  }
+
+  // Runs one block over a lane, in place. A mono lane turns stereo after a two-channel IR; a
+  // stereo lane runs the left channel through the block's model and the right through its
+  // second instance.
+  void run_block(const Op& op, int n, double smooth)
+  {
+    Block& b = *op.blk;
+    if (!b.enabled())
+      return;
+    double* L = lane_l[op.a].data();
+    double* R = lane_r[op.a].data();
+    const double in_t = db_to_gain(b.p(NAMB_B_INPUT_DB));
+    const double wet_t = db_to_gain(b.wet_db());
+    const double out_t = db_to_gain(b.p(NAMB_B_OUTPUT_DB));
+    const double mix_t = std::clamp(b.p(NAMB_B_MIX), 0.0, 1.0);
     for (int i = 0; i < n; ++i)
     {
+      b.in_s = smooth * b.in_s + (1 - smooth) * in_t;
       b.wet_s = smooth * b.wet_s + (1 - smooth) * wet_t;
       b.out_s = smooth * b.out_s + (1 - smooth) * out_t;
       b.mix_s = smooth * b.mix_s + (1 - smooth) * mix_t;
       // out = (dry * (1 - mix) + wet * mix) * output gain, as in the TONE3000 plugin.
-      const double dry = cur[i] * (1.0 - b.mix_s);
-      const double wg = b.wet_s * b.mix_s;
-      const double wl = buf_l[i] * wg;
-      const double wr = two ? buf_r[i] * wg : wl;
-      if (keep_stereo)
+      g_in[i] = b.in_s;
+      g_wet[i] = b.wet_s * b.mix_s;
+      g_dry[i] = 1.0 - b.mix_s;
+      g_out[i] = b.out_s;
+    }
+    b.voice.update(kRate, b.p(NAMB_B_BASS), b.p(NAMB_B_MID), b.p(NAMB_B_TREBLE), b.p(NAMB_B_PRESENCE),
+                   b.p(NAMB_B_TONE), b.p(NAMB_B_LOW_CUT_HZ), b.p(NAMB_B_HIGH_CUT_HZ));
+    const bool voiced = b.voice.any();
+    const bool two = op.dl->NumOutputChannels() >= 2;
+
+    if (!lane_st[op.a])
+    {
+      model_pass(b, op.dl, L, b.delay, b.delay_pos, n);
+      if (voiced)
+        b.voice.run(0, buf_l.data(), n);
+      if (two)
       {
-        buf_l[i] = (dry + wl) * b.out_s;
-        buf_r[i] = (dry + wr) * b.out_s;
+        if (voiced)
+          b.voice.run(1, buf_r.data(), n);
+        for (int i = 0; i < n; ++i)
+        {
+          const double dry = L[i] * g_dry[i];
+          R[i] = (dry + buf_r[i] * g_wet[i]) * g_out[i];
+          L[i] = (dry + buf_l[i] * g_wet[i]) * g_out[i];
+        }
+        lane_st[op.a] = true;
       }
       else
-      {
-        cur[i] = (dry + (two ? 0.5 * (wl + wr) : wl)) * b.out_s;
-      }
+        for (int i = 0; i < n; ++i)
+          L[i] = (L[i] * g_dry[i] + buf_l[i] * g_wet[i]) * g_out[i];
+      return;
     }
-    stereo = keep_stereo;
+
+    // Stereo: left through the model (a two-channel IR gives its left side) ...
+    model_pass(b, op.dl, L, b.delay, b.delay_pos, n);
+    if (voiced)
+      b.voice.run(0, buf_l.data(), n);
+    for (int i = 0; i < n; ++i)
+      L[i] = (L[i] * g_dry[i] + buf_l[i] * g_wet[i]) * g_out[i];
+    // ... and right through the second instance (its right side).
+    if (op.dr == nullptr)
+    {
+      std::copy(L, L + n, R);
+      return;
+    }
+    model_pass(b, op.dr, R, b.delay_r, b.delay_pos_r, n);
+    double* wet = op.dr->NumOutputChannels() >= 2 ? buf_r.data() : buf_l.data();
+    if (voiced)
+      b.voice.run(1, wet, n);
+    for (int i = 0; i < n; ++i)
+      R[i] = (R[i] * g_dry[i] + wet[i] * g_wet[i]) * g_out[i];
+  }
+
+  // Row level and pan, smoothed. `row_l_s`/`row_r_s` follow each row's gains.
+  void row_step(int row, double smooth, double& gl, double& gr)
+  {
+    double tl = 1, tr = 1;
+    row_gains(row, tl, tr);
+    row_l_s[row] = smooth * row_l_s[row] + (1 - smooth) * tl;
+    row_r_s[row] = smooth * row_r_s[row] + (1 - smooth) * tr;
+    gl = row_l_s[row];
+    gr = row_r_s[row];
+  }
+
+  void run_op(const Op& op, int n, double smooth)
+  {
+    switch (op.k)
+    {
+    case Op::In:
+      std::copy(buf_in.begin(), buf_in.begin() + n, lane_l[op.a].begin());
+      lane_st[op.a] = false;
+      break;
+    case Op::Copy:
+      std::copy(lane_l[op.a].begin(), lane_l[op.a].begin() + n, lane_l[op.b].begin());
+      if (lane_st[op.a])
+        std::copy(lane_r[op.a].begin(), lane_r[op.a].begin() + n, lane_r[op.b].begin());
+      lane_st[op.b] = lane_st[op.a];
+      break;
+    case Op::Run:
+      run_block(op, n, smooth);
+      break;
+    case Op::Gate:
+      for (int i = 0; i < n; ++i)
+        lane_l[op.a][size_t(i)] *= buf_gate[size_t(i)];
+      if (lane_st[op.a])
+        for (int i = 0; i < n; ++i)
+          lane_r[op.a][size_t(i)] *= buf_gate[size_t(i)];
+      break;
+    case Op::Pan:
+    {
+      double* L = lane_l[op.a].data();
+      double* R = lane_r[op.a].data();
+      const bool st = lane_st[op.a];
+      for (int i = 0; i < n; ++i)
+      {
+        double gl, gr;
+        row_step(op.a, smooth, gl, gr);
+        const double l = L[i], rr = st ? R[i] : L[i];
+        L[i] = l * gl;
+        R[i] = rr * gr;
+      }
+      lane_st[op.a] = true;
+      break;
+    }
+    case Op::Mix:
+    {
+      // Lane b (the main row) and lane a (its branch) meet: b = b * row b + a * row a.
+      double* BL = lane_l[op.b].data();
+      double* BR = lane_r[op.b].data();
+      const double* AL = lane_l[op.a].data();
+      const double* AR = lane_r[op.a].data();
+      const bool bs = lane_st[op.b], as = lane_st[op.a];
+      for (int i = 0; i < n; ++i)
+      {
+        double bl, br, al, ar;
+        row_step(op.b, smooth, bl, br);
+        row_step(op.a, smooth, al, ar);
+        const double b_l = BL[i], b_r = bs ? BR[i] : BL[i];
+        const double a_l = AL[i], a_r = as ? AR[i] : AL[i];
+        BL[i] = b_l * bl + a_l * al;
+        BR[i] = b_r * br + a_r * ar;
+      }
+      lane_st[op.b] = true;
+      break;
+    }
+    case Op::Sum:
+    {
+      double* BL = lane_l[op.b].data();
+      double* BR = lane_r[op.b].data();
+      const double* AL = lane_l[op.a].data();
+      const double* AR = lane_r[op.a].data();
+      const bool bs = lane_st[op.b], as = lane_st[op.a];
+      for (int i = 0; i < n; ++i)
+      {
+        const double b_r = bs ? BR[i] : BL[i];
+        const double a_r = as ? AR[i] : AL[i];
+        BL[i] += AL[i];
+        BR[i] = b_r + a_r;
+      }
+      lane_st[op.b] = bs || as;
+      break;
+    }
+    }
   }
 
   // Runs one chunk (n <= kMaxBlock) through the chain. `in` is mono; writes l/r.
@@ -414,38 +739,26 @@ struct Engine
       buf_gate[i] = gate.trigger(buf_in[i], fs, gate_db);
     gate.reduction_db = gain_to_db(gate.gain);
 
-    // The gate gain goes after the last enabled NAM block (hiss comes from the amp); the EQ
-    // runs on the chain's output.
+    // The routing plan. With no plan (bypass, or an empty grid) the gated input goes straight out.
     Chain* c = bypass ? nullptr : chain.active;
-    int post = -1, last = -1;
-    if (c != nullptr)
-      for (int i = 0; i < int(c->blocks.size()); ++i)
-        if (c->blocks[size_t(i)]->enabled())
-        {
-          last = i;
-          if (c->blocks[size_t(i)]->kind == Block::Nam)
-            post = i;
-        }
-
+    bool stereo = false;
     double* cur = buf_in.data();
-    auto post_amp = [&] {
+    if (c == nullptr || c->ops.empty())
+    {
       for (int i = 0; i < n; ++i)
         cur[i] *= buf_gate[i];
-    };
-    if (post < 0)
-      post_amp();
-
-    bool stereo = false;
-    if (c != nullptr)
-      for (int i = 0; i < int(c->blocks.size()); ++i)
-      {
-        Block& b = *c->blocks[size_t(i)];
-        if (!b.enabled())
-          continue;
-        run_block(b, cur, n, i == last, stereo, smooth);
-        if (i == post)
-          post_amp();
-      }
+    }
+    else
+    {
+      for (const Op& op : c->ops)
+        run_op(op, n, smooth);
+      cur = lane_l[c->out].data();
+      stereo = lane_st[c->out];
+      if (stereo)
+        std::copy(lane_r[c->out].begin(), lane_r[c->out].begin() + n, buf_r.begin());
+      std::copy(cur, cur + n, buf_l.begin());
+      cur = buf_l.data();
+    }
 
     // EQ (a second set of filters runs the right side of a stereo IR).
     if (tone_on)
@@ -555,15 +868,204 @@ struct Engine
     out_gain_smooth = db_to_gain(p(NAMB_P_OUTPUT_DB));
     for (auto& b : blocks)
       b->prime();
+    for (int i = 0; i < kLanes; ++i)
+    {
+      double gl = 1, gr = 1;
+      row_gains(i, gl, gr);
+      row_l_s[i] = gl;
+      row_r_s[i] = gr;
+    }
     xruns = 0;
   }
 
-  // UI thread: hand the current block list to the audio thread.
+  // UI thread: keeps blocks ordered by row, then column.
+  void sort_blocks()
+  {
+    std::stable_sort(blocks.begin(), blocks.end(), [](const BlockPtr& x, const BlockPtr& y) {
+      return x->row != y->row ? x->row < y->row : x->col < y->col;
+    });
+  }
+
+  Block* at(int row, int col) const
+  {
+    for (const auto& b : blocks)
+      if (b->row == row && b->col == col)
+        return b.get();
+    return nullptr;
+  }
+
+  bool row_used(int row) const
+  {
+    for (const auto& b : blocks)
+      if (b->row == row)
+        return true;
+    return false;
+  }
+
+  // A pair's split column s (its second row takes the first row's signal before column s) and
+  // merge column m (the rows meet before column m; NAMB_COLS means at the end), kept in order.
+  void pair_cols(int pair, int& s, int& m) const
+  {
+    s = std::clamp(int(std::lround(r(pair == 0 ? NAMB_R_SPLIT_A : NAMB_R_SPLIT_B))), 0, NAMB_COLS - 1);
+    m = std::clamp(int(std::lround(r(pair == 0 ? NAMB_R_MERGE_A : NAMB_R_MERGE_B))), s + 1, NAMB_COLS);
+  }
+
+  // UI thread: compile the grid into a plan for the audio thread.
+  Chain* compile()
+  {
+    auto c = new Chain();
+    c->blocks = blocks;
+    for (auto& b : blocks)
+      b->live = false;
+    bool st[kLanes] = {};
+    auto push = [&](Op::Kind k, int a, int b = 0) {
+      Op o;
+      o.k = k;
+      o.a = a;
+      o.b = b;
+      c->ops.push_back(o);
+    };
+    auto run = [&](int lane, Block* b) {
+      b->live = true;
+      Op o;
+      o.k = Op::Run;
+      o.a = lane;
+      o.blk = b;
+      o.dl = b->dsp.get();
+      if (st[lane])
+      {
+        if (!b->dsp_r)
+        {
+          try
+          {
+            nam::dspData data;
+            b->dsp_r = std::shared_ptr<nam::DSP>(load_dsp(b->file, data).release());
+          }
+          catch (...)
+          {
+          }
+        }
+        if (b->dsp_r)
+        {
+          c->keep.push_back(b->dsp_r);
+          o.dr = b->dsp_r.get();
+        }
+      }
+      if (b->dsp->NumOutputChannels() >= 2)
+        st[lane] = true;
+      c->ops.push_back(o);
+    };
+    // One pair of rows on lanes a and a + 1. `pan_alone`: apply the row's level and pan at its
+    // end when it has no branch.
+    auto pair = [&](int pair, bool pan_alone) {
+      const int a = pair * 2, b = a + 1;
+      int s = 0, m = NAMB_COLS;
+      pair_cols(pair, s, m);
+      const bool branch = row_used(b);
+      for (int col = 0; col < NAMB_COLS; ++col)
+      {
+        if (branch && col == s)
+        {
+          push(Op::Copy, a, b);
+          st[b] = st[a];
+        }
+        if (branch && col == m)
+        {
+          push(Op::Mix, b, a);
+          st[a] = true;
+        }
+        if (Block* x = at(a, col))
+          run(a, x);
+        if (branch && col >= s && col < m)
+          if (Block* x = at(b, col))
+            run(b, x);
+      }
+      if (branch && m >= NAMB_COLS)
+      {
+        push(Op::Mix, b, a);
+        st[a] = true;
+      }
+      if (!branch && pan_alone)
+      {
+        push(Op::Pan, a);
+        st[a] = true;
+      }
+    };
+
+    push(Op::In, 0);
+    const bool second = row_used(2) || row_used(3);
+    const bool parallel = r(NAMB_R_PARALLEL) > 0.5;
+    // In series the first pair's own level and pan would be applied twice; only a merge pans it.
+    pair(0, !(second && !parallel));
+    c->out = 0;
+    if (second)
+    {
+      if (parallel)
+        push(Op::In, 2);
+      else
+      {
+        push(Op::Copy, 0, 2);
+        st[2] = st[0];
+      }
+      pair(1, true);
+      if (parallel)
+        push(Op::Sum, 2, 0);
+      else
+        c->out = 2;
+    }
+
+    // The noise gate goes after each NAM block whose signal meets no later NAM block (hiss comes
+    // from the amp, and reverb tails after it stay untouched), or on the input when nothing does.
+    auto feeds_nam = [&](size_t k, int lane) {
+      bool in[kLanes] = {};
+      in[lane] = true;
+      for (size_t j = k + 1; j < c->ops.size(); ++j)
+      {
+        const Op& o = c->ops[j];
+        switch (o.k)
+        {
+        case Op::Copy:
+        case Op::Mix:
+        case Op::Sum:
+          if (in[o.a])
+            in[o.b] = true;
+          break;
+        case Op::In:
+          in[o.a] = false;
+          break;
+        case Op::Run:
+          if (in[o.a] && o.blk->kind == Block::Nam)
+            return true;
+          break;
+        default:
+          break;
+        }
+      }
+      return false;
+    };
+    std::vector<Op> gated;
+    for (size_t k = 0; k < c->ops.size(); ++k)
+    {
+      const Op& o = c->ops[k];
+      gated.push_back(o);
+      const bool source = o.k == Op::In || (o.k == Op::Run && o.blk->kind == Block::Nam);
+      if (source && !feeds_nam(k, o.a))
+      {
+        Op gop;
+        gop.k = Op::Gate;
+        gop.a = o.a;
+        gated.push_back(gop);
+      }
+    }
+    c->ops = std::move(gated);
+    return c;
+  }
+
+  // UI thread: hand the current grid to the audio thread.
   void publish_chain()
   {
-    auto next = new Chain();
-    next->blocks = blocks;
-    publish(chain, next);
+    sort_blocks();
+    publish(chain, compile());
   }
 };
 
@@ -801,6 +1303,13 @@ std::string block_info(const Block& b)
   if (!b.gear.empty())
     s += "gear=" + clean(b.gear) + "\n";
   s += "file=" + clean(b.file) + "\n";
+  s += "uid=" + std::to_string(b.uid) + "\n";
+  s += "row=" + std::to_string(b.row) + "\ncol=" + std::to_string(b.col) + "\n";
+  s += std::string("live=") + (b.live ? "1" : "0") + "\n";
+  if (!b.image.empty())
+    s += "image=" + clean(b.image) + "\n";
+  if (b.kind == Block::Ir)
+    s += std::string("long=") + (b.ir_long ? "1" : "0") + "\n";
   return s + b.meta;
 }
 
@@ -977,8 +1486,10 @@ std::string safe_name(std::string s)
 
 struct PresetBlock
 {
-  std::string file, title, gear;
+  std::string file, title, gear, image;
+  int row = -1, col = -1; // grid slot; -1 places it after the previous block
   double enabled = 1, in_db = 0, out_db = 0, mix = 1, normalize = 1;
+  std::vector<std::pair<int, double>> voice; // voicing settings, from a NAM Blood preset
 };
 
 struct Preset
@@ -986,6 +1497,7 @@ struct Preset
   std::string name;
   std::vector<PresetBlock> blocks;
   std::vector<std::pair<int, double>> params;
+  std::vector<std::pair<int, double>> route;
 };
 
 Preset parse_t3k_preset(const std::string& path)
@@ -1007,9 +1519,14 @@ Preset parse_t3k_preset(const std::string& path)
   const std::string dir = home_dir() + "/Music/NAM Blood/Imported/" + safe_name(out.name);
   std::filesystem::create_directories(dir);
 
+  // The plugin's chain: head blocks, then (when branched) a left and a right branch that meet
+  // at the end. Head and left go on row 1, the right branch on row 2 from the split.
   const VTree* snap = root.child("ChainSnapshot");
-  const VTree* list = snap ? snap->child("ChainBlocks") : nullptr;
-  if (list)
+  const bool branched = snap && snap->num("branched", 0) > 0.5;
+  int row = 0, col = 0;
+  auto take = [&](const VTree* list) {
+    if (!list)
+      return;
     for (const VTree& b : list->kids)
     {
       const std::string type = b.text("type");
@@ -1048,6 +1565,8 @@ Preset parse_t3k_preset(const std::string& path)
         const auto j = nlohmann::json::parse(b.text("toneJson"));
         pb.title = json_str(j, "title");
         pb.gear = json_str(j, "gear");
+        if (j.contains("images") && j["images"].is_array() && !j["images"].empty() && j["images"][0].is_string())
+          pb.image = j["images"][0].get<std::string>();
       }
       catch (...)
       {
@@ -1063,10 +1582,32 @@ Preset parse_t3k_preset(const std::string& path)
       pb.in_db = t3k_level_db(b.num("inputGain", 0.5));
       pb.out_db = t3k_level_db(b.num("outputGain", 0.5));
       pb.mix = b.num("mix", 1);
+      if (col >= NAMB_COLS)
+        break; // more than a row holds
+      pb.row = row;
+      pb.col = col++;
       out.blocks.push_back(pb);
-      if (out.blocks.size() == NAMB_MAX_BLOCKS)
-        break;
     }
+  };
+  if (snap)
+  {
+    take(snap->child("HeadChainBlocks"));
+    const int split = col;
+    take(snap->child("ChainBlocks"));
+    if (branched)
+    {
+      const int left_end = col;
+      row = 1;
+      col = split;
+      take(snap->child("RightChainBlocks"));
+      const int right_end = col;
+      row = 0;
+      col = std::max(left_end, right_end);
+      out.route.push_back({NAMB_R_SPLIT_A, double(std::min(split, NAMB_COLS - 1))});
+      out.route.push_back({NAMB_R_MERGE_A, double(col)});
+      take(snap->child("TailChainBlocks"));
+    }
+  }
 
   if (const VTree* params = root.child("Params"))
   {
@@ -1082,6 +1623,8 @@ Preset parse_t3k_preset(const std::string& path)
       else if (id == "inputLevel") out.params.push_back({NAMB_P_INPUT_DB, t3k_level_db(v)});
       else if (id == "outputLevel") out.params.push_back({NAMB_P_OUTPUT_DB, t3k_level_db(v)});
       else if (id == "gateEnabled") gate_on = v;
+      else if (id == "chainPanLeft" && snap && snap->num("stereoEnabled", 0) > 0.5) out.route.push_back({NAMB_R_PAN + 0, v * 2 - 1});
+      else if (id == "chainPanRight" && snap && snap->num("stereoEnabled", 0) > 0.5) out.route.push_back({NAMB_R_PAN + 1, v * 2 - 1});
       else if (id == "gateThreshold") gate_db = v;
     }
     out.params.push_back({NAMB_P_GATE_DB, gate_on > 0.5 ? std::max(gate_db, -99.0) : -100.0});
@@ -1105,7 +1648,22 @@ const struct
   int id;
 } kBlockParams[] = {
   {"enabled", NAMB_B_ENABLED}, {"input_db", NAMB_B_INPUT_DB}, {"output_db", NAMB_B_OUTPUT_DB},
-  {"mix", NAMB_B_MIX},         {"normalize", NAMB_B_NORMALIZE},
+  {"mix", NAMB_B_MIX},         {"normalize", NAMB_B_NORMALIZE}, {"bass", NAMB_B_BASS},
+  {"mid", NAMB_B_MID},         {"treble", NAMB_B_TREBLE},       {"presence", NAMB_B_PRESENCE},
+  {"tone", NAMB_B_TONE},       {"low_cut_hz", NAMB_B_LOW_CUT_HZ}, {"high_cut_hz", NAMB_B_HIGH_CUT_HZ},
+  {"predelay_ms", NAMB_B_PREDELAY_MS},
+};
+
+const struct
+{
+  const char* key;
+  int id;
+} kRouteKeys[] = {
+  {"level_db_1", NAMB_R_LEVEL_DB + 0}, {"level_db_2", NAMB_R_LEVEL_DB + 1}, {"level_db_3", NAMB_R_LEVEL_DB + 2},
+  {"level_db_4", NAMB_R_LEVEL_DB + 3}, {"pan_1", NAMB_R_PAN + 0},             {"pan_2", NAMB_R_PAN + 1},
+  {"pan_3", NAMB_R_PAN + 2},           {"pan_4", NAMB_R_PAN + 3},             {"split_a", NAMB_R_SPLIT_A},
+  {"merge_a", NAMB_R_MERGE_A},         {"split_b", NAMB_R_SPLIT_B},           {"merge_b", NAMB_R_MERGE_B},
+  {"parallel", NAMB_R_PARALLEL},
 };
 
 Preset parse_json_preset(const std::string& path)
@@ -1125,15 +1683,25 @@ Preset parse_json_preset(const std::string& path)
       PresetBlock pb;
       pb.file = jb.value("file", "");
       pb.title = jb.value("title", "");
+      pb.image = jb.value("image", "");
       pb.gear = jb.value("gear", "");
       pb.enabled = jb.value("enabled", 1.0);
       pb.in_db = jb.value("input_db", 0.0);
       pb.out_db = jb.value("output_db", 0.0);
       pb.mix = jb.value("mix", 1.0);
       pb.normalize = jb.value("normalize", 1.0);
+      pb.row = jb.value("row", -1);
+      pb.col = jb.value("col", -1);
+      for (const auto& kp : kBlockParams)
+        if (kp.id >= NAMB_B_BASS && jb.contains(kp.key) && jb[kp.key].is_number())
+          pb.voice.push_back({kp.id, jb[kp.key].get<double>()});
       if (!pb.file.empty() && out.blocks.size() < NAMB_MAX_BLOCKS)
         out.blocks.push_back(pb);
     }
+  if (j.contains("routing") && j["routing"].is_object())
+    for (const auto& kr : kRouteKeys)
+      if (j["routing"].contains(kr.key) && j["routing"][kr.key].is_number())
+        out.route.push_back({kr.id, j["routing"][kr.key].get<double>()});
   return out;
 }
 
@@ -1143,7 +1711,7 @@ void find_presets(const std::string& dir, std::vector<std::pair<std::string, std
   if (!std::filesystem::is_directory(dir, ec))
     return;
   for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
-    if (it->is_regular_file(ec) && lower(it->path().extension().string()) == ".t3kpreset")
+    if (it->is_regular_file(ec) && lower(it->path().extension().string()) == ".nbpreset")
       out.push_back({it->path().stem().string(), it->path().string()});
 }
 
@@ -1186,28 +1754,76 @@ uint64_t namb_last_error(uint8_t* buf, size_t cap) { return g ? copy_out(g->erro
 
 int32_t namb_chain_count(void) { return g ? int32_t(g->blocks.size()) : 0; }
 
+// Puts block `b` at (row, col). If the slot holds a block, the blocks from there to the row's
+// first free slot move one step right. Throws when the row has no room.
+void place_new(const BlockPtr& b, int row, int col)
+{
+  if (row < 0 || row >= NAMB_ROWS || col < 0 || col >= NAMB_COLS)
+    throw std::runtime_error("no such slot");
+  if (g->at(row, col) != nullptr)
+  {
+    int free = -1;
+    for (int c = col + 1; c < NAMB_COLS && free < 0; ++c)
+      if (g->at(row, c) == nullptr)
+        free = c;
+    if (free < 0)
+      throw std::runtime_error("row " + std::to_string(row + 1) + " is full");
+    for (auto& x : g->blocks)
+      if (x->row == row && x->col >= col && x->col < free)
+        ++x->col;
+  }
+  b->row = row;
+  b->col = col;
+  g->blocks.push_back(b);
+}
+
+int32_t index_of(const Block* b)
+{
+  for (size_t i = 0; i < g->blocks.size(); ++i)
+    if (g->blocks[i].get() == b)
+      return int32_t(i);
+  return -1;
+}
+
+int32_t namb_slot_insert(int32_t row, int32_t col, const uint8_t* path, size_t len)
+{
+  if (namb_init() != 0 && g == nullptr)
+    return -1;
+  try
+  {
+    BlockPtr b = make_block(to_string(path, len));
+    place_new(b, row, col);
+    g->publish_chain();
+    return index_of(b.get());
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not add the block: ") + ex.what());
+    return -1;
+  }
+}
+
 int32_t namb_chain_insert(int32_t index, const uint8_t* path, size_t len)
 {
   if (namb_init() != 0 && g == nullptr)
     return -1;
-  if (g->blocks.size() >= NAMB_MAX_BLOCKS)
+  if (index >= 0 && size_t(index) < g->blocks.size())
   {
-    set_error("The chain is full: remove a block first.");
-    return -1;
+    const Block& at = *g->blocks[size_t(index)];
+    return namb_slot_insert(at.row, at.col, path, len);
   }
-  try
-  {
-    BlockPtr b = make_block(to_string(path, len));
-    const size_t at = (index < 0 || size_t(index) > g->blocks.size()) ? g->blocks.size() : size_t(index);
-    g->blocks.insert(g->blocks.begin() + long(at), b);
-    g->publish_chain();
-    return int32_t(at);
-  }
-  catch (const std::exception& ex)
-  {
-    set_error(std::string("Could not load: ") + ex.what());
-    return -1;
-  }
+  // Append: after the last block of row 1, else the first free slot.
+  int col = 0;
+  for (const auto& b : g->blocks)
+    if (b->row == 0)
+      col = std::max(col, b->col + 1);
+  if (col < NAMB_COLS)
+    return namb_slot_insert(0, col, path, len);
+  for (int slot = 0; slot < NAMB_ROWS * NAMB_COLS; ++slot)
+    if (g->at(slot / NAMB_COLS, slot % NAMB_COLS) == nullptr)
+      return namb_slot_insert(slot / NAMB_COLS, slot % NAMB_COLS, path, len);
+  set_error("The grid is full: remove a block first.");
+  return -1;
 }
 
 int32_t namb_chain_replace(int32_t index, const uint8_t* path, size_t len)
@@ -1223,6 +1839,8 @@ int32_t namb_chain_replace(int32_t index, const uint8_t* path, size_t len)
     const Block& old = *g->blocks[size_t(index)];
     for (int i = 0; i < NAMB_B_COUNT; ++i)
       b->params[i] = old.p(i);
+    b->row = old.row;
+    b->col = old.col;
     b->prime();
     g->blocks[size_t(index)] = b;
     g->publish_chain();
@@ -1243,15 +1861,52 @@ void namb_chain_remove(int32_t index)
   g->publish_chain();
 }
 
+int32_t namb_block_place(int32_t index, int32_t row, int32_t col)
+{
+  if (!g || index < 0 || size_t(index) >= g->blocks.size() || row < 0 || row >= NAMB_ROWS || col < 0 || col >= NAMB_COLS)
+    return -1;
+  Block* b = g->blocks[size_t(index)].get();
+  if (Block* other = g->at(row, col); other != nullptr && other != b)
+  {
+    other->row = b->row;
+    other->col = b->col;
+  }
+  b->row = row;
+  b->col = col;
+  g->publish_chain();
+  return index_of(b);
+}
+
 int32_t namb_chain_move(int32_t from, int32_t to)
 {
   if (!g || from < 0 || to < 0 || size_t(from) >= g->blocks.size() || size_t(to) >= g->blocks.size())
     return -1;
-  BlockPtr b = g->blocks[size_t(from)];
-  g->blocks.erase(g->blocks.begin() + from);
-  g->blocks.insert(g->blocks.begin() + to, b);
-  g->publish_chain();
-  return 0;
+  const Block& target = *g->blocks[size_t(to)];
+  return namb_block_place(from, target.row, target.col) < 0 ? -1 : 0;
+}
+
+void namb_route_set(int32_t id, double value)
+{
+  if (!g || id < 0 || id >= NAMB_R_COUNT || !std::isfinite(value))
+    return;
+  const double before = g->r(id);
+  g->route[id].store(value, std::memory_order_relaxed);
+  // Splits, merges and the path mode change the plan.
+  if (id >= NAMB_R_SPLIT_A && before != value)
+    g->publish_chain();
+}
+
+double namb_route_get(int32_t id)
+{
+  if (!g || id < 0 || id >= NAMB_R_COUNT)
+    return 0.0;
+  if (id == NAMB_R_SPLIT_A || id == NAMB_R_MERGE_A || id == NAMB_R_SPLIT_B || id == NAMB_R_MERGE_B)
+  {
+    int sp = 0, m = 0;
+    g->pair_cols(id <= NAMB_R_MERGE_A ? 0 : 1, sp, m);
+    return (id == NAMB_R_SPLIT_A || id == NAMB_R_SPLIT_B) ? sp : m;
+  }
+  return g->r(id);
 }
 
 void namb_chain_clear(void)
@@ -1286,6 +1941,14 @@ void namb_block_label(int32_t index, const uint8_t* title, size_t title_len, con
   set_ir_length(b);
 }
 
+void namb_block_image(int32_t index, const uint8_t* url, size_t url_len)
+{
+  if (!g || index < 0 || size_t(index) >= g->blocks.size())
+    return;
+  const std::string u = to_string(url, url_len);
+  g->blocks[size_t(index)]->image = u.rfind("https://", 0) == 0 ? u : "";
+}
+
 uint64_t namb_block_info(int32_t index, uint8_t* buf, size_t cap)
 {
   if (!g || index < 0 || size_t(index) >= g->blocks.size())
@@ -1313,10 +1976,16 @@ int32_t namb_preset_save(const uint8_t* path, size_t len, const uint8_t* name, s
       jb["kind"] = b->kind == Block::Ir ? "ir" : "nam";
       jb["title"] = b->title;
       jb["gear"] = b->gear;
+      if (!b->image.empty())
+        jb["image"] = b->image;
       for (const auto& kp : kBlockParams)
         jb[kp.key] = b->p(kp.id);
+      jb["row"] = b->row;
+      jb["col"] = b->col;
       j["blocks"].push_back(jb);
     }
+    for (const auto& kr : kRouteKeys)
+      j["routing"][kr.key] = g->r(kr.id);
     const std::string out = to_string(path, len);
     std::ofstream f(out, std::ios::trunc);
     f << j.dump(2) << "\n";
@@ -1354,6 +2023,7 @@ int32_t namb_preset_load(const uint8_t* path, size_t len)
         throw std::runtime_error(base_name(pb.file) + ": " + ex.what());
       }
       b->title = pb.title;
+      b->image = pb.image.rfind("https://", 0) == 0 ? pb.image : "";
       b->gear = pb.gear;
       set_ir_length(*b);
       b->params[NAMB_B_ENABLED] = pb.enabled;
@@ -1361,12 +2031,38 @@ int32_t namb_preset_load(const uint8_t* path, size_t len)
       b->params[NAMB_B_OUTPUT_DB] = std::clamp(pb.out_db, -24.0, 24.0);
       b->params[NAMB_B_MIX] = std::clamp(pb.mix, 0.0, 1.0);
       b->params[NAMB_B_NORMALIZE] = pb.normalize;
+      for (const auto& [id, v] : pb.voice)
+        if (std::isfinite(v))
+          b->params[id] = v;
       b->prime();
       next.push_back(b);
+    }
+    // Slots: as saved, else the next free one after the previous block.
+    std::vector<bool> used(NAMB_ROWS * NAMB_COLS, false);
+    int cursor = 0;
+    for (size_t i = 0; i < next.size(); ++i)
+    {
+      const PresetBlock& pb = pr.blocks[i];
+      int slot = -1;
+      if (pb.row >= 0 && pb.row < NAMB_ROWS && pb.col >= 0 && pb.col < NAMB_COLS && !used[size_t(pb.row * NAMB_COLS + pb.col)])
+        slot = pb.row * NAMB_COLS + pb.col;
+      for (int k = cursor; slot < 0 && k < NAMB_ROWS * NAMB_COLS; ++k)
+        if (!used[size_t(k)])
+          slot = k;
+      if (slot < 0)
+        break;
+      used[size_t(slot)] = true;
+      cursor = slot + 1;
+      next[i]->row = slot / NAMB_COLS;
+      next[i]->col = slot % NAMB_COLS;
     }
     for (const auto& [id, v] : pr.params)
       if (std::isfinite(v))
         g->params[id].store(v, std::memory_order_relaxed);
+    g->reset_route();
+    for (const auto& [id, v] : pr.route)
+      if (std::isfinite(v) && id >= 0 && id < NAMB_R_COUNT)
+        g->route[id].store(v, std::memory_order_relaxed);
     g->blocks = std::move(next);
     g->publish_chain();
     g->preset_name = pr.name;
@@ -1381,11 +2077,18 @@ int32_t namb_preset_load(const uint8_t* path, size_t len)
 
 uint64_t namb_preset_name(uint8_t* buf, size_t cap) { return g ? copy_out(g->preset_name, buf, cap) : 0; }
 
-uint64_t namb_t3k_presets(uint8_t* buf, size_t cap)
+uint64_t namb_presets_dir(uint8_t* buf, size_t cap)
+{
+  const std::string dir = home_dir() + "/Music/NAM Blood/Presets";
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  return copy_out(dir, buf, cap);
+}
+
+uint64_t namb_presets(uint8_t* buf, size_t cap)
 {
   std::vector<std::pair<std::string, std::string>> found;
-  find_presets("/Library/Application Support/TONE3000/Presets", found);
-  find_presets(home_dir() + "/Library/Application Support/TONE3000/Presets", found);
+  find_presets(home_dir() + "/Music/NAM Blood/Presets", found);
   std::sort(found.begin(), found.end());
   std::string s;
   for (const auto& [name, path] : found)

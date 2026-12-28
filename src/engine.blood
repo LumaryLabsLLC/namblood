@@ -12,6 +12,10 @@ pub extern service Namb {
     fn chain_replace(index: i32, path: [u8]) -> i32 = "namb_chain_replace"
     fn chain_remove(index: i32) = "namb_chain_remove"
     fn chain_move(from: i32, to: i32) -> i32 = "namb_chain_move"
+    fn slot_insert(row: i32, col: i32, path: [u8]) -> i32 = "namb_slot_insert"
+    fn block_place(index: i32, row: i32, col: i32) -> i32 = "namb_block_place"
+    fn route_set(id: i32, value: f64) = "namb_route_set"
+    fn route_get(id: i32) -> f64 = "namb_route_get"
     fn chain_clear() = "namb_chain_clear"
     fn block_set(index: i32, param: i32, value: f64) = "namb_block_set"
     fn block_get(index: i32, param: i32) -> f64 = "namb_block_get"
@@ -20,7 +24,9 @@ pub extern service Namb {
     fn preset_save(path: [u8], name: [u8]) -> i32 = "namb_preset_save"
     fn preset_load(path: [u8]) -> i32 = "namb_preset_load"
     fn preset_name(mut buf: [u8]) -> u64 = "namb_preset_name"
-    fn t3k_presets(mut buf: [u8]) -> u64 = "namb_t3k_presets"
+    fn presets(mut buf: [u8]) -> u64 = "namb_presets"
+    fn block_image(index: i32, url: [u8]) = "namb_block_image"
+    fn presets_dir(mut buf: [u8]) -> u64 = "namb_presets_dir"
     fn get_param(id: i32) -> f64 = "namb_get_param"
     fn load_di(path: [u8]) -> i32 = "namb_load_di"
     fn device_count(capture: i32) -> i32 = "namb_device_count"
@@ -53,7 +59,27 @@ pub const B_INPUT_DB: i32 = 1
 pub const B_OUTPUT_DB: i32 = 2
 pub const B_MIX: i32 = 3
 pub const B_NORMALIZE: i32 = 4
-pub const MAX_BLOCKS: u64 = 6
+pub const B_BASS: i32 = 5
+pub const B_MID: i32 = 6
+pub const B_TREBLE: i32 = 7
+pub const B_PRESENCE: i32 = 8
+pub const B_TONE: i32 = 9
+pub const B_LOW_CUT_HZ: i32 = 10
+pub const B_HIGH_CUT_HZ: i32 = 11
+pub const B_PREDELAY_MS: i32 = 12
+// The grid, as in `namb.h`: 4 rows of 8 slots.
+pub const ROWS: u64 = 4
+pub const COLS: u64 = 8
+pub const MAX_BLOCKS: u64 = 32
+
+// Routing ids, as in `namb.h`.
+pub const R_LEVEL_DB: u64 = 0
+pub const R_PAN: u64 = 4
+pub const R_SPLIT_A: u64 = 8
+pub const R_MERGE_A: u64 = 9
+pub const R_SPLIT_B: u64 = 10
+pub const R_MERGE_B: u64 = 11
+pub const R_PARALLEL: u64 = 12
 
 // Meter ids.
 pub const M_IN: i32 = 0
@@ -102,8 +128,12 @@ pub fn preset_name_text() -> str needs { Namb } {
     read_text { mut b => Namb.preset_name(mut b) }
 }
 
-pub fn t3k_presets_text() -> str needs { Namb } {
-    read_text { mut b => Namb.t3k_presets(mut b) }
+pub fn presets_text() -> str needs { Namb } {
+    read_text { mut b => Namb.presets(mut b) }
+}
+
+pub fn presets_dir_text() -> str needs { Namb } {
+    read_text { mut b => Namb.presets_dir(mut b) }
 }
 
 /// Sets one engine parameter.

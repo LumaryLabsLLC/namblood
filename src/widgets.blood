@@ -32,6 +32,8 @@ pub fn gear_color(gear: str) -> ui.Color {
     if gear == "pedal" { return ui.Color.from_rgb(0x3d9bf0u32, 1.0) }
     if gear == "cab" { return ui.Color.from_rgb(0x8f6bf2u32, 1.0) }
     if gear == "outboard" { return ui.Color.from_rgb(0x2fc1a4u32, 1.0) }
+    if gear == "space" { return ui.Color.from_rgb(0xd9a03cu32, 1.0) }
+    if gear == "experimental" { return ui.Color.from_rgb(0xd264c4u32, 1.0) }
     ui.Color.from_rgb(0x7d7784u32, 1.0)
 }
 
@@ -232,9 +234,14 @@ priv fn paint_drop(mut c: ui.canvas.Ctx) {
     c.arc(ui.canvas.Pt.new(cx, cy), r * 0.62, 3.4, 4.2, shine)
 }
 
-pub fn logo(mut v: ui.View<Msg>) {
+/// The app icon when it has been uploaded, else a drawn blood drop.
+pub fn logo(mut v: ui.View<Msg>, icon: ui.ImageId) {
     v.row("logo", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-        v.canvas("drop", ui.Size { w: 20.0, h: 26.0 }) { mut c, _ => paint_drop(mut c) }
+        if icon.is_none() {
+            v.canvas("drop", ui.Size { w: 20.0, h: 26.0 }) { mut c, _ => paint_drop(mut c) }
+        } else {
+            v.image("icon", ui.Size { w: 30.0, h: 30.0 }, icon)
+        }
         v.row("word", ui.Box { w: .Hug, gap: 5.0, align: .Baseline }) { mut v =>
             txt(mut v, "nam", "NAM", 19.0, ui.FACE_BOLD, c_text())
             txt(mut v, "blood", "Blood", 19.0, ui.FACE_LIGHT, c_blood())

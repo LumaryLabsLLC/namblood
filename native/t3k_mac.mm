@@ -14,6 +14,9 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <map>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -378,6 +381,17 @@ Response api_get(const std::string& url, double timeout = 30.0)
 
 json api_json(const std::string& path) { return json::parse(api_get(kApi + path).body); }
 
+// The tone's first photo, if it has one.
+std::string first_image(const json& t)
+{
+  if (!t.is_object() || !t.contains("images") || !t["images"].is_array())
+    return "";
+  for (const auto& e : t["images"])
+    if (e.is_string() && e.get<std::string>().rfind("https://", 0) == 0)
+      return e.get<std::string>();
+  return "";
+}
+
 std::string tone_line(const json& t)
 {
   std::string creator = t.contains("user") ? jstr(t["user"], "username") : "";
@@ -390,7 +404,7 @@ std::string tone_line(const json& t)
   for (const std::string& f :
        {jstr(t, "id"), jstr(t, "title"), creator, jstr(t, "gear"), jstr(t, "format"), jstr(t, "models_count"),
         jstr(t, "downloads_count"), jstr(t, "favorites_count"), jlist(t, "sizes"), jlist(t, "makes"), jstr(t, "url"),
-        desc, jstr(t, "license")})
+        desc, jstr(t, "license"), first_image(t)})
     out += "\t" + field(f);
   return out + "\n";
 }
@@ -602,22 +616,47 @@ std::string sign_in(int prompt)
 // ---------------------------------------------------------------------------
 // Jobs
 
-std::string list_tones(int which, int page)
+// Trimmed, with inner runs of whitespace kept as typed.
+std::string trim(const std::string& in)
 {
-  static const char* paths[] = {"/tones/trending", "/tones/latest", "/tones/favorited", "/tones/downloaded",
-                                "/tones/created"};
+  size_t a = in.find_first_not_of(" \t\r\n"), b = in.find_last_not_of(" \t\r\n");
+  return a == std::string::npos ? "" : in.substr(a, b - a + 1);
+}
+
+// The request for one page of a library list, as the TONE3000 plugin builds it:
+//  - Hot with no text: /tones/trending[?gear=], the public top list.
+//  - Hot with text, and New: the catalog search, /tones/search (best match or newest).
+//  - Liked, Saved, Mine: the user's own stream, filtered by title text and gear.
+std::string list_path(int which, int page, const std::string& query, const std::string& gear)
+{
+  static const char* own[] = {"", "", "/tones/favorited", "/tones/downloaded", "/tones/created"};
   if (which < 0 || which > 4)
     throw Fail("unknown list");
-  std::string path = paths[which];
+  if (which == T3K_LIST_TRENDING && query.empty())
+    return gear.empty() ? "/tones/trending" : "/tones/trending?gear=" + url_encode(gear);
+  std::string qs = "?page=" + std::to_string(std::max(1, page)) + "&page_size=25";
+  if (!query.empty())
+    qs += "&query=" + url_encode(query);
   if (which >= 2)
-    path += "?page=" + std::to_string(std::max(1, page)) + "&page_size=25";
+    return std::string(own[which]) + qs + (gear.empty() ? "" : "&gear=" + url_encode(gear));
+  if (which == T3K_LIST_LATEST)
+    qs += "&sort=newest";
+  if (!gear.empty())
+    qs += "&gears=" + url_encode(gear);
+  return "/tones/search" + qs;
+}
+
+std::string list_tones(int which, int page, const std::string& raw_query, const std::string& gear)
+{
+  const std::string query = trim(raw_query);
+  const std::string path = list_path(which, page, query, gear);
   bool signed_in;
   {
     std::lock_guard<std::mutex> lock(st().mu);
     signed_in = !st().access.empty() || !st().refresh.empty();
   }
   json j;
-  if (which == T3K_LIST_TRENDING && !signed_in)
+  if (path.rfind("/tones/trending", 0) == 0 && !signed_in)
   {
     // Trending is public; everything else needs a session.
     auto r = http("GET", kApi + path);
@@ -625,6 +664,8 @@ std::string list_tones(int which, int page)
       throw Fail(api_message(r));
     j = json::parse(r.body);
   }
+  else if (!signed_in)
+    throw Fail(query.empty() ? "Sign in to TONE3000 to see this list." : "Sign in to TONE3000 to search.");
   else
     j = api_json(path);
   std::string out;
@@ -794,9 +835,246 @@ int32_t t3k_begin_sign_in(int32_t prompt)
   return start([prompt]() { return sign_in(prompt); });
 }
 
+// ---------------------------------------------------------------------------
+// Tone photos: fetched on a worker thread, cropped to a square thumbnail and kept in memory.
+// Downloads are cached on disk under ~/Library/Caches/NAM Blood/images.
+
+namespace images
+{
+struct Entry
+{
+  int state = 0; // 0 queued, 1 ready, -1 failed
+  std::vector<uint8_t> rgba;
+};
+std::mutex mu;
+std::condition_variable cv;
+std::map<std::string, Entry> cache;
+std::deque<std::string> queue;
+bool started = false;
+
+std::string cache_path(const std::string& url)
+{
+  unsigned char d[CC_SHA1_DIGEST_LENGTH];
+  CC_SHA1(url.data(), CC_LONG(url.size()), d);
+  static const char* hex = "0123456789abcdef";
+  std::string name;
+  for (unsigned char c : d)
+  {
+    name += hex[c >> 4];
+    name += hex[c & 15];
+  }
+  const char* home = std::getenv("HOME");
+  return std::string(home ? home : "/tmp") + "/Library/Caches/NAM Blood/images/" + name;
+}
+
+// Center-crops to a square and scales to side x side RGBA.
+bool decode(const std::string& bytes, std::vector<uint8_t>& out)
+{
+  @autoreleasepool
+  {
+    NSData* data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
+    NSImage* img = [[NSImage alloc] initWithData:data];
+    if (img == nil)
+      return false;
+    CGImageRef cg = [img CGImageForProposedRect:nil context:nil hints:nil];
+    if (cg == nullptr)
+      return false;
+    const double w = double(CGImageGetWidth(cg)), h = double(CGImageGetHeight(cg));
+    if (w < 1 || h < 1)
+      return false;
+    const int side = T3K_IMAGE_SIDE;
+    out.assign(size_t(side) * side * 4, 0);
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(out.data(), side, side, 8, size_t(side) * 4, space,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (ctx == nullptr)
+      return false;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    const double scale = std::max(side / w, side / h);
+    const double dw = w * scale, dh = h * scale;
+    CGContextDrawImage(ctx, CGRectMake((side - dw) / 2, (side - dh) / 2, dw, dh), cg);
+    CGContextRelease(ctx);
+    return true;
+  }
+}
+
+void work()
+{
+  for (;;)
+  {
+    std::string url;
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [] { return !queue.empty(); });
+      url = queue.front();
+      queue.pop_front();
+    }
+    std::vector<uint8_t> rgba;
+    bool ok = false;
+    try
+    {
+      const std::string path = cache_path(url);
+      std::string bytes;
+      std::ifstream in(path, std::ios::binary);
+      if (in)
+        bytes.assign(std::istreambuf_iterator<char>(in), {});
+      if (bytes.empty())
+      {
+        auto r = http("GET", url, "", "", "", 20.0);
+        if (r.status >= 200 && r.status < 300 && !r.body.empty())
+        {
+          bytes = r.body;
+          std::error_code ec;
+          std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+          std::ofstream(path, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
+        }
+      }
+      ok = !bytes.empty() && decode(bytes, rgba);
+    }
+    catch (...)
+    {
+      ok = false;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    Entry& e = cache[url];
+    e.state = ok ? 1 : -1;
+    e.rgba = std::move(rgba);
+  }
+}
+} // namespace images
+
+int64_t t3k_image(const uint8_t* url, size_t url_len, uint8_t* buf, size_t cap)
+{
+  const std::string u(reinterpret_cast<const char*>(url), url_len);
+  if (u.rfind("https://", 0) != 0)
+    return -1;
+  std::lock_guard<std::mutex> lock(images::mu);
+  if (!images::started)
+  {
+    images::started = true;
+    std::thread(images::work).detach();
+  }
+  auto it = images::cache.find(u);
+  if (it == images::cache.end())
+  {
+    images::cache[u] = images::Entry{};
+    images::queue.push_back(u);
+    images::cv.notify_one();
+    return 0;
+  }
+  if (it->second.state < 0)
+    return -1;
+  if (it->second.state == 0)
+    return 0;
+  const auto& px = it->second.rgba;
+  if (cap < px.size())
+    return -1;
+  std::memcpy(buf, px.data(), px.size());
+  return int64_t(px.size());
+}
+
+namespace
+{
+std::string home_path()
+{
+  const char* home = std::getenv("HOME");
+  return home ? home : "/tmp";
+}
+
+// The folders the app writes to, by number (see t3k.h).
+std::string app_folder(int32_t which)
+{
+  switch (which)
+  {
+  case 0: return home_path() + "/Music/NAM Blood/Presets";
+  case 1: return home_path() + "/Music/NAM Blood/TONE3000";
+  case 2: return home_path() + "/Music/NAM Blood/Imported";
+  case 3: return home_path() + "/Library/Caches/NAM Blood/images";
+  default: return "";
+  }
+}
+} // namespace
+
+uint64_t t3k_folder(int32_t which, uint8_t* buf, size_t cap)
+{
+  const std::string p = app_folder(which);
+  const size_t n = std::min(p.size(), cap);
+  std::memcpy(buf, p.data(), n);
+  return p.size();
+}
+
+int32_t t3k_reveal_folder(int32_t which)
+{
+  const std::string p = app_folder(which);
+  if (p.empty())
+    return -1;
+  std::error_code ec;
+  std::filesystem::create_directories(p, ec);
+  @autoreleasepool
+  {
+    NSURL* u = [NSURL fileURLWithPath:@(p.c_str()) isDirectory:YES];
+    return [[NSWorkspace sharedWorkspace] openURL:u] ? 0 : -1;
+  }
+}
+
+int64_t t3k_folder_bytes(int32_t which)
+{
+  const std::string p = app_folder(which);
+  std::error_code ec;
+  if (p.empty() || !std::filesystem::is_directory(p, ec))
+    return 0;
+  int64_t total = 0;
+  for (auto it = std::filesystem::recursive_directory_iterator(p, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+    if (it->is_regular_file(ec))
+      total += int64_t(it->file_size(ec));
+  return total;
+}
+
+int32_t t3k_clear_photo_cache(void)
+{
+  const std::string p = app_folder(3);
+  std::error_code ec;
+  if (!std::filesystem::is_directory(p, ec))
+    return 0;
+  for (auto it = std::filesystem::directory_iterator(p, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+    if (it->is_regular_file(ec))
+      std::filesystem::remove(it->path(), ec);
+  return 0;
+}
+
+int64_t t3k_app_icon(uint8_t* buf, size_t cap)
+{
+  std::string path;
+  @autoreleasepool
+  {
+    NSString* p = [[NSBundle mainBundle] pathForResource:@"NAMBlood-icon" ofType:@"png"];
+    if (p != nil)
+      path = p.UTF8String;
+  }
+  if (path.empty())
+    path = "icon/NAM-Blood-icon.png"; // running from the source tree
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return -1;
+  const std::string bytes((std::istreambuf_iterator<char>(in)), {});
+  std::vector<uint8_t> rgba;
+  if (!images::decode(bytes, rgba) || cap < rgba.size())
+    return -1;
+  std::memcpy(buf, rgba.data(), rgba.size());
+  return int64_t(rgba.size());
+}
+
 int32_t t3k_begin_list(int32_t list, int32_t page)
 {
-  return start([list, page]() { return list_tones(list, page); });
+  return start([list, page]() { return list_tones(list, page, "", ""); });
+}
+
+int32_t t3k_begin_search(int32_t list, int32_t page, const uint8_t* query, size_t query_len, const uint8_t* gear,
+                         size_t gear_len)
+{
+  std::string q = str(query, query_len), g = str(gear, gear_len);
+  return start([list, page, q, g]() { return list_tones(list, page, q, g); });
 }
 
 int32_t t3k_begin_tone(int64_t tone_id)

@@ -53,6 +53,11 @@ void t3k_sign_out(void);
 // picked tone with its models.
 int32_t t3k_begin_sign_in(int32_t prompt);
 int32_t t3k_begin_list(int32_t list, int32_t page);
+// One page of a list, narrowed by search text and a gear type ("amp-cab", "amp", "cab", "pedal",
+// "outboard", "space", "experimental"); either may be empty. Hot with no text is public; search
+// text, and every other list, need a session.
+int32_t t3k_begin_search(int32_t list, int32_t page, const uint8_t* query, size_t query_len, const uint8_t* gear,
+                         size_t gear_len);
 int32_t t3k_begin_tone(int64_t tone_id);  // T + M lines for one tone
 // Downloads model_url into ~/Music/NAM Blood/TONE3000/<folder>/<name>.<ext>.
 int32_t t3k_begin_download(const uint8_t* url, size_t url_len, const uint8_t* folder, size_t folder_len,
@@ -67,6 +72,24 @@ uint64_t t3k_result(uint8_t* buf, size_t cap);
 uint64_t t3k_error(uint8_t* buf, size_t cap);
 
 // Opens an https URL in the default browser. Returns 0 or -1.
+// Tone photos, as T3K_IMAGE_SIDE x T3K_IMAGE_SIDE RGBA thumbnails (center-cropped). Returns the
+// byte count when ready, 0 while it downloads in the background (call again later), -1 if it
+// failed or `cap` is too small. Only https URLs.
+#define T3K_IMAGE_SIDE 256
+int64_t t3k_image(const uint8_t* url, size_t url_len, uint8_t* buf, size_t cap);
+// The app icon as a T3K_IMAGE_SIDE square RGBA image (from the bundle, else icon/ in the
+// working folder). Returns the byte count, or -1.
+int64_t t3k_app_icon(uint8_t* buf, size_t cap);
+
+// The app's folders: 0 presets, 1 TONE3000 downloads, 2 imported presets, 3 photo cache.
+uint64_t t3k_folder(int32_t which, uint8_t* buf, size_t cap);
+// Opens folder `which` in Finder, creating it if needed.
+int32_t t3k_reveal_folder(int32_t which);
+// Bytes of files in folder `which` (and below).
+int64_t t3k_folder_bytes(int32_t which);
+// Deletes the downloaded photos. Photos on screen stay until the app restarts.
+int32_t t3k_clear_photo_cache(void);
+
 int32_t t3k_open_url(const uint8_t* url, size_t len);
 
 #ifdef __cplusplus
