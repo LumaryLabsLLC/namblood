@@ -1,0 +1,59 @@
+/// Renders the window offscreen through the GPU and saves it as a PNG, for screenshots
+/// and visual checks without a display: `blood run namblood.snapshot.main -- out.png [loaded]`.
+namespace namblood.snapshot
+
+priv const W: f32 = 1220.0
+priv const H: f32 = 840.0
+
+/// A state that shows every panel filled in.
+pub fn demo_state() -> namblood.App {
+    let lib_text = "T\t129116\tFender Twin Reverb\tkogew666\tamp-cab\tnam\t1\t9263\t51\nT\t124373\tMarshall JTM-100 Black Flag 1967 - Crunch\tamalgamaudio\tamp-cab\tnam\t1\t26633\t264\nT\t121614\tMarshall Silver Jubilee 2555 1987 - Drive\tamalgamaudio\tamp-cab\tnam\t1\t49635\t503\nT\t9\tKlon Centaur\tpedalhead\tpedal\tnam\t4\t18200\t731\nT\t10\tMesa 4x12 V30 Pack\tcabguy\tcab\tir\t12\t7400\t190\nT\t11\tDumble ODS Clean\ttonechaser\tamp\tnam\t6\t3100\t88\n"
+    namblood.App {
+        model: .Some(namblood.parse_model_info("name=Silver Jubilee Drive\narchitecture=WaveNet\ngear_make=Marshall\ngear_model=2555 Silver Jubilee\ngear_type=amp\ntone_type=hi_gain\nmodeled_by=amalgamaudio\nsample_rate=48000\nloudness_db=-21.4\n"))
+        model_tone: "Marshall Silver Jubilee 2555 1987 - Drive"
+        ir_name: "V30 4x12 SM57"
+        running: true
+        inputs: ["Scarlett 2i2 USB"]
+        outputs: ["Scarlett 2i2 USB"]
+        in_sel: .Some(0)
+        out_sel: .Some(0)
+        rig: namblood.Rig { input_db: 3.0, gate_db: -62.0, bass: 6.2, mid: 4.5, treble: 6.8, output_db: -6.0 }
+        meters: namblood.Meters { in_db: -14.0, out_db: -7.5, gate_db: 0.0, cpu: 18.4, rate: 48000.0, block: 128.0 }
+        lib: namblood.Library { tones: namblood.parse_records(lib_text).tones, signed_in: true, user: "adib", key: "t3k_pub_demo" }
+        status: "Loaded Silver Jubilee Drive."
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, namblood.Namb, namblood.T3k } {
+        let args = std.os.args()
+        let out = args.get_cloned(0) ?? "snapshot.png"
+        let mode = args.get_cloned(1) ?? ""
+        // `live` builds the real first-run state: engine, devices and the TONE3000 Trending list.
+        let s = if mode == "live" { namblood.initial_state() } else if mode.is_empty() { namblood.App { inputs: ["Built-in Microphone"], outputs: ["Speakers"] } } else { demo_state() }
+        let sh = ui.Window.open(W, H, "NAM Blood", .Dark, ui.SurfaceMode.Standard { start_hidden: true })
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+        let w = ui.Scene.open<namblood.Msg>(64, W, H)
+        let text = w.slab.laid.begin_host(sh)
+        let kind = w.step_host_text_with(s, mut sh, text, namblood.draw)
+        w.slab.laid.end_host()
+        let _ = sh.present_offscreen(mut w, kind, w.wants_frame())
+        let sz = sh.pixel_size()
+        if sz.is_empty() { return 3u8 }
+        let total = sz.byte_len()
+        let px = Vec.filled<u8>(total, 0u8)
+        if sh.read_pixels(mut px) != total { return 4u8 }
+        // BGRA -> RGBA
+        for i in 0..total / 4 {
+            let b = px[i * 4]
+            let r = px[i * 4 + 2]
+            px[i * 4] = r
+            px[i * 4 + 2] = b
+        }
+        let img = image.Image { w: sz.w, h: sz.h, pixels: move px }
+        let png = image.png_encode(img) catch { _ => return 5u8 }
+        std.sys.Fs.write(out, png) catch { _ => return 6u8 }
+        0u8
+    }
+}

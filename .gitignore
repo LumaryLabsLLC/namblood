@@ -1,0 +1,7 @@
+# Build output
+/build/
+/vendor/
+# Fetched by `make deps`
+/third_party/
+# macOS
+.DS_Store

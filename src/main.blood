@@ -1,0 +1,1049 @@
+/// The NAM Blood window: state, messages, `draw` and `on`.
+namespace namblood
+
+// ---------------------------------------------------------------------------
+// State
+
+/// What the engine reports about the loaded amp model.
+@derive(Eq, Show)
+pub struct ModelInfo {
+    pub name: str = ""
+    pub architecture: str = ""
+    pub gear: str = ""
+    pub modeled_by: str = ""
+    pub tone_type: str = ""
+    pub sample_rate: str = ""
+    pub loudness: str = ""
+}
+
+/// Live readings, refreshed by `Msg.Tick` while audio runs.
+@derive(Copy, Eq, Show)
+pub struct Meters {
+    pub in_db: f32 = -180.0
+    pub out_db: f32 = -180.0
+    pub gate_db: f32 = 0.0
+    pub cpu: f32 = 0.0
+    pub rate: f32 = 0.0
+    pub block: f32 = 0.0
+    pub di_pos: f32 = 0.0
+    pub xruns: f32 = 0.0
+}
+
+/// The knobs and switches, mirrored into the engine with `set_param`.
+@derive(Copy, Eq, Show)
+pub struct Rig {
+    pub input_db: f32 = 0.0
+    pub output_db: f32 = 0.0
+    pub gate_db: f32 = -100.0
+    pub bass: f32 = 5.0
+    pub mid: f32 = 5.0
+    pub treble: f32 = 5.0
+    pub bypass: bool = false
+    pub ir_on: bool = true
+    pub normalize: bool = true
+    pub tone_on: bool = true
+    pub source: u64 = 0
+    pub in_channel: u64 = 0
+}
+
+/// The TONE3000 job in flight, so its result goes to the right place.
+@derive(Copy, Eq, Show)
+pub enum Job { Idle, List, Tone, Download, SignIn, Browse }
+
+/// The TONE3000 library sidebar.
+pub struct Library {
+    pub tab: u64 = LIB_TRENDING
+    pub tones: Vec<Tone> = []
+    pub page: u64 = 1
+    pub pages: u64 = 1
+    pub open: Option<Tone> = .None
+    pub captures: Vec<Capture> = []
+    pub job: Job = .Idle
+    pub loading_capture: Option<u64> = .None
+    pub signed_in: bool = false
+    pub user: str = ""
+    pub key: str = ""
+    pub key_draft: str = ""
+    pub editing_key: bool = false
+    pub note: str = ""
+    /// Where the downloaded file goes once it lands: `.nam` models or `ir` cabs.
+    pub pending_format: str = ""
+    pub pending_title: str = ""
+}
+
+pub struct App {
+    pub model: Option<ModelInfo> = .None
+    pub model_tone: str = ""
+    pub ir_name: str = ""
+    pub di_name: str = ""
+    pub rig: Rig = Rig {}
+    pub grab: f32 = 0.0
+    pub running: bool = false
+    pub output_only: bool = false
+    pub ticking: bool = false
+    pub inputs: Vec<str> = []
+    pub outputs: Vec<str> = []
+    pub in_sel: Option<u64> = .None
+    pub out_sel: Option<u64> = .None
+    pub in_open: bool = false
+    pub out_open: bool = false
+    pub meters: Meters = Meters {}
+    pub lib: Library = Library {}
+    pub status: str = "Pick a capture from TONE3000 or open a .nam file, then press Start audio."
+    pub status_bad: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Noop
+    LoadModel
+    ClearModel
+    LoadIr
+    ClearIr
+    LoadDi
+    Render
+    ToggleAudio
+    Tick
+    Knob { id: u64, dy: f32, phase: u8 }
+    KnobStep { id: u64 }
+    Flip { id: u64 }
+    Source { ix: u64 }
+    Channel { ix: u64 }
+    OpenInputs
+    OpenOutputs
+    PickInput { ix: u64 }
+    PickOutput { ix: u64 }
+    RefreshDevices
+    // TONE3000
+    LibTab { ix: u64 }
+    LibPage { next: bool }
+    OpenTone { ix: u64 }
+    CloseTone
+    LoadCapture { ix: u64 }
+    Browse
+    SignIn
+    SignOut
+    CancelJob
+    EditKey
+    KeyDraft { text: str }
+    SaveKey
+    OpenWeb { url: str }
+}
+
+priv const TICK_MS: i64 = 33
+/// Width of the macOS window buttons plus a gap: Blood windows draw under a transparent title bar.
+priv const TRAFFIC_LIGHTS_W: f32 = 86.0
+pub const T3K_HOME: str = "https://www.tone3000.com"
+pub const T3K_API_DOCS: str = "https://www.tone3000.com/api"
+
+// ---------------------------------------------------------------------------
+// Pure helpers (tested in main_tests.blood)
+
+/// Parses the engine's `key=value` lines into a `ModelInfo`.
+pub fn parse_model_info(text: str) -> ModelInfo {
+    let m = ModelInfo {}
+    let make = ""
+    let model = ""
+    let gear_type = ""
+    for line in text.lines() {
+        let at = line.find("=") ?? std.u64.MAX
+        if at == std.u64.MAX { continue }
+        let key = line[0..at].clone()
+        let value = line[at + 1..line.len()].clone()
+        match key {
+            "name" => m.name = value
+            "architecture" => m.architecture = value
+            "modeled_by" => m.modeled_by = value
+            "tone_type" => m.tone_type = value
+            "sample_rate" => m.sample_rate = value
+            "loudness_db" => m.loudness = value
+            "gear_make" => make = value
+            "gear_model" => model = value
+            "gear_type" => gear_type = value
+            _ => {}
+        }
+    }
+    let parts: Vec<str> = []
+    if !make.is_empty() { parts.push(make) }
+    if !model.is_empty() { parts.push(model) }
+    if !gear_type.is_empty() { parts.push("(${gear_type})") }
+    m.gear = std.text.join(parts, " ")
+    m
+}
+
+/// The file name without folders or extension.
+pub fn file_stem(path: str) -> str {
+    let start = loop (i: u64 = path.len()) {
+        if i == 0 { break 0u64 }
+        if path.byte(i - 1) == 47u8 { break i }
+        continue(i - 1)
+    }
+    let name = path[start..path.len()].clone()
+    let dot = loop (i: u64 = name.len()) {
+        if i == 0 { break name.len() }
+        if name.byte(i - 1) == 46u8 { break i - 1 }
+        continue(i - 1)
+    }
+    if dot == 0 { name } else { name[0..dot].clone() }
+}
+
+/// `x` with one decimal, such as `-12.5` or `3.0`.
+pub fn fixed1(x: f32) -> str {
+    let tenths = std.f32.round(x * 10.0).to_i64()
+    let neg = tenths < 0
+    let a = if neg { 0i64 - tenths } else { tenths }
+    let sign = if neg { "-" } else { "" }
+    "${sign}${a / 10}.${a % 10}"
+}
+
+/// A gain for display, with an explicit plus sign.
+pub fn db_label(db: f32) -> str {
+    if db > 0.04 { "+${fixed1(db)} dB" } else { "${fixed1(db)} dB" }
+}
+
+/// Maps a dBFS level onto 0..1 for a meter spanning -60..0 dB.
+pub fn meter_fill(db: f32) -> f32 {
+    if db <= -60.0 { return 0.0 }
+    if db >= 0.0 { return 1.0 }
+    (db + 60.0) / 60.0
+}
+
+/// The gate threshold for display.
+pub fn gate_label(db: f32) -> str {
+    if db <= -99.5 { "Off" } else { "${fixed1(db)} dB" }
+}
+
+/// A knob's range.
+@derive(Copy, Eq, Show)
+pub struct Range { pub min: f32, pub max: f32 }
+
+pub fn knob_range(id: u64) -> Range {
+    if id == P_INPUT { return Range { min: -24.0, max: 24.0 } }
+    if id == P_OUTPUT { return Range { min: -40.0, max: 12.0 } }
+    if id == P_GATE { return Range { min: -100.0, max: -20.0 } }
+    Range { min: 0.0, max: 10.0 }
+}
+
+pub fn rig_value(r: Rig, id: u64) -> f32 {
+    if id == P_INPUT { return r.input_db }
+    if id == P_OUTPUT { return r.output_db }
+    if id == P_GATE { return r.gate_db }
+    if id == P_BASS { return r.bass }
+    if id == P_MID { return r.mid }
+    if id == P_TREBLE { return r.treble }
+    0.0
+}
+
+pub fn knob_ratio(r: Rig, id: u64) -> f32 {
+    let k = knob_range(id)
+    (rig_value(r, id) - k.min) / (k.max - k.min)
+}
+
+/// The value after dragging `dy` points from `start` (up turns it up): 200 pt spans the range.
+pub fn drag_value(id: u64, start: f32, dy: f32) -> f32 {
+    let k = knob_range(id)
+    let v = start - dy * (k.max - k.min) / 200.0
+    let stepped = if k.max - k.min > 20.0 { std.f32.round(v * 2.0) / 2.0 } else { std.f32.round(v * 10.0) / 10.0 }
+    std.num.clamp<f32>(stepped, k.min, k.max)
+}
+
+/// Applies one knob to the rig.
+pub fn apply_param(mut r: Rig, id: u64, value: f32) {
+    if id == P_INPUT { r.input_db = value }
+    else if id == P_OUTPUT { r.output_db = value }
+    else if id == P_GATE { r.gate_db = value }
+    else if id == P_BASS { r.bass = value }
+    else if id == P_MID { r.mid = value }
+    else if id == P_TREBLE { r.treble = value }
+}
+
+priv fn bool_param(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
+
+/// Flips a switch and returns its new engine value.
+pub fn flip(mut r: Rig, id: u64) -> f32 {
+    if id == P_BYPASS { r.bypass = !r.bypass; return bool_param(r.bypass) }
+    if id == P_IR_ON { r.ir_on = !r.ir_on; return bool_param(r.ir_on) }
+    if id == P_NORMALIZE { r.normalize = !r.normalize; return bool_param(r.normalize) }
+    if id == P_TONE_ON { r.tone_on = !r.tone_on; return bool_param(r.tone_on) }
+    0.0
+}
+
+/// Whether a list needs a TONE3000 session (only Trending is public).
+pub fn tab_needs_sign_in(tab: u64) -> bool { tab != LIB_TRENDING }
+
+// ---------------------------------------------------------------------------
+// Draw: top bar
+
+priv fn draw_topbar(s: App, mut v: ui.View<Msg>) {
+    // macOS draws the traffic-light buttons over the window's top-left corner, so the bar leaves room for them.
+    let st = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets { left: TRAFFIC_LIGHTS_W, top: 10.0, right: 20.0, bottom: 10.0 } })
+    v.row("top", ui.Box { align: .Center, gap: 14.0, style: st }) { mut v =>
+        logo(mut v)
+        txt(mut v, "sub", "Neural Amp Modeler", 12.0, ui.FACE_REGULAR, c_muted())
+        v.space()
+        if s.running {
+            let m = s.meters
+            chip(mut v, "live", "LIVE", c_bg(), if m.xruns > 0.0 { c_warn() } else { c_ok() })
+            let info = "${fixed1(m.rate / 1000.0)} kHz  ·  ${m.block.to_u64()} frames  ·  DSP ${fixed1(m.cpu)}%"
+            txt(mut v, "info", info, 11.5, ui.FACE_TABULAR_MONO, c_muted())
+        }
+        let kind: ui.kit.ButtonKind = if s.running { .Secondary } else { .Primary }
+        let label = if s.running { "Stop audio" } else { "Start audio" }
+        ui.kit.button(mut v, "power", label, ui.kit.ButtonStyle { kind, size: .Md }, .Dark, Msg.ToggleAudio)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Draw: TONE3000 library
+
+priv fn spinner_row(mut v: ui.View<Msg>, key: str, label: str) {
+    v.row(key, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 10.0) }) { mut v =>
+        ui.kit.spinner(mut v, "spin", 14.0, c_blood())
+        txt(mut v, "t", label, 12.0, ui.FACE_REGULAR, c_muted())
+    }
+}
+
+priv fn draw_lib_header(s: App, mut v: ui.View<Msg>) {
+    v.col("head", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("brand", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.row("word", ui.Box { w: .Hug, align: .Baseline }) { mut v =>
+                txt(mut v, "a", "TONE", 16.0, ui.FACE_BOLD, c_text())
+                txt(mut v, "b", "3000", 16.0, ui.FACE_LIGHT, c_text())
+            }
+            v.space()
+            link(mut v, "site", "tone3000.com ↗", c_muted(), Msg.OpenWeb { url: T3K_HOME })
+        }
+        ui.kit.button(mut v, "browse", "Browse the full catalog", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.Browse)
+        ui.kit.segments(mut v, "tabs", ["Hot", "New", "Liked", "Saved", "Mine"], s.lib.tab, 312.0, .Dark) { ix => Msg.LibTab { ix } }
+    }
+}
+
+priv fn tone_row(mut v: ui.View<Msg>, ix: u64, t: Tone) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.all(8.0)
+        radius: 10.0
+        corners: .Rounded
+        hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.05))
+        pressed_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.10))
+    })
+    v.row_ix(ix, ui.Box { gap: 11.0, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.OpenTone { ix })
+        gear_tile(mut v, "tile", t.gear, 42.0)
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            txt(mut v, "title", t.title, 13.0, ui.FACE_SEMIBOLD, c_text())
+            txt(mut v, "by", "${t.creator}  ·  ${gear_label(t.gear)}  ·  ${t.format.upper()}", 11.0, ui.FACE_REGULAR, c_muted())
+            let files = if t.models == 1 { "1 file" } else { "${t.models} files" }
+            txt(mut v, "counts", "↓ ${compact(t.downloads)}    ♥ ${compact(t.favorites)}    ${files}", 10.5, ui.FACE_TABULAR_MONO, c_muted())
+        }
+    }
+}
+
+priv fn draw_tone_list(s: App, mut v: ui.View<Msg>) {
+    if s.lib.job == Job.List && s.lib.tones.is_empty() {
+        spinner_row(mut v, "loading", "Loading tones…")
+        return
+    }
+    if tab_needs_sign_in(s.lib.tab) && !s.lib.signed_in {
+        v.col("signin", ui.Box { gap: 6.0, pad: ui.Insets.xy(4.0, 10.0) }) { mut v =>
+            txt(mut v, "t", "Sign in to see this list.", 12.5, ui.FACE_SEMIBOLD, c_soft())
+            txt(mut v, "u", "Trending is public. Latest, your liked and saved tones and your own uploads need a TONE3000 account.", 11.5, ui.FACE_REGULAR, c_muted())
+        }
+        return
+    }
+    if s.lib.tones.is_empty() {
+        let note = if s.lib.note.is_empty() { "Nothing here yet." } else { s.lib.note.clone() }
+        v.col("empty", ui.Box { pad: ui.Insets.xy(4.0, 10.0) }) { mut v => txt(mut v, "t", note, 12.0, ui.FACE_REGULAR, c_muted()) }
+        return
+    }
+    v.scroll("list", ui.Box { gap: 2.0, h: .Fill }) { mut v =>
+        for i in 0..s.lib.tones.len() {
+            tone_row(mut v, i, s.lib.tones[i].clone())
+        }
+        if s.lib.pages > 1 {
+            v.row("pager", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 8.0) }) { mut v =>
+                if s.lib.page > 1 { link(mut v, "prev", "← Previous", c_soft(), Msg.LibPage { next: false }) }
+                v.space()
+                txt(mut v, "n", "${s.lib.page} / ${s.lib.pages}", 11.0, ui.FACE_TABULAR_MONO, c_muted())
+                v.space()
+                if s.lib.page < s.lib.pages { link(mut v, "next", "Next →", c_soft(), Msg.LibPage { next: true }) }
+            }
+        }
+    }
+}
+
+priv fn draw_tone_detail(s: App, t: Tone, mut v: ui.View<Msg>) {
+    v.scroll("detail", ui.Box { gap: 12.0, h: .Fill }) { mut v =>
+        link(mut v, "back", "← Library", c_soft(), Msg.CloseTone)
+        v.row("hero", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            gear_tile(mut v, "tile", t.gear, 58.0)
+            v.col("t", ui.Box { gap: 4.0 }) { mut v =>
+                txt(mut v, "title", t.title, 16.0, ui.FACE_BOLD, c_text())
+                txt(mut v, "by", "by ${t.creator}", 12.0, ui.FACE_MEDIUM, c_blood())
+            }
+        }
+        v.row("chips", ui.Box { gap: 6.0 }) { mut v =>
+            chip(mut v, "gear", gear_label(t.gear), c_soft(), c_raised())
+            chip(mut v, "fmt", t.format.upper(), c_soft(), c_raised())
+            if !t.license.is_empty() { chip(mut v, "lic", t.license.upper(), c_soft(), c_raised()) }
+        }
+        if !t.makes.is_empty() { txt(mut v, "makes", t.makes, 11.5, ui.FACE_MEDIUM, c_soft()) }
+        if !t.description.is_empty() { txt(mut v, "desc", t.description, 11.5, ui.FACE_REGULAR, c_muted()) }
+        v.row("stats", ui.Box { align: .Center }) { mut v =>
+            txt(mut v, "n", "↓ ${compact(t.downloads)}    ♥ ${compact(t.favorites)}", 11.0, ui.FACE_TABULAR_MONO, c_muted())
+            v.space()
+            link(mut v, "web", "Open on TONE3000 ↗", c_soft(), Msg.OpenWeb { url: t.url.clone() })
+        }
+        eyebrow(mut v, "files", "Captures", c_muted())
+        if s.lib.job == Job.Tone {
+            spinner_row(mut v, "loading", "Fetching files…")
+        } else if !s.lib.signed_in {
+            txt(mut v, "need", "Sign in to TONE3000 to download these captures.", 12.0, ui.FACE_REGULAR, c_soft())
+            button(mut v, "signin", "Sign in", .Primary, Msg.SignIn)
+        } else if s.lib.captures.is_empty() {
+            txt(mut v, "none", "No downloadable files for this tone.", 12.0, ui.FACE_REGULAR, c_muted())
+        }
+        for i in 0..s.lib.captures.len() {
+            let c = s.lib.captures[i].clone()
+            let st = v.style(ui.Style { bg: .Some(c_raised()), radius: 8.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 8.0) })
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: st }) { mut v =>
+                v.col("n", ui.Box { gap: 2.0 }) { mut v =>
+                    txt(mut v, "name", c.name, 12.5, ui.FACE_MEDIUM, c_text())
+                    let arch = if c.architecture.is_empty() { "" } else { "  ·  A${c.architecture}" }
+                    txt(mut v, "meta", "${c.size}${arch}", 10.5, ui.FACE_TABULAR_MONO, c_muted())
+                }
+                if s.lib.loading_capture is .Some(at) && at == i {
+                    ui.kit.spinner(mut v, "spin", 14.0, c_blood())
+                } else {
+                    button(mut v, "load", "Load", .Secondary, Msg.LoadCapture { ix: i })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_account(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(panel(c_panel(), c_line(), 12.0))
+    v.col("account", ui.Box { gap: 8.0, style: st }) { mut v =>
+        if s.lib.job == Job.SignIn || s.lib.job == Job.Browse {
+            v.row("wait", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.spinner(mut v, "spin", 14.0, c_blood())
+                txt(mut v, "t", "Finish in your browser…", 12.0, ui.FACE_REGULAR, c_soft())
+                v.space()
+                link(mut v, "cancel", "Cancel", c_muted(), Msg.CancelJob)
+            }
+        } else if s.lib.editing_key || s.lib.key.is_empty() {
+            txt(mut v, "k", "Your TONE3000 publishable key", 11.5, ui.FACE_SEMIBOLD, c_soft())
+            v.field("key", "t3k_pub_…", s.lib.key_draft, ui.FieldSpec { h: .Fixed { pt: 30.0 } }) { move text => Msg.KeyDraft { text: move text } }
+            v.row("actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                button(mut v, "save", "Save key", .Primary, Msg.SaveKey)
+                v.space()
+                link(mut v, "get", "Get a key ↗", c_muted(), Msg.OpenWeb { url: T3K_API_DOCS })
+            }
+        } else if s.lib.signed_in {
+            v.row("who", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                chip(mut v, "dot", "●", c_ok(), ui.Color.clear())
+                txt(mut v, "u", if s.lib.user.is_empty() { "Signed in" } else { "@${s.lib.user}" }, 12.0, ui.FACE_SEMIBOLD, c_text())
+                v.space()
+                link(mut v, "key", "Key", c_muted(), Msg.EditKey)
+                link(mut v, "out", "Sign out", c_muted(), Msg.SignOut)
+            }
+        } else {
+            v.row("who", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                button(mut v, "in", "Sign in to TONE3000", .Secondary, Msg.SignIn)
+                v.space()
+                link(mut v, "key", "Key", c_muted(), Msg.EditKey)
+            }
+        }
+    }
+}
+
+priv fn draw_library(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets.all(16.0) })
+    v.col("library", ui.Box { w: .Fixed { pt: 344.0 }, h: .Fill, gap: 12.0, style: st }) { mut v =>
+        if s.lib.open is .Some(t) {
+            draw_tone_detail(s, t.clone(), mut v)
+        } else {
+            draw_lib_header(s, mut v)
+            draw_tone_list(s, mut v)
+        }
+        draw_account(s, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Draw: the amp
+
+priv fn draw_faceplate(s: App, mut v: ui.View<Msg>) {
+    let r = s.rig
+    let st = v.style(panel(c_plate(), c_plate_edge(), 22.0))
+    v.col("amp", ui.Box { gap: 18.0, style: st }) { mut v =>
+        v.row("ident", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.col("name", ui.Box { gap: 5.0 }) { mut v =>
+                if s.model is .Some(m) {
+                    txt(mut v, "title", m.name, 22.0, ui.FACE_BOLD, c_cream())
+                    let line: Vec<str> = []
+                    if !m.gear.is_empty() { line.push(m.gear.clone()) }
+                    if !s.model_tone.is_empty() && s.model_tone != m.name { line.push(s.model_tone.clone()) }
+                    if !m.modeled_by.is_empty() { line.push("captured by ${m.modeled_by}") }
+                    if !line.is_empty() { txt(mut v, "gear", std.text.join(line, "  ·  "), 12.0, ui.FACE_REGULAR, c_cream().with_alpha(0.62)) }
+                } else {
+                    txt(mut v, "title", "No amp loaded", 22.0, ui.FACE_BOLD, c_cream().with_alpha(0.55))
+                    txt(mut v, "gear", "Pick a capture in the TONE3000 library, or open a .nam file.", 12.0, ui.FACE_REGULAR, c_cream().with_alpha(0.45))
+                }
+            }
+            if s.model is .Some(m) {
+                v.row("badges", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    if !m.architecture.is_empty() { chip(mut v, "arch", m.architecture, c_cream(), c_blood_dim()) }
+                    if !m.tone_type.is_empty() { chip(mut v, "tone", m.tone_type, c_cream(), c_blood_dim()) }
+                }
+            }
+            v.row("file", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                if s.model is .Some(_) { link(mut v, "clear", "Eject", c_cream().with_alpha(0.55), Msg.ClearModel) }
+                button(mut v, "load", "Open .nam…", .Secondary, Msg.LoadModel)
+            }
+        }
+        let rule = v.style(ui.Style { bg: .Some(c_plate_edge()) })
+        v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+        v.row("knobs", ui.Box { justify: .SpaceBetween, align: .Start }) { mut v =>
+            knob(mut v, "input", "Input", db_label(r.input_db), knob_ratio(r, P_INPUT), P_INPUT, true)
+            knob(mut v, "gate", "Gate", gate_label(r.gate_db), knob_ratio(r, P_GATE), P_GATE, r.gate_db > -99.5)
+            knob(mut v, "bass", "Bass", fixed1(r.bass), knob_ratio(r, P_BASS), P_BASS, r.tone_on)
+            knob(mut v, "mid", "Middle", fixed1(r.mid), knob_ratio(r, P_MID), P_MID, r.tone_on)
+            knob(mut v, "treble", "Treble", fixed1(r.treble), knob_ratio(r, P_TREBLE), P_TREBLE, r.tone_on)
+            knob(mut v, "output", "Output", db_label(r.output_db), knob_ratio(r, P_OUTPUT), P_OUTPUT, true)
+        }
+        v.row("switches", ui.Box { gap: 22.0, align: .Center }) { mut v =>
+            v.row("s1", ui.Box { w: .Fixed { pt: 116.0 } }) { mut v => ui.kit.switch_compact(mut v, "tone", "EQ", r.tone_on, Msg.Flip { id: P_TONE_ON }, .Dark) }
+            v.row("s2", ui.Box { w: .Fixed { pt: 178.0 } }) { mut v => ui.kit.switch_compact(mut v, "normalize", "Normalize", r.normalize, Msg.Flip { id: P_NORMALIZE }, .Dark) }
+            v.row("s3", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v => ui.kit.switch_compact(mut v, "bypass", "Bypass", r.bypass, Msg.Flip { id: P_BYPASS }, .Dark) }
+            v.space()
+            txt(mut v, "hint", "Drag a knob up or down", 10.5, ui.FACE_REGULAR, c_cream().with_alpha(0.32))
+        }
+    }
+}
+
+priv fn draw_cab(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(panel(c_panel(), c_line(), 16.0))
+    v.col("cab", ui.Box { gap: 10.0, style: st }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            eyebrow(mut v, "h", "Cabinet IR", c_muted())
+            v.space()
+            if !s.ir_name.is_empty() {
+                v.row("sw", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v => ui.kit.switch_compact(mut v, "on", "On", s.rig.ir_on, Msg.Flip { id: P_IR_ON }, .Dark) }
+            }
+        }
+        if s.ir_name.is_empty() {
+            txt(mut v, "none", "None. Amp + cab captures already include one.", 12.0, ui.FACE_REGULAR, c_muted())
+        } else {
+            txt(mut v, "name", s.ir_name, 14.0, ui.FACE_SEMIBOLD, c_text())
+        }
+        v.row("actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            button(mut v, "load", "Open IR…", .Secondary, Msg.LoadIr)
+            if !s.ir_name.is_empty() { link(mut v, "clear", "Remove", c_muted(), Msg.ClearIr) }
+        }
+    }
+}
+
+priv fn draw_levels(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(panel(c_panel(), c_line(), 16.0))
+    v.col("levels", ui.Box { gap: 12.0, style: st }) { mut v =>
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            eyebrow(mut v, "h", "Levels", c_muted())
+            v.space()
+            if s.rig.gate_db > -99.5 && s.running {
+                let closed = s.meters.gate_db < -6.0
+                chip(mut v, "gate", if closed { "GATE CLOSED" } else { "GATE OPEN" }, c_bg(), if closed { c_warn() } else { c_ok() })
+            }
+        }
+        led_meter(mut v, "in", "IN", s.meters.in_db, 230.0)
+        led_meter(mut v, "out", "OUT", s.meters.out_db, 230.0)
+        if s.meters.xruns > 0.0 {
+            txt(mut v, "xruns", "${s.meters.xruns.to_u64()} late blocks: try a Lite or Feather capture.", 11.5, ui.FACE_REGULAR, c_warn())
+        }
+    }
+}
+
+priv fn draw_io(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(panel(c_panel(), c_line(), 16.0))
+    v.col("io", ui.Box { gap: 10.0, style: st }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            eyebrow(mut v, "h", "Audio", c_muted())
+            v.space()
+            link(mut v, "refresh", "Rescan", c_muted(), Msg.RefreshDevices)
+        }
+        ui.kit.segments(mut v, "source", ["Guitar in", "DI file loop"], s.rig.source, 300.0, .Dark) { ix => Msg.Source { ix } }
+        if s.rig.source == 0 {
+            txt(mut v, "l", "Input", 11.0, ui.FACE_MEDIUM, c_muted())
+            ui.kit.select(mut v, "indev", "System default", s.inputs, s.in_sel, s.in_open, .Dark, Msg.OpenInputs) { ix => Msg.PickInput { ix } }
+            ui.kit.segments(mut v, "ch", ["Guitar on ch 1", "Guitar on ch 2"], s.rig.in_channel, 300.0, .Dark) { ix => Msg.Channel { ix } }
+        } else {
+            v.row("di", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                txt(mut v, "name", if s.di_name.is_empty() { "No DI loaded" } else { s.di_name.clone() }, 13.0, ui.FACE_MEDIUM, c_text())
+                v.space()
+                link(mut v, "render", "Render…", c_muted(), Msg.Render)
+                button(mut v, "load", "Open DI…", .Secondary, Msg.LoadDi)
+            }
+            if s.running && !s.di_name.is_empty() { ui.kit.progress_bar(mut v, "pos", s.meters.di_pos, 0.0, .Dark) }
+        }
+        txt(mut v, "o", "Output", 11.0, ui.FACE_MEDIUM, c_muted())
+        ui.kit.select(mut v, "outdev", "System default", s.outputs, s.out_sel, s.out_open, .Dark, Msg.OpenOutputs) { ix => Msg.PickOutput { ix } }
+        if s.output_only {
+            txt(mut v, "warn", "No input (or microphone access denied): playing the DI loop.", 11.5, ui.FACE_REGULAR, c_warn())
+        }
+    }
+}
+
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(c_bg()) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        draw_topbar(s, mut v)
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            draw_library(s, mut v)
+            v.scroll("main", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.all(18.0) }) { mut v =>
+                draw_faceplate(s, mut v)
+                v.row("lower", ui.Box { gap: 14.0, align: .Start }) { mut v =>
+                    v.col("a", ui.Box { gap: 14.0 }) { mut v =>
+                        draw_levels(s, mut v)
+                        draw_cab(s, mut v)
+                    }
+                    v.col("b", ui.Box { gap: 14.0 }) { mut v => draw_io(s, mut v) }
+                }
+            }
+        }
+        let bar = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets.xy(20.0, 7.0) })
+        v.row("status", ui.Box { style: bar, align: .Center }) { mut v =>
+            txt(mut v, "t", s.status, 11.5, ui.FACE_REGULAR, if s.status_bad { c_blood() } else { c_muted() })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Update
+
+priv fn say(mut s: App, text: str) {
+    s.status = text.clone()
+    s.status_bad = false
+}
+
+priv fn complain(mut s: App, text: str) {
+    s.status = text.clone()
+    s.status_bad = true
+}
+
+/// Opens a file picker for one file. `.None` when cancelled or unsupported.
+priv fn pick_file(title: str, move exts: Vec<str>) -> Option<str> needs { ui.desktop.Host } {
+    let opts = ui.desktop.OpenFileOptions { title: .Some(title.clone()), allowed_extensions: move exts }
+    let r = try ui.desktop.open_files(opts)
+    let .Ok(o) = move r else { return .None }
+    let .Some(paths) = move o else { return .None }
+    paths.get_cloned(0)
+}
+
+priv fn pick_save(title: str, name: str) -> Option<str> needs { ui.desktop.Host } {
+    let opts = ui.desktop.SaveFileOptions { title: .Some(title.clone()), default_name: .Some(name.clone()), allowed_extensions: ["wav"] }
+    let r = try ui.desktop.save_file(opts)
+    let .Ok(o) = move r else { return .None }
+    o
+}
+
+/// Pushes every knob to the engine.
+priv fn sync_rig(r: Rig) needs { Namb } {
+    set_param(P_INPUT, r.input_db)
+    set_param(P_OUTPUT, r.output_db)
+    set_param(P_GATE, r.gate_db)
+    set_param(P_BASS, r.bass)
+    set_param(P_MID, r.mid)
+    set_param(P_TREBLE, r.treble)
+    set_param(P_BYPASS, bool_param(r.bypass))
+    set_param(P_IR_ON, bool_param(r.ir_on))
+    set_param(P_NORMALIZE, bool_param(r.normalize))
+    set_param(P_TONE_ON, bool_param(r.tone_on))
+    set_param(P_SOURCE, r.source.to_f32())
+    set_param(P_IN_CHANNEL, r.in_channel.to_f32())
+}
+
+priv fn device_index(sel: Option<u64>) -> i32 {
+    if sel is .Some(i) { i.to_i32() } else { -1i32 }
+}
+
+priv fn ensure_tick(mut s: App, mut cmds: ui.Cmds<Msg>) {
+    if !s.ticking {
+        s.ticking = true
+        cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+    }
+}
+
+priv fn start_audio(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
+    if Namb.audio_start(device_index(s.in_sel), device_index(s.out_sel)) != 0i32 {
+        complain(mut s, engine_error())
+        return
+    }
+    s.running = true
+    s.output_only = Namb.audio_output_only() != 0i32
+    if s.output_only && s.rig.source == 0 {
+        s.rig.source = 1
+        set_param(P_SOURCE, 1.0)
+    }
+    say(mut s, if s.output_only { "Audio running, output only." } else { "Audio running. Play!" })
+    ensure_tick(mut s, mut cmds)
+}
+
+priv fn restart_if_running(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
+    if s.running { start_audio(mut s, mut cmds) }
+}
+
+priv fn read_meters() -> Meters needs { Namb } {
+    Meters {
+        in_db: Namb.meter(M_IN).to_f32()
+        out_db: Namb.meter(M_OUT).to_f32()
+        gate_db: Namb.meter(M_GATE).to_f32()
+        cpu: Namb.meter(M_CPU).to_f32()
+        rate: Namb.meter(M_RATE).to_f32()
+        block: Namb.meter(M_BLOCK).to_f32()
+        di_pos: Namb.meter(M_DI_POS).to_f32()
+        xruns: Namb.meter(M_XRUNS).to_f32()
+    }
+}
+
+priv fn load_model_file(mut s: App, path: str) -> bool needs { Namb } {
+    if Namb.load_model(std.bytes.of_str(path)) != 0i32 {
+        complain(mut s, engine_error())
+        return false
+    }
+    let info = parse_model_info(model_info_text())
+    say(mut s, "Loaded ${info.name}.")
+    s.model = .Some(info)
+    true
+}
+
+priv fn load_ir_file(mut s: App, path: str) -> bool needs { Namb } {
+    if Namb.load_ir(std.bytes.of_str(path)) != 0i32 {
+        complain(mut s, engine_error())
+        return false
+    }
+    s.ir_name = file_stem(path)
+    s.rig.ir_on = true
+    set_param(P_IR_ON, 1.0)
+    say(mut s, "Loaded cab IR ${s.ir_name}.")
+    true
+}
+
+// --- TONE3000 jobs
+
+priv fn begin(mut s: App, job: Job, started: i32, mut cmds: ui.Cmds<Msg>) {
+    if started != 0i32 {
+        complain(mut s, "TONE3000 is busy with another request.")
+        return
+    }
+    s.lib.job = job
+    ensure_tick(mut s, mut cmds)
+}
+
+priv fn fetch_list(mut s: App, mut cmds: ui.Cmds<Msg>) needs { T3k } {
+    s.lib.tones = []
+    s.lib.note = ""
+    if tab_needs_sign_in(s.lib.tab) && !s.lib.signed_in { return }
+    begin(mut s, .List, T3k.begin_list(s.lib.tab.to_i32(), s.lib.page.to_i32()), mut cmds)
+}
+
+priv fn refresh_account(mut s: App) needs { T3k } {
+    s.lib.signed_in = T3k.signed_in() != 0i32
+    s.lib.user = t3k_user()
+    s.lib.key = t3k_key()
+    if s.lib.key_draft.is_empty() { s.lib.key_draft = s.lib.key.clone() }
+}
+
+/// Takes a finished TONE3000 job's result.
+priv fn finish_job(mut s: App, mut cmds: ui.Cmds<Msg>) needs { T3k, Namb } {
+    let state = T3k.poll()
+    if state == T3K_BUSY { return }
+    let job = s.lib.job
+    s.lib.job = .Idle
+    if state != T3K_DONE {
+        let err = t3k_error_text()
+        s.lib.loading_capture = .None
+        refresh_account(mut s)
+        if job == Job.List { s.lib.note = err.clone() }
+        complain(mut s, if err.is_empty() { "The TONE3000 request failed." } else { err })
+        return
+    }
+    let rec = parse_records(t3k_result_text())
+    match job {
+        Job.List => {
+            s.lib.tones = move rec.tones
+            s.lib.page = rec.page
+            s.lib.pages = rec.pages
+        }
+        Job.Tone => {
+            if rec.tones.get_cloned(0) is .Some(t) { s.lib.open = .Some(t) }
+            s.lib.captures = move rec.captures
+        }
+        Job.SignIn => {
+            refresh_account(mut s)
+            say(mut s, "Signed in to TONE3000.")
+            fetch_list(mut s, mut cmds)
+        }
+        Job.Browse => {
+            refresh_account(mut s)
+            if rec.tones.get_cloned(0) is .Some(t) {
+                say(mut s, "Picked ${t.title} on TONE3000.")
+                s.lib.open = .Some(t)
+                s.lib.captures = move rec.captures
+            } else {
+                say(mut s, "Signed in to TONE3000.")
+            }
+        }
+        Job.Download => {
+            s.lib.loading_capture = .None
+            let path = rec.file
+            if s.lib.pending_format == "ir" || path.ends_with(".wav") {
+                let _ = load_ir_file(mut s, path)
+            } else if load_model_file(mut s, path) {
+                s.model_tone = s.lib.pending_title.clone()
+            }
+        }
+        Job.Idle => {}
+    }
+}
+
+priv fn knob_set(mut s: App, id: u64, value: f32) needs { Namb } {
+    apply_param(mut s.rig, id, value)
+    set_param(id, value)
+}
+
+pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T3k, ui.desktop.Host } {
+    match move msg {
+        Msg.Noop => {}
+        Msg.LoadModel => {
+            if pick_file("Open a NAM model", ["nam"]) is .Some(path) {
+                if load_model_file(mut s, path) { s.model_tone = "" }
+            }
+        }
+        Msg.ClearModel => {
+            Namb.clear_model()
+            s.model = .None
+            s.model_tone = ""
+            say(mut s, "Model ejected: the signal passes through dry.")
+        }
+        Msg.LoadIr => {
+            if pick_file("Open a cab impulse response", ["wav"]) is .Some(path) { let _ = load_ir_file(mut s, path) }
+        }
+        Msg.ClearIr => {
+            Namb.clear_ir()
+            s.ir_name = ""
+            say(mut s, "IR removed.")
+        }
+        Msg.LoadDi => {
+            if pick_file("Open a DI recording", ["wav", "flac", "mp3"]) is .Some(path) {
+                if Namb.load_di(std.bytes.of_str(path)) == 0i32 {
+                    s.di_name = file_stem(path)
+                    say(mut s, "Looping ${s.di_name}.")
+                } else {
+                    complain(mut s, engine_error())
+                }
+            }
+        }
+        Msg.Render => {
+            if pick_file("Pick a DI recording to render", ["wav", "flac", "mp3"]) is .Some(src) {
+                let stem = file_stem(src)
+                if pick_save("Save the processed audio", "${stem} (NAM).wav") is .Some(dst) {
+                    if Namb.render_file(std.bytes.of_str(src), std.bytes.of_str(dst)) == 0i32 {
+                        say(mut s, "Rendered ${stem} to ${dst}.")
+                    } else {
+                        complain(mut s, engine_error())
+                    }
+                }
+            }
+        }
+        Msg.ToggleAudio => {
+            if s.running {
+                Namb.audio_stop()
+                s.running = false
+                s.output_only = false
+                s.meters = Meters {}
+                say(mut s, "Audio stopped.")
+            } else {
+                start_audio(mut s, mut cmds)
+            }
+        }
+        Msg.Tick => {
+            if s.running { s.meters = read_meters() }
+            if s.lib.job != Job.Idle { finish_job(mut s, mut cmds) }
+            if s.running || s.lib.job != Job.Idle {
+                cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+            } else {
+                s.ticking = false
+            }
+        }
+        Msg.Knob { id, dy, phase } => {
+            if phase == 0 {
+                s.grab = rig_value(s.rig, id)
+            } else {
+                knob_set(mut s, id, drag_value(id, s.grab, dy))
+            }
+        }
+        Msg.KnobStep { id } => {
+            // Keyboard and screen-reader activation step the knob up, wrapping at the top.
+            let k = knob_range(id)
+            let next = rig_value(s.rig, id) + (k.max - k.min) / 20.0
+            knob_set(mut s, id, if next > k.max + 0.001 { k.min } else { next })
+        }
+        Msg.Flip { id } => {
+            let value = flip(mut s.rig, id)
+            set_param(id, value)
+        }
+        Msg.Source { ix } => {
+            s.rig.source = ix
+            set_param(P_SOURCE, ix.to_f32())
+        }
+        Msg.Channel { ix } => {
+            s.rig.in_channel = ix
+            set_param(P_IN_CHANNEL, ix.to_f32())
+        }
+        Msg.OpenInputs => {
+            s.in_open = !s.in_open
+            s.out_open = false
+        }
+        Msg.OpenOutputs => {
+            s.out_open = !s.out_open
+            s.in_open = false
+        }
+        Msg.PickInput { ix } => {
+            s.in_sel = .Some(ix)
+            s.in_open = false
+            restart_if_running(mut s, mut cmds)
+        }
+        Msg.PickOutput { ix } => {
+            s.out_sel = .Some(ix)
+            s.out_open = false
+            restart_if_running(mut s, mut cmds)
+        }
+        Msg.RefreshDevices => {
+            let _ = Namb.refresh_devices()
+            s.inputs = device_names(true)
+            s.outputs = device_names(false)
+            s.in_sel = .None
+            s.out_sel = .None
+            say(mut s, "Found ${s.inputs.len()} inputs and ${s.outputs.len()} outputs.")
+        }
+        Msg.LibTab { ix } => {
+            if s.lib.job != Job.Idle { return }
+            s.lib.tab = ix
+            s.lib.page = 1
+            s.lib.pages = 1
+            fetch_list(mut s, mut cmds)
+        }
+        Msg.LibPage { next } => {
+            if s.lib.job != Job.Idle { return }
+            if next && s.lib.page < s.lib.pages { s.lib.page += 1 } else if !next && s.lib.page > 1 { s.lib.page -= 1 }
+            fetch_list(mut s, mut cmds)
+        }
+        Msg.OpenTone { ix } => {
+            if s.lib.tones.get_cloned(ix) is .Some(t) {
+                s.lib.captures = []
+                let id = t.id
+                s.lib.open = .Some(t)
+                if s.lib.signed_in && s.lib.job == Job.Idle { begin(mut s, .Tone, T3k.begin_tone(id), mut cmds) }
+            }
+        }
+        Msg.CloseTone => {
+            s.lib.open = .None
+            s.lib.captures = []
+        }
+        Msg.LoadCapture { ix } => {
+            if s.lib.job != Job.Idle { return }
+            let .Some(c) = s.lib.captures.get_cloned(ix) else { return }
+            let .Some(t) = s.lib.open.clone() else { return }
+            s.lib.pending_format = t.format.clone()
+            s.lib.pending_title = t.title.clone()
+            s.lib.loading_capture = .Some(ix)
+            say(mut s, "Downloading ${c.name}…")
+            begin(mut s, .Download, T3k.begin_download(std.bytes.of_str(c.url), std.bytes.of_str(t.title), std.bytes.of_str(c.name)), mut cmds)
+        }
+        Msg.Browse => {
+            if s.lib.key.is_empty() {
+                s.lib.editing_key = true
+                complain(mut s, "Add your TONE3000 publishable key first.")
+                return
+            }
+            if s.lib.job != Job.Idle { return }
+            say(mut s, "Pick a tone in your browser: it comes straight back here.")
+            begin(mut s, .Browse, T3k.begin_sign_in(1), mut cmds)
+        }
+        Msg.SignIn => {
+            if s.lib.key.is_empty() {
+                s.lib.editing_key = true
+                complain(mut s, "Add your TONE3000 publishable key first.")
+                return
+            }
+            if s.lib.job != Job.Idle { return }
+            say(mut s, "Sign in to TONE3000 in your browser.")
+            begin(mut s, .SignIn, T3k.begin_sign_in(0), mut cmds)
+        }
+        Msg.SignOut => {
+            T3k.sign_out()
+            refresh_account(mut s)
+            s.lib.open = .None
+            s.lib.captures = []
+            if tab_needs_sign_in(s.lib.tab) { s.lib.tones = [] }
+            say(mut s, "Signed out of TONE3000.")
+        }
+        Msg.CancelJob => { T3k.cancel() }
+        Msg.EditKey => {
+            s.lib.editing_key = !s.lib.editing_key
+            s.lib.key_draft = s.lib.key.clone()
+        }
+        Msg.KeyDraft { text } => { s.lib.key_draft = move text }
+        Msg.SaveKey => {
+            let key = s.lib.key_draft.trim()
+            if !key.starts_with("t3k_pub_") {
+                complain(mut s, "A publishable key starts with t3k_pub_. Never paste a t3k_cs_ secret key here.")
+                return
+            }
+            T3k.set_client_id(std.bytes.of_str(key))
+            refresh_account(mut s)
+            s.lib.editing_key = false
+            say(mut s, "Key saved to your Keychain. Now sign in.")
+        }
+        Msg.OpenWeb { url } => {
+            if T3k.open_url(std.bytes.of_str(url)) != 0i32 { complain(mut s, "Could not open the browser.") }
+        }
+    }
+}
+
+/// The first state: devices, the saved TONE3000 session, and the public Trending list.
+pub fn initial_state() -> App needs { Namb, T3k } {
+    let s = App {}
+    if Namb.init() != 0i32 { complain(mut s, engine_error()) }
+    s.inputs = device_names(true)
+    s.outputs = device_names(false)
+    sync_rig(s.rig)
+    T3k.init()
+    refresh_account(mut s)
+    if T3k.begin_list(LIB_TRENDING.to_i32(), 1) == 0i32 {
+        // Wait briefly so the library opens filled; a slow network finishes on the first tick.
+        s.lib.job = .List
+        if T3k.wait(2500) != T3K_BUSY {
+            s.lib.job = .Idle
+            if T3k.poll() == T3K_DONE {
+                s.lib.tones = parse_records(t3k_result_text()).tones
+            } else {
+                s.lib.note = t3k_error_text()
+            }
+        }
+    }
+    s
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, Namb, T3k } {
+        provide { ui.desktop.Host.Live } {
+            let s = initial_state()
+            let code = ui.app.run("NAM Blood", 1220.0, 840.0, move s, draw) { mut s, move msg, mut cmds =>
+                update(mut s, move msg, mut cmds)
+            }
+            Namb.shutdown()
+            code
+        }
+    }
+}

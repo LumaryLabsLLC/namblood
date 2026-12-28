@@ -1,0 +1,115 @@
+namespace namblood
+
+test "model info lines become fields, with gear joined" {
+    let m = parse_model_info("name=Plexi Crunch\narchitecture=WaveNet\ngear_make=Marshall\ngear_model=1959SLP\ngear_type=amp\nmodeled_by=Someone\nsample_rate=48000\nloudness_db=-20.0\n")
+    assert m.name == "Plexi Crunch"
+    assert m.architecture == "WaveNet"
+    assert m.gear == "Marshall 1959SLP (amp)"
+    assert m.modeled_by == "Someone"
+    assert m.sample_rate == "48000"
+    assert m.loudness == "-20.0"
+}
+
+test "model info ignores junk lines and keeps = in values" {
+    let m = parse_model_info("no equals here\nname=a=b\n\n")
+    assert m.name == "a=b"
+    assert m.gear == ""
+}
+
+test "file stems drop folders and the last extension" {
+    assert file_stem("/Users/me/Tones/Fender Twin.nam") == "Fender Twin"
+    assert file_stem("cab.v2.wav") == "cab.v2"
+    assert file_stem("noext") == "noext"
+    assert file_stem(".hidden") == ".hidden"
+}
+
+test "one-decimal formatting rounds and signs" {
+    assert fixed1(0.0) == "0.0"
+    assert fixed1(-12.46) == "-12.5"
+    assert fixed1(3.04) == "3.0"
+    assert db_label(6.0) == "+6.0 dB"
+    assert db_label(-3.0) == "-3.0 dB"
+    assert gate_label(-100.0) == "Off"
+    assert gate_label(-60.0) == "-60.0 dB"
+}
+
+test "meter fill spans -60..0 dB" {
+    assert meter_fill(-180.0) == 0.0
+    assert meter_fill(-30.0) == 0.5
+    assert meter_fill(3.0) == 1.0
+}
+
+test "params and switches update the rig" {
+    let r = Rig {}
+    apply_param(mut r, P_BASS, 7.5)
+    apply_param(mut r, P_GATE, -55.0)
+    assert r.bass == 7.5
+    assert r.gate_db == -55.0
+    assert flip(mut r, P_BYPASS) == 1.0
+    assert r.bypass
+    assert flip(mut r, P_IR_ON) == 0.0
+    assert !r.ir_on
+}
+
+test "the window draws with and without a model" {
+    let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
+    let sh = ui.FakeShell {}
+    let empty = App { inputs: ["Interface"], outputs: ["Speakers"] }
+    let _ = w.step_with(empty, mut sh, ui.OutlineText {}, draw)
+    let loaded = App {
+        model: .Some(parse_model_info("name=Test\narchitecture=LSTM\n"))
+        ir_name: "Cab"
+        running: true
+        rig: Rig { source: 1, gate_db: -60.0 }
+        lib: Library { tones: parse_records("T\t1\tTone\tme\tamp\tnam\t1\t5\t2\n").tones, signed_in: true, key: "t3k_pub_x" }
+    }
+    w.invalidate()
+    let _ = w.step_with(loaded, mut sh, ui.OutlineText {}, draw)
+}
+
+test "knobs drag over their range and clamp" {
+    assert drag_value(P_BASS, 5.0, -100.0) == 10.0
+    assert drag_value(P_BASS, 5.0, 40.0) == 3.0
+    assert drag_value(P_INPUT, 0.0, -25.0) == 6.0
+    assert drag_value(P_GATE, -100.0, 999.0) == -100.0
+    assert knob_ratio(Rig {}, P_BASS) == 0.5
+}
+
+test "TONE3000 records parse into tones, captures and pages" {
+    let text = "T\t42\tPlexi\tamalgam\tamp-cab\tnam\t3\t49635\t503\tstandard, lite\tMarshall\thttps://www.tone3000.com/tones/plexi-42\tA plexi.\tt3k\nM\t7\tPlexi Drive\tstandard\t2\thttps://x/7.nam\nP\t2\t9\t210\nS\t42\nF\t/tmp/a.nam\n"
+    let r = parse_records(text)
+    assert r.tones.len() == 1
+    let t = r.tones[0].clone()
+    assert t.id == 42
+    assert t.creator == "amalgam"
+    assert t.downloads == 49635
+    assert t.license == "t3k"
+    assert r.captures.len() == 1
+    assert r.captures[0].url == "https://x/7.nam"
+    assert r.page == 2
+    assert r.pages == 9
+    assert r.picked == .Some(42)
+    assert r.file == "/tmp/a.nam"
+}
+
+test "short records leave fields empty" {
+    let r = parse_records("T\t5\tOnly title\n\nbogus\n")
+    assert r.tones.len() == 1
+    assert r.tones[0].title == "Only title"
+    assert r.tones[0].url == ""
+}
+
+test "counts are compact" {
+    assert compact(999) == "999"
+    assert compact(1000) == "1k"
+    assert compact(1234) == "1.2k"
+    assert compact(49635) == "49.6k"
+    assert compact(1500000) == "1.5M"
+}
+
+test "gear tags and labels" {
+    assert gear_tag("amp-cab") == "RIG"
+    assert gear_tag("pedal") == "PED"
+    assert gear_tag("experimental") == "EXP"
+    assert gear_label("cab") == "Cab IR"
+}

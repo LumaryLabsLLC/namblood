@@ -1,0 +1,97 @@
+/// Bindings to the native NAM engine (`native/namb.h`) and small helpers over them.
+namespace namblood
+
+/// The C functions. A `[u8]` passes a pointer and a length, which is how the engine takes
+/// paths and fills text buffers.
+pub extern service Namb {
+    fn init() -> i32 = "namb_init"
+    fn shutdown() = "namb_shutdown"
+    fn last_error(mut buf: [u8]) -> u64 = "namb_last_error"
+    fn load_model(path: [u8]) -> i32 = "namb_load_model"
+    fn clear_model() = "namb_clear_model"
+    fn model_info(mut buf: [u8]) -> u64 = "namb_model_info"
+    fn load_ir(path: [u8]) -> i32 = "namb_load_ir"
+    fn clear_ir() = "namb_clear_ir"
+    fn load_di(path: [u8]) -> i32 = "namb_load_di"
+    fn device_count(capture: i32) -> i32 = "namb_device_count"
+    fn device_name(capture: i32, index: i32, mut buf: [u8]) -> u64 = "namb_device_name"
+    fn refresh_devices() -> i32 = "namb_refresh_devices"
+    fn audio_start(in_index: i32, out_index: i32) -> i32 = "namb_audio_start"
+    fn audio_stop() = "namb_audio_stop"
+    fn audio_running() -> i32 = "namb_audio_running"
+    fn audio_output_only() -> i32 = "namb_audio_output_only"
+    fn set_param(id: i32, value: f64) = "namb_set_param"
+    fn meter(id: i32) -> f64 = "namb_meter"
+    fn render_file(in_path: [u8], out_path: [u8]) -> i32 = "namb_render_file"
+}
+
+// Parameter ids, as in `namb.h`.
+pub const P_INPUT: u64 = 0
+pub const P_OUTPUT: u64 = 1
+pub const P_GATE: u64 = 2
+pub const P_BASS: u64 = 3
+pub const P_MID: u64 = 4
+pub const P_TREBLE: u64 = 5
+pub const P_BYPASS: u64 = 6
+pub const P_IR_ON: u64 = 7
+pub const P_NORMALIZE: u64 = 8
+pub const P_SOURCE: u64 = 9
+pub const P_IN_CHANNEL: u64 = 10
+pub const P_TONE_ON: u64 = 11
+
+// Meter ids.
+pub const M_IN: i32 = 0
+pub const M_OUT: i32 = 1
+pub const M_GATE: i32 = 2
+pub const M_CPU: i32 = 3
+pub const M_RATE: i32 = 4
+pub const M_BLOCK: i32 = 5
+pub const M_DI_POS: i32 = 6
+pub const M_XRUNS: i32 = 7
+
+priv const TEXT_CAP: u64 = 8192
+
+/// Calls a C function that fills a byte buffer and returns the full length, as text.
+priv fn read_text(fill: |mut [u8]| -> u64) -> str {
+    let buf = Vec.filled<u8>(TEXT_CAP, 0u8)
+    let n = fill(mut buf)
+    let len = std.num.min<u64>(n, TEXT_CAP)
+    std.text.from_utf8(buf.slice(0, len)) ?? ""
+}
+
+/// The engine's last error message.
+pub fn engine_error() -> str needs { Namb } {
+    read_text { mut b => Namb.last_error(mut b) }
+}
+
+/// Runs a path-taking C function. Fails with the engine's message.
+pub fn with_path(path: str, call: |[u8]| -> i32) -> () fails { EngineError } {
+    let bytes = std.bytes.of_str(path)
+    if call(bytes) != 0i32 { fail EngineError { message: "" } }
+}
+
+/// A failed engine call.
+@derive(Eq, Show)
+pub struct EngineError { message: str }
+
+/// Device names. `capture` picks inputs over outputs.
+pub fn device_names(capture: bool) -> Vec<str> needs { Namb } {
+    let flag: i32 = if capture { 1 } else { 0 }
+    let n = Namb.device_count(flag)
+    let out: Vec<str> = []
+    for i in 0..n.to_u64() {
+        let ix = i.to_i32()
+        out.push(read_text { mut b => Namb.device_name(flag, ix, mut b) })
+    }
+    out
+}
+
+/// The loaded model's `key=value` description lines.
+pub fn model_info_text() -> str needs { Namb } {
+    read_text { mut b => Namb.model_info(mut b) }
+}
+
+/// Sets one engine parameter.
+pub fn set_param(id: u64, value: f32) needs { Namb } {
+    Namb.set_param(id.to_i32(), value.to_f64())
+}

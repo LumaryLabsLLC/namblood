@@ -1,0 +1,243 @@
+/// The look: colors, text styles, and the amp-style controls (rotary knobs, LED meters,
+/// gear tiles) drawn on `ui.canvas`.
+namespace namblood
+
+// ---------------------------------------------------------------------------
+// Palette
+
+pub fn c_bg() -> ui.Color { ui.Color.from_rgb(0x0d0c0fu32, 1.0) }
+pub fn c_side() -> ui.Color { ui.Color.from_rgb(0x141317u32, 1.0) }
+pub fn c_panel() -> ui.Color { ui.Color.from_rgb(0x1a191eu32, 1.0) }
+pub fn c_raised() -> ui.Color { ui.Color.from_rgb(0x232129u32, 1.0) }
+pub fn c_line() -> ui.Color { ui.Color.from_rgb(0x2b2932u32, 1.0) }
+pub fn c_text() -> ui.Color { ui.Color.from_rgb(0xf1edf2u32, 1.0) }
+pub fn c_soft() -> ui.Color { ui.Color.from_rgb(0xbdb7c2u32, 1.0) }
+pub fn c_muted() -> ui.Color { ui.Color.from_rgb(0x847e8bu32, 1.0) }
+pub fn c_blood() -> ui.Color { ui.Color.from_rgb(0xd7193au32, 1.0) }
+pub fn c_blood_dim() -> ui.Color { ui.Color.from_rgb(0x5c0e1cu32, 1.0) }
+pub fn c_ok() -> ui.Color { ui.Color.from_rgb(0x39d07fu32, 1.0) }
+pub fn c_warn() -> ui.Color { ui.Color.from_rgb(0xf2b33du32, 1.0) }
+pub fn c_cream() -> ui.Color { ui.Color.from_rgb(0xefe6d6u32, 1.0) }
+
+// Faceplate: a deep oxblood tolex with a cream silkscreen.
+pub fn c_plate() -> ui.Color { ui.Color.from_rgb(0x1f1013u32, 1.0) }
+pub fn c_plate_edge() -> ui.Color { ui.Color.from_rgb(0x4a1520u32, 1.0) }
+pub fn c_knob() -> ui.Color { ui.Color.from_rgb(0x2b2427u32, 1.0) }
+pub fn c_knob_rim() -> ui.Color { ui.Color.from_rgb(0x463b40u32, 1.0) }
+
+/// A tile color per gear type.
+pub fn gear_color(gear: str) -> ui.Color {
+    if gear == "amp" { return ui.Color.from_rgb(0xd7193au32, 1.0) }
+    if gear == "amp-cab" { return ui.Color.from_rgb(0xe0562au32, 1.0) }
+    if gear == "pedal" { return ui.Color.from_rgb(0x3d9bf0u32, 1.0) }
+    if gear == "cab" { return ui.Color.from_rgb(0x8f6bf2u32, 1.0) }
+    if gear == "outboard" { return ui.Color.from_rgb(0x2fc1a4u32, 1.0) }
+    ui.Color.from_rgb(0x7d7784u32, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// Text
+
+pub fn text_style(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style.plain().with_font(ui.Font.sized(size, face)).with_color(color)
+}
+
+pub fn txt(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(text_style(size, face, color))
+    v.text(key, text, st)
+}
+
+/// Small spaced capitals over a group.
+pub fn eyebrow(mut v: ui.View<Msg>, key: str, title: str, color: ui.Color) {
+    let st = v.style(text_style(10.5, ui.FACE_SEMIBOLD, color))
+    v.text(key, title.upper(), st)
+}
+
+pub fn panel(bg: ui.Color, border: ui.Color, pad: f32) -> ui.Style {
+    ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(border), radius: 12.0, corners: .Rounded, pad: ui.Insets.all(pad) }
+}
+
+/// A pill-shaped tag such as `A2` or `NAM`.
+pub fn chip(mut v: ui.View<Msg>, key: str, label: str, fg: ui.Color, bg: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        corners: .Capsule
+        pad: ui.Insets.xy(8.0, 2.0)
+    })
+    v.row(key, ui.Box { w: .Hug, style: st }) { mut v =>
+        txt(mut v, "t", label, 10.5, ui.FACE_SEMIBOLD, fg)
+    }
+}
+
+pub fn button(mut v: ui.View<Msg>, key: str, label: str, kind: ui.kit.ButtonKind, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm }, .Dark, move msg)
+}
+
+/// A flat text button that lights up on hover.
+pub fn link(mut v: ui.View<Msg>, key: str, label: str, color: ui.Color, move msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(6.0, 3.0)
+        radius: 6.0
+        corners: .Rounded
+        hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.06))
+        pressed_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.12))
+    })
+    v.row(key, ui.Box { w: .Hug, style: st }) { mut v =>
+        v.on_click(move msg)
+        txt(mut v, "t", label, 12.0, ui.FACE_MEDIUM, color)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rotary knob
+
+priv const KNOB_SWEEP: f32 = 4.712389 // 270 degrees
+priv const KNOB_START: f32 = 2.356194 // 135 degrees: lower left, clockwise on screen
+
+/// Where a knob points for `ratio` in 0..1, in radians.
+pub fn knob_angle(ratio: f32) -> f32 { KNOB_START + ui.clamp01(ratio) * KNOB_SWEEP }
+
+priv fn polar(cx: f32, cy: f32, r: f32, a: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(cx + r * std.f32.cos(a), cy + r * std.f32.sin(a))
+}
+
+priv fn paint_knob(ratio: f32, lit: bool, mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let r = std.num.min<f32>(w, h) * 0.5 - 4.0
+    let end = knob_angle(1.0)
+    // Scale ticks.
+    for i in 0..11u64 {
+        let a = knob_angle(i.to_f32() / 10.0)
+        let tick = ui.canvas.StrokeStyle { width: 1.5, ink: c_cream().with_alpha(if i % 5 == 0 { 0.55 } else { 0.22 }), caps: ui.CAP_ROUND }
+        c.line(polar(cx, cy, r + 1.0, a), polar(cx, cy, r - 3.0, a), tick)
+    }
+    // Track and value arcs.
+    let track = ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.from_rgb(0x000000u32, 0.45), caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(cx, cy), r - 7.0, KNOB_START, end, track)
+    if ratio > 0.002 {
+        let ink = if lit { c_blood() } else { c_muted() }
+        let value = ui.canvas.StrokeStyle { width: 3.0, ink, caps: ui.CAP_ROUND }
+        c.arc(ui.canvas.Pt.new(cx, cy), r - 7.0, KNOB_START, knob_angle(ratio), value)
+    }
+    // Body: a disc drawn as a thick ring, with a lighter rim.
+    let body_r = r - 12.0
+    c.arc(ui.canvas.Pt.new(cx, cy), body_r * 0.5, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: body_r, ink: c_knob() })
+    c.arc(ui.canvas.Pt.new(cx, cy), body_r, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 1.5, ink: c_knob_rim() })
+    // Pointer.
+    let a = knob_angle(ratio)
+    let pointer = ui.canvas.StrokeStyle { width: 3.0, ink: c_cream(), caps: ui.CAP_ROUND }
+    c.line(polar(cx, cy, body_r * 0.25, a), polar(cx, cy, body_r - 3.0, a), pointer)
+}
+
+/// A rotary knob. Dragging up turns it up; `Msg.Knob` carries the drag so `on` can scale it.
+pub fn knob(mut v: ui.View<Msg>, key: str, label: str, shown: str, ratio: f32, id: u64, lit: bool) {
+    v.col(key, ui.Box { w: .Fixed { pt: 86.0 }, gap: 2.0, align: .Center }) { mut v =>
+        v.stack("dial", ui.Box { w: .Fixed { pt: 74.0 }, h: .Fixed { pt: 74.0 } }) { mut v =>
+            v.canvas("paint", ui.Size { w: 74.0, h: 74.0 }) { mut c, _ => paint_knob(ratio, lit, mut c) }
+            let grab = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+            v.button_box("grab", "", .Fill, .Fill, grab, Msg.KnobStep { id })
+            v.on_drag { ev =>
+                match ev.kind {
+                    .Start => .Some(Msg.Knob { id, dy: 0.0, phase: 0 })
+                    .Move => .Some(Msg.Knob { id, dy: ev.dy, phase: 1 })
+                    _ => .Some(Msg.Knob { id, dy: ev.dy, phase: 2 })
+                }
+            }
+        }
+        let name = v.style(text_style(10.5, ui.FACE_BOLD, c_cream().with_alpha(0.9)))
+        v.text("label", label.upper(), name)
+        let val = v.style(text_style(11.0, ui.FACE_TABULAR_MONO, if lit { c_soft() } else { c_muted() }))
+        v.text("value", shown, val)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LED meter
+
+priv const LEDS: u64 = 24
+
+/// Which color LED `i` of `LEDS` lights: green to -12 dB, amber to -3 dB, then red.
+pub fn led_color(i: u64) -> ui.Color {
+    let db = -60.0 + (i.to_f32() + 1.0) * 60.0 / LEDS.to_f32()
+    if db > -3.0 { c_blood() } else if db > -12.0 { c_warn() } else { c_ok() }
+}
+
+priv fn paint_leds(db: f32, mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let lit = (meter_fill(db) * LEDS.to_f32()).to_u64()
+    let step = w / LEDS.to_f32()
+    let seg = step - 2.0
+    for i in 0..LEDS {
+        let x = i.to_f32() * step + 1.0
+        let on = i < lit
+        let ink = if on { led_color(i) } else { led_color(i).with_alpha(0.12) }
+        let st = ui.canvas.StrokeStyle { width: h - 2.0, ink }
+        c.line(ui.canvas.Pt.new(x, h * 0.5), ui.canvas.Pt.new(x + seg, h * 0.5), st)
+    }
+}
+
+/// A horizontal LED ladder over -60..0 dBFS.
+pub fn led_meter(mut v: ui.View<Msg>, key: str, label: str, db: f32, width: f32) {
+    v.row(key, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        let st = v.style(text_style(10.5, ui.FACE_BOLD, c_muted()))
+        v.col("l", ui.Box { w: .Fixed { pt: 28.0 } }) { mut v => v.text("t", label, st) }
+        v.canvas("leds", ui.Size { w: width, h: 10.0 }) { mut c, _ => paint_leds(db, mut c) }
+        let shown = if db <= -99.0 { "-inf" } else { fixed1(db) }
+        let vst = v.style(text_style(11.0, ui.FACE_TABULAR_MONO, c_soft()))
+        v.col("v", ui.Box { w: .Fixed { pt: 40.0 }, align: .End }) { mut v => v.text("t", shown, vst) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gear tile and logo
+
+/// A square tile naming the gear type, in place of a pack image.
+pub fn gear_tile(mut v: ui.View<Msg>, key: str, gear: str, size: f32) {
+    let base = gear_color(gear)
+    let st = v.style(ui.Style {
+        bg: .Some(base.with_alpha(0.16))
+        border_w: 1.0
+        border: .Some(base.with_alpha(0.45))
+        radius: 8.0
+        corners: .Rounded
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: st }) { mut v =>
+        txt(mut v, "t", gear_tag(gear), size * 0.27, ui.FACE_BOLD, base)
+    }
+}
+
+priv fn paint_drop(mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    // A blood drop: a round bottom and two curves meeting at the tip.
+    let cx = w * 0.5
+    let r = w * 0.34
+    let cy = h - r - 2.0
+    let fill = ui.canvas.StrokeStyle { width: r, ink: c_blood() }
+    c.arc(ui.canvas.Pt.new(cx, cy), r * 0.5, 0.0, 6.2831853, fill)
+    let edge = ui.canvas.StrokeStyle { width: 2.6, ink: c_blood(), caps: ui.CAP_ROUND }
+    c.quad_bezier(ui.canvas.Pt.new(cx - r, cy), ui.canvas.Pt.new(cx - r * 0.55, cy - r * 1.4), ui.canvas.Pt.new(cx, 2.0), edge)
+    c.quad_bezier(ui.canvas.Pt.new(cx + r, cy), ui.canvas.Pt.new(cx + r * 0.55, cy - r * 1.4), ui.canvas.Pt.new(cx, 2.0), edge)
+    for i in 1..6u64 {
+        let t = i.to_f32() / 6.0
+        let y = cy - t * (cy - 4.0)
+        let half = r * (1.0 - t) * 0.95
+        c.line(ui.canvas.Pt.new(cx - half, y), ui.canvas.Pt.new(cx + half, y), ui.canvas.StrokeStyle { width: 3.0, ink: c_blood(), caps: ui.CAP_ROUND })
+    }
+    let shine = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(0xffffffu32, 0.55), caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(cx, cy), r * 0.62, 3.4, 4.2, shine)
+}
+
+pub fn logo(mut v: ui.View<Msg>) {
+    v.row("logo", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.canvas("drop", ui.Size { w: 20.0, h: 26.0 }) { mut c, _ => paint_drop(mut c) }
+        v.row("word", ui.Box { w: .Hug, gap: 5.0, align: .Baseline }) { mut v =>
+            txt(mut v, "nam", "NAM", 19.0, ui.FACE_BOLD, c_text())
+            txt(mut v, "blood", "Blood", 19.0, ui.FACE_LIGHT, c_blood())
+        }
+    }
+}
