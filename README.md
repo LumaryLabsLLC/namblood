@@ -1,6 +1,16 @@
-# NAM Blood
+<p align="center">
+  <img src="icon/NAM-Blood-icon.png" alt="NAM Blood icon" width="128" height="128">
+</p>
+
+<h1 align="center">NAM Blood</h1>
 
 A macOS amp sim that runs [Neural Amp Modeler](https://github.com/sdatkinson/NeuralAmpModelerCore) captures, with a built-in browser for [TONE3000](https://www.tone3000.com) uploads. The UI is written in [Blood](https://blood-lang.org); the audio engine is C++ (NAM Core + miniaudio).
+
+![A bass rig on the grid: pedal, amp and cab on row 1, a plate reverb split off to row 2, the amp's knobs open below, and the master strip along the bottom](docs/images/demo.png)
+
+| Pick a tone from TONE3000 | Split and merge rows |
+| --- | --- |
+| ![The search window over the grid, with results for "marshall" filtered to amp + cab](docs/images/picker.png) | ![The split point selected, sending lows to row 1 and highs to row 2 at 500 Hz](docs/images/split.png) |
 
 ## Build and run
 

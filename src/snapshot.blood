@@ -7,7 +7,7 @@ priv const H: f32 = 900.0
 
 /// A state that shows every panel filled in.
 pub fn demo_state() -> namblood.App {
-    let lib_text = "T\t129116\tFender Twin Reverb\tkogew666\tamp-cab\tnam\t1\t9263\t51\nT\t124373\tMarshall JTM-100 Black Flag 1967 - Crunch\tamalgamaudio\tamp-cab\tnam\t1\t26633\t264\nT\t121614\tMarshall Silver Jubilee 2555 1987 - Drive\tamalgamaudio\tamp-cab\tnam\t1\t49635\t503\nT\t9\tKlon Centaur\tpedalhead\tpedal\tnam\t4\t18200\t731\nT\t10\tMesa 4x12 V30 Pack\tcabguy\tcab\tir\t12\t7400\t190\nT\t11\tDumble ODS Clean\ttonechaser\tamp\tnam\t6\t3100\t88\n"
+    let lib_text = "T\t129116\tFender Twin Reverb\ttonecraft\tamp-cab\tnam\t1\t9263\t51\nT\t124373\tMarshall JTM-100 Black Flag 1967 - Crunch\tampvault\tamp-cab\tnam\t1\t26633\t264\nT\t121614\tMarshall Silver Jubilee 2555 1987 - Drive\tampvault\tamp-cab\tnam\t1\t49635\t503\nT\t9\tKlon Centaur\tpedalhead\tpedal\tnam\t4\t18200\t731\nT\t10\tMesa 4x12 V30 Pack\tcabguy\tcab\tir\t12\t7400\t190\nT\t11\tDumble ODS Clean\ttonechaser\tamp\tnam\t6\t3100\t88\n"
     namblood.App {
         chain: [
             namblood.BlockView { kind: "nam", name: "Sansamp (distorted bass set.)", title: "TECH21 Sansamp Bass Driver", gear: "pedal", architecture: "WaveNet", modeled_by: "bassguy", in_db: 0.0, out_db: -2.0, mix: 1.0, tone: 6.5, uid: 1, row: 0, col: 0 }
@@ -26,7 +26,7 @@ pub fn demo_state() -> namblood.App {
         out_sel: .Some(0)
         rig: namblood.Rig { input_db: 3.0, gate_db: -62.0, bass: 6.2, mid: 4.5, treble: 6.8, output_db: -6.0 }
         meters: namblood.Meters { in_db: -14.0, out_db: -7.5, gate_db: 0.0, cpu: 18.4, rate: 48000.0, block: 128.0 }
-        lib: namblood.Library { tones: namblood.parse_records(lib_text).tones, signed_in: true, user: "adib", key: "t3k_pub_demo", query_draft: "marshall", query: "marshall", gear: 1 }
+        lib: namblood.Library { tones: namblood.parse_records(lib_text).tones, signed_in: true, user: "player", key: "t3k_pub_demo", query_draft: "marshall", query: "marshall", gear: 1 }
         status: "Loaded preset Ampeg Bass Drive: 4 blocks."
     }
 }
