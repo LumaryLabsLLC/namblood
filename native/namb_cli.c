@@ -1,6 +1,8 @@
 // namb_cli: exercise the engine without the UI.
-//   namb_cli MODEL.nam IN.wav OUT.wav [IR.wav]   render a file through the rig
-//   namb_cli --devices                           list audio devices
+//   namb_cli IN.wav OUT.wav BLOCK...           render a file through a chain of .nam/.wav blocks
+//   namb_cli --preset PRESET IN.wav OUT.wav     render through a .nbpreset or .t3kpreset
+//   namb_cli --t3k-presets                      list TONE3000 plugin presets on this Mac
+//   namb_cli --devices                          list audio devices
 #include <stdio.h>
 #include <string.h>
 #include "namb.h"
@@ -28,17 +30,37 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
-  if (argc < 4) {
-    fprintf(stderr, "usage: namb_cli MODEL.nam IN.wav OUT.wav [IR.wav]\n       namb_cli --devices\n");
+  if (argc == 2 && strcmp(argv[1], "--t3k-presets") == 0) {
+    static uint8_t list[65536];
+    uint64_t n = namb_t3k_presets(list, sizeof list);
+    printf("%.*s", (int)(n < sizeof list ? n : sizeof list), list);
+    return 0;
+  }
+  const char *in, *out;
+  if (argc == 5 && strcmp(argv[1], "--preset") == 0) {
+    if (namb_preset_load(s(argv[2]), strlen(argv[2])) != 0) return fail();
+    in = argv[3];
+    out = argv[4];
+  } else if (argc >= 4) {
+    in = argv[1];
+    out = argv[2];
+    for (int i = 3; i < argc; ++i)
+      if (namb_chain_insert(-1, s(argv[i]), strlen(argv[i])) < 0) return fail();
+  } else {
+    fprintf(stderr, "usage: namb_cli IN.wav OUT.wav BLOCK.nam|BLOCK.wav...\n"
+                    "       namb_cli --preset PRESET IN.wav OUT.wav\n"
+                    "       namb_cli --t3k-presets | --devices\n");
     return 2;
   }
-  if (namb_load_model(s(argv[1]), strlen(argv[1])) != 0) return fail();
-  uint8_t info[2048];
-  uint64_t n = namb_model_info(info, sizeof info);
-  printf("%.*s", (int)n, info);
-  if (argc > 4 && namb_load_ir(s(argv[4]), strlen(argv[4])) != 0) return fail();
-  if (namb_render_file(s(argv[2]), strlen(argv[2]), s(argv[3]), strlen(argv[3])) != 0) return fail();
-  printf("wrote %s\n", argv[3]);
+  for (int i = 0; i < namb_chain_count(); ++i) {
+    uint8_t info[4096];
+    uint64_t n = namb_block_info(i, info, sizeof info);
+    printf("[block %d] in %+.1f dB  out %+.1f dB  mix %.2f  %s\n%.*s", i, namb_block_get(i, NAMB_B_INPUT_DB),
+           namb_block_get(i, NAMB_B_OUTPUT_DB), namb_block_get(i, NAMB_B_MIX),
+           namb_block_get(i, NAMB_B_ENABLED) > 0.5 ? "on" : "off", (int)(n < sizeof info ? n : sizeof info), info);
+  }
+  if (namb_render_file(s(in), strlen(in), s(out), strlen(out)) != 0) return fail();
+  printf("wrote %s\n", out);
   namb_shutdown();
   return 0;
 }

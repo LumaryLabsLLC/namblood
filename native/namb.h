@@ -20,9 +20,9 @@ enum {
   NAMB_P_BASS = 3,         // tone stack, 0..10 (5 is flat)
   NAMB_P_MID = 4,          // 0..10
   NAMB_P_TREBLE = 5,       // 0..10
-  NAMB_P_BYPASS = 6,       // 1 bypasses the amp model
-  NAMB_P_IR_ON = 7,        // 1 runs the cab IR
-  NAMB_P_NORMALIZE = 8,    // 1 levels the model output by its loudness metadata
+  NAMB_P_BYPASS = 6,       // 1 bypasses the whole signal chain
+  NAMB_P_RESERVED_7 = 7,   // was the single cab IR switch; blocks have their own now
+  NAMB_P_RESERVED_8 = 8,   // was the single normalize switch; see NAMB_B_NORMALIZE
   NAMB_P_SOURCE = 9,       // 0 live input, 1 loop the loaded DI file
   NAMB_P_IN_CHANNEL = 10,  // which input channel carries the guitar: 0 or 1
   NAMB_P_TONE_ON = 11,     // 1 runs the tone stack
@@ -48,17 +48,50 @@ void namb_shutdown(void);
 // Errors: copies the last error message into buf, returns its full length.
 uint64_t namb_last_error(uint8_t* buf, size_t cap);
 
-// Amp model (.nam). Returns 0 on success, -1 on error (see namb_last_error).
-int32_t namb_load_model(const uint8_t* path, size_t len);
-void namb_clear_model(void);
-int32_t namb_has_model(void);
-// Model description as "key=value\n" lines (name, architecture, gear, modeled_by, ...).
-uint64_t namb_model_info(uint8_t* buf, size_t cap);
+// Signal chain: up to NAMB_MAX_BLOCKS blocks run in order between the input stage (input
+// gain, gate detector) and the output stage (output gain, limiter). Each block is a NAM
+// capture (.nam) or a cab impulse response (.wav). The gate gain and the bass/mid/treble
+// EQ sit after the last enabled NAM block, where an amp's effects loop and tone stack would.
+#define NAMB_MAX_BLOCKS 6
 
-// Cab impulse response (.wav).
-int32_t namb_load_ir(const uint8_t* path, size_t len);
-void namb_clear_ir(void);
-int32_t namb_has_ir(void);
+// Per-block parameter ids for namb_block_set / namb_block_get.
+enum {
+  NAMB_B_ENABLED = 0,    // 1 runs the block, 0 passes the signal through
+  NAMB_B_INPUT_DB = 1,   // gain into the block, dB, -24..+24
+  NAMB_B_OUTPUT_DB = 2,  // gain out of the block, dB, -24..+24
+  NAMB_B_MIX = 3,        // wet amount, 0..1 (1 = fully processed)
+  NAMB_B_NORMALIZE = 4,  // 1 levels a NAM block's output by its loudness metadata
+  NAMB_B_COUNT = 5
+};
+
+int32_t namb_chain_count(void);
+// Loads a file into a new block at `index` (-1 or past the end appends). A .wav becomes an IR
+// block, anything else a NAM block. Returns the new block's index, or -1 on error.
+int32_t namb_chain_insert(int32_t index, const uint8_t* path, size_t len);
+// Loads a file into an existing block, keeping its settings. Returns 0 or -1.
+int32_t namb_chain_replace(int32_t index, const uint8_t* path, size_t len);
+void namb_chain_remove(int32_t index);
+// Moves the block at `from` so it ends up at `to`. Returns 0 or -1.
+int32_t namb_chain_move(int32_t from, int32_t to);
+void namb_chain_clear(void);
+void namb_block_set(int32_t index, int32_t param, double value);
+double namb_block_get(int32_t index, int32_t param);
+// A label for the block (such as a TONE3000 tone title) and its gear type (amp, pedal, ...).
+void namb_block_label(int32_t index, const uint8_t* title, size_t title_len, const uint8_t* gear, size_t gear_len);
+// The block as "key=value\n" lines: kind (nam|ir), name, title, gear, file, architecture,
+// gear_make, gear_model, gear_type, modeled_by, tone_type, loudness_db, sample_rate.
+uint64_t namb_block_info(int32_t index, uint8_t* buf, size_t cap);
+
+// Presets. A NAM Blood preset (.nbpreset) is JSON listing the global settings and each block's
+// file and settings. Loading also takes a TONE3000 plugin preset (.t3kpreset), whose models
+// travel inside the file: they are unpacked to `~/Music/NAM Blood/Imported/<preset>/`.
+// Both return 0 or -1; a failed load leaves the current chain alone.
+int32_t namb_preset_save(const uint8_t* path, size_t len, const uint8_t* name, size_t name_len);
+int32_t namb_preset_load(const uint8_t* path, size_t len);
+// The loaded or saved preset's name.
+uint64_t namb_preset_name(uint8_t* buf, size_t cap);
+// TONE3000 plugin presets on this Mac (factory and user), one "name\tpath" line each.
+uint64_t namb_t3k_presets(uint8_t* buf, size_t cap);
 
 // DI (dry guitar) file to loop through the rig instead of live input.
 int32_t namb_load_di(const uint8_t* path, size_t len);

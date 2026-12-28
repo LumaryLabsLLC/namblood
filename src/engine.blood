@@ -7,11 +7,21 @@ pub extern service Namb {
     fn init() -> i32 = "namb_init"
     fn shutdown() = "namb_shutdown"
     fn last_error(mut buf: [u8]) -> u64 = "namb_last_error"
-    fn load_model(path: [u8]) -> i32 = "namb_load_model"
-    fn clear_model() = "namb_clear_model"
-    fn model_info(mut buf: [u8]) -> u64 = "namb_model_info"
-    fn load_ir(path: [u8]) -> i32 = "namb_load_ir"
-    fn clear_ir() = "namb_clear_ir"
+    fn chain_count() -> i32 = "namb_chain_count"
+    fn chain_insert(index: i32, path: [u8]) -> i32 = "namb_chain_insert"
+    fn chain_replace(index: i32, path: [u8]) -> i32 = "namb_chain_replace"
+    fn chain_remove(index: i32) = "namb_chain_remove"
+    fn chain_move(from: i32, to: i32) -> i32 = "namb_chain_move"
+    fn chain_clear() = "namb_chain_clear"
+    fn block_set(index: i32, param: i32, value: f64) = "namb_block_set"
+    fn block_get(index: i32, param: i32) -> f64 = "namb_block_get"
+    fn block_label(index: i32, title: [u8], gear: [u8]) = "namb_block_label"
+    fn block_info(index: i32, mut buf: [u8]) -> u64 = "namb_block_info"
+    fn preset_save(path: [u8], name: [u8]) -> i32 = "namb_preset_save"
+    fn preset_load(path: [u8]) -> i32 = "namb_preset_load"
+    fn preset_name(mut buf: [u8]) -> u64 = "namb_preset_name"
+    fn t3k_presets(mut buf: [u8]) -> u64 = "namb_t3k_presets"
+    fn get_param(id: i32) -> f64 = "namb_get_param"
     fn load_di(path: [u8]) -> i32 = "namb_load_di"
     fn device_count(capture: i32) -> i32 = "namb_device_count"
     fn device_name(capture: i32, index: i32, mut buf: [u8]) -> u64 = "namb_device_name"
@@ -33,11 +43,17 @@ pub const P_BASS: u64 = 3
 pub const P_MID: u64 = 4
 pub const P_TREBLE: u64 = 5
 pub const P_BYPASS: u64 = 6
-pub const P_IR_ON: u64 = 7
-pub const P_NORMALIZE: u64 = 8
 pub const P_SOURCE: u64 = 9
 pub const P_IN_CHANNEL: u64 = 10
 pub const P_TONE_ON: u64 = 11
+
+// Per-block parameter ids, as in `namb.h`.
+pub const B_ENABLED: i32 = 0
+pub const B_INPUT_DB: i32 = 1
+pub const B_OUTPUT_DB: i32 = 2
+pub const B_MIX: i32 = 3
+pub const B_NORMALIZE: i32 = 4
+pub const MAX_BLOCKS: u64 = 6
 
 // Meter ids.
 pub const M_IN: i32 = 0
@@ -64,16 +80,6 @@ pub fn engine_error() -> str needs { Namb } {
     read_text { mut b => Namb.last_error(mut b) }
 }
 
-/// Runs a path-taking C function. Fails with the engine's message.
-pub fn with_path(path: str, call: |[u8]| -> i32) -> () fails { EngineError } {
-    let bytes = std.bytes.of_str(path)
-    if call(bytes) != 0i32 { fail EngineError { message: "" } }
-}
-
-/// A failed engine call.
-@derive(Eq, Show)
-pub struct EngineError { message: str }
-
 /// Device names. `capture` picks inputs over outputs.
 pub fn device_names(capture: bool) -> Vec<str> needs { Namb } {
     let flag: i32 = if capture { 1 } else { 0 }
@@ -86,9 +92,18 @@ pub fn device_names(capture: bool) -> Vec<str> needs { Namb } {
     out
 }
 
-/// The loaded model's `key=value` description lines.
-pub fn model_info_text() -> str needs { Namb } {
-    read_text { mut b => Namb.model_info(mut b) }
+/// One block's `key=value` description lines.
+pub fn block_info_text(ix: u64) -> str needs { Namb } {
+    let i = ix.to_i32()
+    read_text { mut b => Namb.block_info(i, mut b) }
+}
+
+pub fn preset_name_text() -> str needs { Namb } {
+    read_text { mut b => Namb.preset_name(mut b) }
+}
+
+pub fn t3k_presets_text() -> str needs { Namb } {
+    read_text { mut b => Namb.t3k_presets(mut b) }
 }
 
 /// Sets one engine parameter.

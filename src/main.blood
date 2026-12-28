@@ -4,16 +4,36 @@ namespace namblood
 // ---------------------------------------------------------------------------
 // State
 
-/// What the engine reports about the loaded amp model.
+/// One block of the signal chain, as the engine describes it.
 @derive(Eq, Show)
-pub struct ModelInfo {
+pub struct BlockView {
+    /// `nam` for a capture, `ir` for an impulse response.
+    pub kind: str = "nam"
     pub name: str = ""
-    pub architecture: str = ""
+    /// The TONE3000 tone title, when the block came from there.
+    pub title: str = ""
+    /// The TONE3000 gear type (`amp`, `pedal`, `cab`, ...), when known.
     pub gear: str = ""
+    pub file: str = ""
+    pub architecture: str = ""
     pub modeled_by: str = ""
     pub tone_type: str = ""
-    pub sample_rate: str = ""
+    pub gear_make: str = ""
+    pub gear_model: str = ""
+    pub gear_type: str = ""
     pub loudness: str = ""
+    pub enabled: bool = true
+    pub in_db: f32 = 0.0
+    pub out_db: f32 = 0.0
+    pub mix: f32 = 1.0
+    pub normalize: bool = true
+}
+
+/// A TONE3000 plugin preset found on this Mac.
+@derive(Eq, Show)
+pub struct PresetRef {
+    pub name: str
+    pub path: str
 }
 
 /// Live readings, refreshed by `Msg.Tick` while audio runs.
@@ -39,8 +59,6 @@ pub struct Rig {
     pub mid: f32 = 5.0
     pub treble: f32 = 5.0
     pub bypass: bool = false
-    pub ir_on: bool = true
-    pub normalize: bool = true
     pub tone_on: bool = true
     pub source: u64 = 0
     pub in_channel: u64 = 0
@@ -66,15 +84,18 @@ pub struct Library {
     pub key_draft: str = ""
     pub editing_key: bool = false
     pub note: str = ""
-    /// Where the downloaded file goes once it lands: `.nam` models or `ir` cabs.
-    pub pending_format: str = ""
+    /// The tone behind the download in flight, to label its block.
     pub pending_title: str = ""
+    pub pending_gear: str = ""
+    /// The block the download replaces; `.None` adds a new block.
+    pub pending_replace: Option<u64> = .None
 }
 
 pub struct App {
-    pub model: Option<ModelInfo> = .None
-    pub model_tone: str = ""
-    pub ir_name: str = ""
+    pub chain: Vec<BlockView> = []
+    pub sel: Option<u64> = .None
+    pub preset_name: str = ""
+    pub t3k_presets: Vec<PresetRef> = []
     pub di_name: str = ""
     pub rig: Rig = Rig {}
     pub grab: f32 = 0.0
@@ -89,17 +110,24 @@ pub struct App {
     pub out_open: bool = false
     pub meters: Meters = Meters {}
     pub lib: Library = Library {}
-    pub status: str = "Pick a capture from TONE3000 or open a .nam file, then press Start audio."
+    pub status: str = "Build a chain: add captures from TONE3000 or your files, or load a preset. Then press Start audio."
     pub status_bad: bool = false
 }
 
 @derive(Eq, Show)
 pub enum Msg {
     Noop
-    LoadModel
-    ClearModel
-    LoadIr
-    ClearIr
+    // Signal chain
+    AddFile
+    ReplaceFile
+    SelectBlock { ix: u64 }
+    RemoveBlock
+    MoveBlock { right: bool }
+    ToggleBlock { ix: u64 }
+    BlockNormalize
+    SavePreset
+    OpenPreset
+    LoadT3kPreset { ix: u64 }
     LoadDi
     Render
     ToggleAudio
@@ -119,7 +147,7 @@ pub enum Msg {
     LibPage { next: bool }
     OpenTone { ix: u64 }
     CloseTone
-    LoadCapture { ix: u64 }
+    LoadCapture { ix: u64, replace: bool }
     Browse
     SignIn
     SignOut
@@ -131,6 +159,10 @@ pub enum Msg {
 }
 
 priv const TICK_MS: i64 = 33
+// Knob ids for the selected block, past the engine's parameter ids.
+pub const K_BLOCK_IN: u64 = 101
+pub const K_BLOCK_OUT: u64 = 102
+pub const K_BLOCK_MIX: u64 = 103
 /// Width of the macOS window buttons plus a gap: Blood windows draw under a transparent title bar.
 priv const TRAFFIC_LIGHTS_W: f32 = 86.0
 pub const T3K_HOME: str = "https://www.tone3000.com"
@@ -139,36 +171,90 @@ pub const T3K_API_DOCS: str = "https://www.tone3000.com/api"
 // ---------------------------------------------------------------------------
 // Pure helpers (tested in main_tests.blood)
 
-/// Parses the engine's `key=value` lines into a `ModelInfo`.
-pub fn parse_model_info(text: str) -> ModelInfo {
-    let m = ModelInfo {}
-    let make = ""
-    let model = ""
-    let gear_type = ""
+/// Parses the engine's `key=value` lines for one block. Settings come separately.
+pub fn parse_block_info(text: str) -> BlockView {
+    let b = BlockView {}
     for line in text.lines() {
         let at = line.find("=") ?? std.u64.MAX
         if at == std.u64.MAX { continue }
         let key = line[0..at].clone()
         let value = line[at + 1..line.len()].clone()
         match key {
-            "name" => m.name = value
-            "architecture" => m.architecture = value
-            "modeled_by" => m.modeled_by = value
-            "tone_type" => m.tone_type = value
-            "sample_rate" => m.sample_rate = value
-            "loudness_db" => m.loudness = value
-            "gear_make" => make = value
-            "gear_model" => model = value
-            "gear_type" => gear_type = value
+            "kind" => b.kind = value
+            "name" => b.name = value
+            "title" => b.title = value
+            "gear" => b.gear = value
+            "file" => b.file = value
+            "architecture" => b.architecture = value
+            "modeled_by" => b.modeled_by = value
+            "tone_type" => b.tone_type = value
+            "gear_make" => b.gear_make = value
+            "gear_model" => b.gear_model = value
+            "gear_type" => b.gear_type = value
+            "loudness_db" => b.loudness = value
             _ => {}
         }
     }
+    b
+}
+
+/// The name a block goes by: its TONE3000 title, else the model's own name.
+pub fn block_label(b: BlockView) -> str {
+    if b.title.is_empty() { b.name.clone() } else { b.title.clone() }
+}
+
+/// The gear type to show for a block.
+pub fn block_gear(b: BlockView) -> str {
+    if !b.gear.is_empty() { return b.gear.clone() }
+    if b.kind == "ir" { return "cab" }
+    if b.gear_type == "pedal" || b.gear_type == "amp" || b.gear_type == "outboard" { return b.gear_type.clone() }
+    "amp"
+}
+
+/// A line under a block's name: the modeled gear, the architecture and who captured it.
+pub fn block_detail(b: BlockView) -> str {
     let parts: Vec<str> = []
-    if !make.is_empty() { parts.push(make) }
-    if !model.is_empty() { parts.push(model) }
-    if !gear_type.is_empty() { parts.push("(${gear_type})") }
-    m.gear = std.text.join(parts, " ")
-    m
+    if b.kind == "ir" {
+        parts.push("Impulse response")
+    } else {
+        let gear: Vec<str> = []
+        if !b.gear_make.is_empty() { gear.push(b.gear_make.clone()) }
+        if !b.gear_model.is_empty() { gear.push(b.gear_model.clone()) }
+        if !gear.is_empty() { parts.push(std.text.join(gear, " ")) }
+        if !b.architecture.is_empty() { parts.push(b.architecture.clone()) }
+        if !b.modeled_by.is_empty() { parts.push("captured by ${b.modeled_by}") }
+    }
+    if !b.title.is_empty() && b.title != b.name { parts.push(b.name.clone()) }
+    std.text.join(parts, "  ·  ")
+}
+
+/// `name<TAB>path` lines into preset references.
+pub fn parse_preset_list(text: str) -> Vec<PresetRef> {
+    let out: Vec<PresetRef> = []
+    for line in text.lines() {
+        let at = line.find("\t") ?? std.u64.MAX
+        if at == std.u64.MAX { continue }
+        out.push(PresetRef { name: line[0..at].clone(), path: line[at + 1..line.len()].clone() })
+    }
+    out
+}
+
+/// `text` cut to at most `max` bytes on a character boundary, with an ellipsis.
+pub fn shorten(text: str, max: u64) -> str {
+    if text.len() <= max || max < 2 { return text.clone() }
+    let end = loop (i: u64 = max - 1) {
+        if i == 0 { break 0u64 }
+        // UTF-8 continuation bytes are 0x80..0xBF.
+        let b = text.byte(i)
+        if b < 128u8 || b >= 192u8 { break i }
+        continue(i - 1)
+    }
+    "${text[0..end].trim()}…"
+}
+
+/// Where a new block goes: after the selected one, else at the end.
+pub fn insert_at(sel: Option<u64>, len: u64) -> u64 {
+    if sel is .Some(i) && i < len { i + 1 } else { len }
 }
 
 /// The file name without folders or extension.
@@ -219,6 +305,8 @@ pub struct Range { pub min: f32, pub max: f32 }
 
 pub fn knob_range(id: u64) -> Range {
     if id == P_INPUT { return Range { min: -24.0, max: 24.0 } }
+    if id == K_BLOCK_IN || id == K_BLOCK_OUT { return Range { min: -24.0, max: 24.0 } }
+    if id == K_BLOCK_MIX { return Range { min: 0.0, max: 1.0 } }
     if id == P_OUTPUT { return Range { min: -40.0, max: 12.0 } }
     if id == P_GATE { return Range { min: -100.0, max: -20.0 } }
     Range { min: 0.0, max: 10.0 }
@@ -239,11 +327,28 @@ pub fn knob_ratio(r: Rig, id: u64) -> f32 {
     (rig_value(r, id) - k.min) / (k.max - k.min)
 }
 
+/// A block knob's current value.
+pub fn block_value(b: BlockView, id: u64) -> f32 {
+    if id == K_BLOCK_IN { return b.in_db }
+    if id == K_BLOCK_OUT { return b.out_db }
+    if id == K_BLOCK_MIX { return b.mix }
+    0.0
+}
+
+pub fn block_ratio(b: BlockView, id: u64) -> f32 {
+    let k = knob_range(id)
+    (block_value(b, id) - k.min) / (k.max - k.min)
+}
+
+/// A wet mix for display, such as `35%`.
+pub fn percent(x: f32) -> str { "${std.f32.round(x * 100.0).to_i64()}%" }
+
 /// The value after dragging `dy` points from `start` (up turns it up): 200 pt spans the range.
 pub fn drag_value(id: u64, start: f32, dy: f32) -> f32 {
     let k = knob_range(id)
     let v = start - dy * (k.max - k.min) / 200.0
-    let stepped = if k.max - k.min > 20.0 { std.f32.round(v * 2.0) / 2.0 } else { std.f32.round(v * 10.0) / 10.0 }
+    let span = k.max - k.min
+    let stepped = if span > 20.0 { std.f32.round(v * 2.0) / 2.0 } else if span > 1.5 { std.f32.round(v * 10.0) / 10.0 } else { std.f32.round(v * 100.0) / 100.0 }
     std.num.clamp<f32>(stepped, k.min, k.max)
 }
 
@@ -262,8 +367,6 @@ priv fn bool_param(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
 /// Flips a switch and returns its new engine value.
 pub fn flip(mut r: Rig, id: u64) -> f32 {
     if id == P_BYPASS { r.bypass = !r.bypass; return bool_param(r.bypass) }
-    if id == P_IR_ON { r.ir_on = !r.ir_on; return bool_param(r.ir_on) }
-    if id == P_NORMALIZE { r.normalize = !r.normalize; return bool_param(r.normalize) }
     if id == P_TONE_ON { r.tone_on = !r.tone_on; return bool_param(r.tone_on) }
     0.0
 }
@@ -414,7 +517,12 @@ priv fn draw_tone_detail(s: App, t: Tone, mut v: ui.View<Msg>) {
                 if s.lib.loading_capture is .Some(at) && at == i {
                     ui.kit.spinner(mut v, "spin", 14.0, c_blood())
                 } else {
-                    button(mut v, "load", "Load", .Secondary, Msg.LoadCapture { ix: i })
+                    if s.sel is .Some(_) {
+                        link(mut v, "swap", "Swap", c_muted(), Msg.LoadCapture { ix: i, replace: true })
+                    }
+                    if s.chain.len() < MAX_BLOCKS {
+                        button(mut v, "add", "Add", .Secondary, Msg.LoadCapture { ix: i, replace: false })
+                    }
                 }
             }
         }
@@ -471,39 +579,163 @@ priv fn draw_library(s: App, mut v: ui.View<Msg>) {
 }
 
 // ---------------------------------------------------------------------------
-// Draw: the amp
+// Draw: the signal chain
 
-priv fn draw_faceplate(s: App, mut v: ui.View<Msg>) {
-    let r = s.rig
-    let st = v.style(panel(c_plate(), c_plate_edge(), 22.0))
-    v.col("amp", ui.Box { gap: 18.0, style: st }) { mut v =>
-        v.row("ident", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            v.col("name", ui.Box { gap: 5.0 }) { mut v =>
-                if s.model is .Some(m) {
-                    txt(mut v, "title", m.name, 22.0, ui.FACE_BOLD, c_cream())
-                    let line: Vec<str> = []
-                    if !m.gear.is_empty() { line.push(m.gear.clone()) }
-                    if !s.model_tone.is_empty() && s.model_tone != m.name { line.push(s.model_tone.clone()) }
-                    if !m.modeled_by.is_empty() { line.push("captured by ${m.modeled_by}") }
-                    if !line.is_empty() { txt(mut v, "gear", std.text.join(line, "  ·  "), 12.0, ui.FACE_REGULAR, c_cream().with_alpha(0.62)) }
-                } else {
-                    txt(mut v, "title", "No amp loaded", 22.0, ui.FACE_BOLD, c_cream().with_alpha(0.55))
-                    txt(mut v, "gear", "Pick a capture in the TONE3000 library, or open a .nam file.", 12.0, ui.FACE_REGULAR, c_cream().with_alpha(0.45))
-                }
-            }
-            if s.model is .Some(m) {
-                v.row("badges", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
-                    if !m.architecture.is_empty() { chip(mut v, "arch", m.architecture, c_cream(), c_blood_dim()) }
-                    if !m.tone_type.is_empty() { chip(mut v, "tone", m.tone_type, c_cream(), c_blood_dim()) }
-                }
-            }
-            v.row("file", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                if s.model is .Some(_) { link(mut v, "clear", "Eject", c_cream().with_alpha(0.55), Msg.ClearModel) }
-                button(mut v, "load", "Open .nam…", .Secondary, Msg.LoadModel)
+priv const CARD_W: f32 = 104.0
+priv const CARD_H: f32 = 108.0
+
+/// An input or output jack at the ends of the strip.
+priv fn jack(mut v: ui.View<Msg>, key: str, label: str) {
+    let st = v.style(ui.Style { bg: .Some(c_bg()), border_w: 1.0, border: .Some(c_plate_edge()), corners: .Capsule })
+    v.col(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        txt(mut v, "t", label, 10.0, ui.FACE_BOLD, c_cream().with_alpha(0.7))
+    }
+}
+
+/// The cable between two blocks.
+priv fn cable(mut v: ui.View<Msg>, ix: u64) {
+    let st = v.style(ui.Style { bg: .Some(c_plate_edge()) })
+    v.col_ix(ix, ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: CARD_H }, justify: .Center }) { mut v =>
+        v.rect("wire", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 2.0 }, style: st })
+    }
+}
+
+priv fn block_card(s: App, mut v: ui.View<Msg>, ix: u64, b: BlockView) {
+    let selected = s.sel is .Some(i) && i == ix
+    let gear = block_gear(b)
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { c_raised() } else { c_panel() })
+        border_w: if selected { 1.5 } else { 1.0 }
+        border: .Some(if selected { c_blood() } else { c_line() })
+        radius: 10.0
+        corners: .Rounded
+        pad: ui.Insets.all(9.0)
+        hover_bg: .Some(c_raised())
+    })
+    v.col_ix(ix, ui.Box { w: .Fixed { pt: CARD_W }, h: .Fixed { pt: CARD_H }, gap: 6.0, style: st }) { mut v =>
+        v.on_click(Msg.SelectBlock { ix })
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            gear_tile(mut v, "tile", gear, 30.0)
+            v.space()
+            txt(mut v, "n", "${ix + 1}", 10.5, ui.FACE_TABULAR_MONO, c_muted())
+        }
+        let name_color = if b.enabled { c_text() } else { c_muted() }
+        v.col("label", ui.Box { h: .Fixed { pt: 42.0 } }) { mut v =>
+            txt(mut v, "name", shorten(block_label(b), 34), 11.0, ui.FACE_SEMIBOLD, name_color)
+        }
+        v.row("state", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+            let dot = v.style(ui.Style { bg: .Some(if b.enabled { c_ok() } else { c_muted().with_alpha(0.5) }), corners: .Capsule })
+            v.rect("led", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+            txt(mut v, "k", if b.enabled { gear_label(gear) } else { "Off" }, 10.0, ui.FACE_MEDIUM, c_muted())
+        }
+    }
+}
+
+priv fn add_card(mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(c_plate_edge())
+        radius: 10.0
+        corners: .Rounded
+        hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.04))
+        pressed_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.08))
+    })
+    v.col("add", ui.Box { w: .Fixed { pt: 74.0 }, h: .Fixed { pt: CARD_H }, align: .Center, justify: .Center, gap: 4.0, style: st }) { mut v =>
+        v.on_click(Msg.AddFile)
+        txt(mut v, "plus", "+", 22.0, ui.FACE_LIGHT, c_cream().with_alpha(0.7))
+        txt(mut v, "t", "Add file", 10.5, ui.FACE_MEDIUM, c_cream().with_alpha(0.5))
+    }
+}
+
+priv fn draw_strip(s: App, mut v: ui.View<Msg>) {
+    v.row("strip", ui.Box { align: .Center }) { mut v =>
+        jack(mut v, "in", "IN")
+        cable(mut v, 1000)
+        for i in 0..s.chain.len() {
+            block_card(s, mut v, i, s.chain[i].clone())
+            cable(mut v, 1001 + i)
+        }
+        if s.chain.len() < MAX_BLOCKS {
+            add_card(mut v)
+            cable(mut v, 2000)
+        }
+        jack(mut v, "out", "OUT")
+    }
+}
+
+priv fn draw_block_editor(s: App, ix: u64, b: BlockView, mut v: ui.View<Msg>) {
+    let gear = block_gear(b)
+    v.row("ident", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        gear_tile(mut v, "tile", gear, 44.0)
+        v.col("name", ui.Box { gap: 4.0 }) { mut v =>
+            txt(mut v, "title", block_label(b), 18.0, ui.FACE_BOLD, c_cream())
+            let detail = block_detail(b)
+            if !detail.is_empty() { txt(mut v, "detail", detail, 11.5, ui.FACE_REGULAR, c_cream().with_alpha(0.6)) }
+        }
+        v.row("chips", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+            chip(mut v, "gear", gear_label(gear), c_cream(), c_blood_dim())
+            if !b.tone_type.is_empty() { chip(mut v, "tone", b.tone_type, c_cream(), c_blood_dim()) }
+        }
+    }
+    v.row("controls", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        knob(mut v, "bin", "Input", db_label(b.in_db), block_ratio(b, K_BLOCK_IN), K_BLOCK_IN, b.enabled)
+        knob(mut v, "bout", "Output", db_label(b.out_db), block_ratio(b, K_BLOCK_OUT), K_BLOCK_OUT, b.enabled)
+        knob(mut v, "bmix", "Mix", percent(b.mix), block_ratio(b, K_BLOCK_MIX), K_BLOCK_MIX, b.enabled)
+        v.col("switches", ui.Box { gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            v.row("s1", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v => ui.kit.switch_compact(mut v, "on", "On", b.enabled, Msg.ToggleBlock { ix }, .Dark) }
+            if b.kind == "nam" {
+                v.row("s2", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v => ui.kit.switch_compact(mut v, "norm", "Normalize", b.normalize, Msg.BlockNormalize, .Dark) }
             }
         }
+        v.space()
+        v.col("actions", ui.Box { w: .Hug, gap: 8.0, align: .End }) { mut v =>
+            v.row("move", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                if ix > 0 { link(mut v, "left", "← Move", c_cream().with_alpha(0.6), Msg.MoveBlock { right: false }) }
+                if ix + 1 < s.chain.len() { link(mut v, "right", "Move →", c_cream().with_alpha(0.6), Msg.MoveBlock { right: true }) }
+            }
+            v.row("file", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                link(mut v, "remove", "Remove", c_cream().with_alpha(0.6), Msg.RemoveBlock)
+                button(mut v, "replace", "Replace…", .Secondary, Msg.ReplaceFile)
+            }
+        }
+    }
+}
+
+priv fn draw_chain(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(panel(c_plate(), c_plate_edge(), 20.0))
+    v.col("chain", ui.Box { gap: 16.0, style: st }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            eyebrow(mut v, "h", "Signal chain", c_cream().with_alpha(0.55))
+            if !s.preset_name.is_empty() { txt(mut v, "preset", s.preset_name, 12.5, ui.FACE_SEMIBOLD, c_cream()) }
+            v.space()
+            txt(mut v, "count", "${s.chain.len()} of ${MAX_BLOCKS} blocks", 11.0, ui.FACE_TABULAR_MONO, c_cream().with_alpha(0.4))
+        }
+        draw_strip(s, mut v)
         let rule = v.style(ui.Style { bg: .Some(c_plate_edge()) })
         v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+        if s.sel is .Some(i) && i < s.chain.len() {
+            draw_block_editor(s, i, s.chain[i].clone(), mut v)
+        } else if s.chain.is_empty() {
+            v.col("empty", ui.Box { gap: 5.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                txt(mut v, "t", "The chain is empty: your guitar goes straight to the output.", 14.0, ui.FACE_SEMIBOLD, c_cream().with_alpha(0.75))
+                txt(mut v, "u", "Add pedals, amps and cabs from the TONE3000 library on the left, open .nam and .wav files with +, or load a preset below.", 12.0, ui.FACE_REGULAR, c_cream().with_alpha(0.45))
+            }
+        } else {
+            txt(mut v, "pick", "Select a block to change its settings.", 12.0, ui.FACE_REGULAR, c_cream().with_alpha(0.45))
+        }
+    }
+}
+
+priv fn draw_rig(s: App, mut v: ui.View<Msg>) {
+    let r = s.rig
+    let st = v.style(panel(c_panel(), c_line(), 18.0))
+    v.col("rig", ui.Box { gap: 12.0, style: st }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 22.0 }) { mut v =>
+            eyebrow(mut v, "h", "Rig", c_muted())
+            v.space()
+            v.row("s1", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v => ui.kit.switch_compact(mut v, "tone", "EQ", r.tone_on, Msg.Flip { id: P_TONE_ON }, .Dark) }
+            v.row("s2", ui.Box { w: .Fixed { pt: 170.0 } }) { mut v => ui.kit.switch_compact(mut v, "bypass", "Bypass chain", r.bypass, Msg.Flip { id: P_BYPASS }, .Dark) }
+        }
         v.row("knobs", ui.Box { justify: .SpaceBetween, align: .Start }) { mut v =>
             knob(mut v, "input", "Input", db_label(r.input_db), knob_ratio(r, P_INPUT), P_INPUT, true)
             knob(mut v, "gate", "Gate", gate_label(r.gate_db), knob_ratio(r, P_GATE), P_GATE, r.gate_db > -99.5)
@@ -512,34 +744,41 @@ priv fn draw_faceplate(s: App, mut v: ui.View<Msg>) {
             knob(mut v, "treble", "Treble", fixed1(r.treble), knob_ratio(r, P_TREBLE), P_TREBLE, r.tone_on)
             knob(mut v, "output", "Output", db_label(r.output_db), knob_ratio(r, P_OUTPUT), P_OUTPUT, true)
         }
-        v.row("switches", ui.Box { gap: 22.0, align: .Center }) { mut v =>
-            v.row("s1", ui.Box { w: .Fixed { pt: 116.0 } }) { mut v => ui.kit.switch_compact(mut v, "tone", "EQ", r.tone_on, Msg.Flip { id: P_TONE_ON }, .Dark) }
-            v.row("s2", ui.Box { w: .Fixed { pt: 178.0 } }) { mut v => ui.kit.switch_compact(mut v, "normalize", "Normalize", r.normalize, Msg.Flip { id: P_NORMALIZE }, .Dark) }
-            v.row("s3", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v => ui.kit.switch_compact(mut v, "bypass", "Bypass", r.bypass, Msg.Flip { id: P_BYPASS }, .Dark) }
-            v.space()
-            txt(mut v, "hint", "Drag a knob up or down", 10.5, ui.FACE_REGULAR, c_cream().with_alpha(0.32))
-        }
     }
 }
 
-priv fn draw_cab(s: App, mut v: ui.View<Msg>) {
+priv fn draw_presets(s: App, mut v: ui.View<Msg>) {
     let st = v.style(panel(c_panel(), c_line(), 16.0))
-    v.col("cab", ui.Box { gap: 10.0, style: st }) { mut v =>
-        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            eyebrow(mut v, "h", "Cabinet IR", c_muted())
+    v.col("presets", ui.Box { gap: 10.0, style: st }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            eyebrow(mut v, "h", "Presets", c_muted())
             v.space()
-            if !s.ir_name.is_empty() {
-                v.row("sw", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v => ui.kit.switch_compact(mut v, "on", "On", s.rig.ir_on, Msg.Flip { id: P_IR_ON }, .Dark) }
-            }
+            link(mut v, "open", "Open…", c_soft(), Msg.OpenPreset)
+            button(mut v, "save", "Save…", .Secondary, Msg.SavePreset)
         }
-        if s.ir_name.is_empty() {
-            txt(mut v, "none", "None. Amp + cab captures already include one.", 12.0, ui.FACE_REGULAR, c_muted())
+        if s.t3k_presets.is_empty() {
+            txt(mut v, "none", "Open a .nbpreset or a TONE3000 .t3kpreset. Install the TONE3000 app to list its factory presets here.", 11.5, ui.FACE_REGULAR, c_muted())
         } else {
-            txt(mut v, "name", s.ir_name, 14.0, ui.FACE_SEMIBOLD, c_text())
-        }
-        v.row("actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            button(mut v, "load", "Open IR…", .Secondary, Msg.LoadIr)
-            if !s.ir_name.is_empty() { link(mut v, "clear", "Remove", c_muted(), Msg.ClearIr) }
+            txt(mut v, "from", "From the TONE3000 app", 11.0, ui.FACE_MEDIUM, c_muted())
+            v.col("list", ui.Box { gap: 0.0 }) { mut v =>
+                for i in 0..s.t3k_presets.len() {
+                    let pr = s.t3k_presets[i].clone()
+                    let row = v.style(ui.Style {
+                        pad: ui.Insets.xy(8.0, 5.0)
+                        radius: 6.0
+                        corners: .Rounded
+                        hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.05))
+                        pressed_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.10))
+                    })
+                    v.row_ix(i, ui.Box { align: .Center, style: row }) { mut v =>
+                        v.on_click(Msg.LoadT3kPreset { ix: i })
+                        let current = pr.name == s.preset_name
+                        txt(mut v, "n", pr.name, 12.5, if current { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if current { c_text() } else { c_soft() })
+                        v.space()
+                        txt(mut v, "go", if current { "loaded" } else { "Load" }, 11.0, ui.FACE_MEDIUM, if current { c_ok() } else { c_muted() })
+                    }
+                }
+            }
         }
     }
 }
@@ -600,11 +839,12 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
         v.row("body", ui.Box { h: .Fill }) { mut v =>
             draw_library(s, mut v)
             v.scroll("main", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.all(18.0) }) { mut v =>
-                draw_faceplate(s, mut v)
+                draw_chain(s, mut v)
+                draw_rig(s, mut v)
                 v.row("lower", ui.Box { gap: 14.0, align: .Start }) { mut v =>
                     v.col("a", ui.Box { gap: 14.0 }) { mut v =>
                         draw_levels(s, mut v)
-                        draw_cab(s, mut v)
+                        draw_presets(s, mut v)
                     }
                     v.col("b", ui.Box { gap: 14.0 }) { mut v => draw_io(s, mut v) }
                 }
@@ -639,8 +879,8 @@ priv fn pick_file(title: str, move exts: Vec<str>) -> Option<str> needs { ui.des
     paths.get_cloned(0)
 }
 
-priv fn pick_save(title: str, name: str) -> Option<str> needs { ui.desktop.Host } {
-    let opts = ui.desktop.SaveFileOptions { title: .Some(title.clone()), default_name: .Some(name.clone()), allowed_extensions: ["wav"] }
+priv fn pick_save(title: str, name: str, move exts: Vec<str>) -> Option<str> needs { ui.desktop.Host } {
+    let opts = ui.desktop.SaveFileOptions { title: .Some(title.clone()), default_name: .Some(name.clone()), allowed_extensions: move exts }
     let r = try ui.desktop.save_file(opts)
     let .Ok(o) = move r else { return .None }
     o
@@ -655,8 +895,6 @@ priv fn sync_rig(r: Rig) needs { Namb } {
     set_param(P_MID, r.mid)
     set_param(P_TREBLE, r.treble)
     set_param(P_BYPASS, bool_param(r.bypass))
-    set_param(P_IR_ON, bool_param(r.ir_on))
-    set_param(P_NORMALIZE, bool_param(r.normalize))
     set_param(P_TONE_ON, bool_param(r.tone_on))
     set_param(P_SOURCE, r.source.to_f32())
     set_param(P_IN_CHANNEL, r.in_channel.to_f32())
@@ -705,27 +943,88 @@ priv fn read_meters() -> Meters needs { Namb } {
     }
 }
 
-priv fn load_model_file(mut s: App, path: str) -> bool needs { Namb } {
-    if Namb.load_model(std.bytes.of_str(path)) != 0i32 {
+// --- Signal chain
+
+/// One block as the engine has it: description plus settings.
+priv fn read_block(ix: u64) -> BlockView needs { Namb } {
+    let b = parse_block_info(block_info_text(ix))
+    let i = ix.to_i32()
+    b.enabled = Namb.block_get(i, B_ENABLED) > 0.5
+    b.in_db = Namb.block_get(i, B_INPUT_DB).to_f32()
+    b.out_db = Namb.block_get(i, B_OUTPUT_DB).to_f32()
+    b.mix = Namb.block_get(i, B_MIX).to_f32()
+    b.normalize = Namb.block_get(i, B_NORMALIZE) > 0.5
+    b
+}
+
+/// Rebuilds the chain view from the engine, keeping the selection in range.
+priv fn refresh_chain(mut s: App) needs { Namb } {
+    let n = Namb.chain_count().to_u64()
+    let out: Vec<BlockView> = []
+    for i in 0..n { out.push(read_block(i)) }
+    s.chain = move out
+    if s.sel is .Some(i) && i >= n {
+        s.sel = if n == 0 { .None } else { .Some(n - 1) }
+    }
+}
+
+/// Reads the global settings back after a preset changed them.
+priv fn refresh_rig(mut s: App) needs { Namb } {
+    s.rig.input_db = Namb.get_param(P_INPUT.to_i32()).to_f32()
+    s.rig.output_db = Namb.get_param(P_OUTPUT.to_i32()).to_f32()
+    s.rig.gate_db = Namb.get_param(P_GATE.to_i32()).to_f32()
+    s.rig.bass = Namb.get_param(P_BASS.to_i32()).to_f32()
+    s.rig.mid = Namb.get_param(P_MID.to_i32()).to_f32()
+    s.rig.treble = Namb.get_param(P_TREBLE.to_i32()).to_f32()
+    s.rig.tone_on = Namb.get_param(P_TONE_ON.to_i32()) > 0.5
+    s.rig.bypass = Namb.get_param(P_BYPASS.to_i32()) > 0.5
+}
+
+/// Loads a file into a new block after the selection (or at the end) and selects it.
+priv fn add_block(mut s: App, path: str, title: str, gear: str) -> bool needs { Namb } {
+    let at = insert_at(s.sel, s.chain.len())
+    let got = Namb.chain_insert(at.to_i32(), std.bytes.of_str(path))
+    if got < 0i32 {
         complain(mut s, engine_error())
         return false
     }
-    let info = parse_model_info(model_info_text())
-    say(mut s, "Loaded ${info.name}.")
-    s.model = .Some(info)
+    if !title.is_empty() || !gear.is_empty() { Namb.block_label(got, std.bytes.of_str(title), std.bytes.of_str(gear)) }
+    refresh_chain(mut s)
+    let ix = got.to_u64()
+    s.sel = .Some(ix)
+    if s.chain.get_cloned(ix) is .Some(b) { say(mut s, "Added ${block_label(b)} to the chain.") }
     true
 }
 
-priv fn load_ir_file(mut s: App, path: str) -> bool needs { Namb } {
-    if Namb.load_ir(std.bytes.of_str(path)) != 0i32 {
+/// Loads a file into block `ix`, keeping its settings.
+priv fn replace_block(mut s: App, ix: u64, path: str, title: str, gear: str) -> bool needs { Namb } {
+    if Namb.chain_replace(ix.to_i32(), std.bytes.of_str(path)) != 0i32 {
         complain(mut s, engine_error())
         return false
     }
-    s.ir_name = file_stem(path)
-    s.rig.ir_on = true
-    set_param(P_IR_ON, 1.0)
-    say(mut s, "Loaded cab IR ${s.ir_name}.")
+    Namb.block_label(ix.to_i32(), std.bytes.of_str(title), std.bytes.of_str(gear))
+    refresh_chain(mut s)
+    s.sel = .Some(ix)
+    if s.chain.get_cloned(ix) is .Some(b) { say(mut s, "Block ${ix + 1} is now ${block_label(b)}.") }
     true
+}
+
+priv fn set_block(mut s: App, ix: u64, param: i32, value: f32) needs { Namb } {
+    Namb.block_set(ix.to_i32(), param, value.to_f64())
+    if ix < s.chain.len() { s.chain[ix] = read_block(ix) }
+}
+
+priv fn load_preset_file(mut s: App, path: str) needs { Namb } {
+    if Namb.preset_load(std.bytes.of_str(path)) != 0i32 {
+        complain(mut s, engine_error())
+        return
+    }
+    refresh_chain(mut s)
+    refresh_rig(mut s)
+    s.preset_name = preset_name_text()
+    s.sel = if s.chain.is_empty() { .None } else { .Some(0) }
+    let n = s.chain.len()
+    say(mut s, "Loaded preset ${s.preset_name}: ${n} block${if n == 1 { "" } else { "s" }}.")
 }
 
 // --- TONE3000 jobs
@@ -796,17 +1095,34 @@ priv fn finish_job(mut s: App, mut cmds: ui.Cmds<Msg>) needs { T3k, Namb } {
         Job.Download => {
             s.lib.loading_capture = .None
             let path = rec.file
-            if s.lib.pending_format == "ir" || path.ends_with(".wav") {
-                let _ = load_ir_file(mut s, path)
-            } else if load_model_file(mut s, path) {
-                s.model_tone = s.lib.pending_title.clone()
+            let title = s.lib.pending_title.clone()
+            let gear = s.lib.pending_gear.clone()
+            if s.lib.pending_replace is .Some(ix) && ix < s.chain.len() {
+                let _ = replace_block(mut s, ix, path, title, gear)
+            } else {
+                let _ = add_block(mut s, path, title, gear)
             }
         }
         Job.Idle => {}
     }
 }
 
+/// A knob's value: a rig setting, or a setting of the selected block.
+priv fn knob_value(s: App, id: u64) -> f32 {
+    if id >= K_BLOCK_IN {
+        if s.sel is .Some(i) && i < s.chain.len() { return block_value(s.chain[i].clone(), id) }
+        return 0.0
+    }
+    rig_value(s.rig, id)
+}
+
 priv fn knob_set(mut s: App, id: u64, value: f32) needs { Namb } {
+    if id >= K_BLOCK_IN {
+        let .Some(ix) = s.sel else { return }
+        let param = if id == K_BLOCK_IN { B_INPUT_DB } else if id == K_BLOCK_OUT { B_OUTPUT_DB } else { B_MIX }
+        set_block(mut s, ix, param, value)
+        return
+    }
     apply_param(mut s.rig, id, value)
     set_param(id, value)
 }
@@ -814,24 +1130,65 @@ priv fn knob_set(mut s: App, id: u64, value: f32) needs { Namb } {
 pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T3k, ui.desktop.Host } {
     match move msg {
         Msg.Noop => {}
-        Msg.LoadModel => {
-            if pick_file("Open a NAM model", ["nam"]) is .Some(path) {
-                if load_model_file(mut s, path) { s.model_tone = "" }
+        Msg.AddFile => {
+            if s.chain.len() >= MAX_BLOCKS {
+                complain(mut s, "The chain is full: remove a block first.")
+                return
+            }
+            if pick_file("Add a NAM capture or an impulse response", ["nam", "wav"]) is .Some(path) {
+                let _ = add_block(mut s, path, "", "")
             }
         }
-        Msg.ClearModel => {
-            Namb.clear_model()
-            s.model = .None
-            s.model_tone = ""
-            say(mut s, "Model ejected: the signal passes through dry.")
+        Msg.ReplaceFile => {
+            let .Some(ix) = s.sel else { return }
+            if pick_file("Replace with a NAM capture or an impulse response", ["nam", "wav"]) is .Some(path) {
+                let _ = replace_block(mut s, ix, path, "", "")
+            }
         }
-        Msg.LoadIr => {
-            if pick_file("Open a cab impulse response", ["wav"]) is .Some(path) { let _ = load_ir_file(mut s, path) }
+        Msg.SelectBlock { ix } => {
+            s.sel = if s.sel is .Some(i) && i == ix { .None } else { .Some(ix) }
         }
-        Msg.ClearIr => {
-            Namb.clear_ir()
-            s.ir_name = ""
-            say(mut s, "IR removed.")
+        Msg.RemoveBlock => {
+            let .Some(ix) = s.sel else { return }
+            let name = if s.chain.get_cloned(ix) is .Some(b) { block_label(b) } else { "the block" }
+            Namb.chain_remove(ix.to_i32())
+            refresh_chain(mut s)
+            s.sel = if s.chain.is_empty() { .None } else if ix < s.chain.len() { .Some(ix) } else { .Some(s.chain.len() - 1) }
+            say(mut s, "Removed ${name}.")
+        }
+        Msg.MoveBlock { right } => {
+            let .Some(ix) = s.sel else { return }
+            let to = if right { ix + 1 } else if ix > 0 { ix - 1 } else { return }
+            if to >= s.chain.len() { return }
+            if Namb.chain_move(ix.to_i32(), to.to_i32()) == 0i32 {
+                refresh_chain(mut s)
+                s.sel = .Some(to)
+            }
+        }
+        Msg.ToggleBlock { ix } => {
+            if s.chain.get_cloned(ix) is .Some(b) { set_block(mut s, ix, B_ENABLED, if b.enabled { 0.0 } else { 1.0 }) }
+        }
+        Msg.BlockNormalize => {
+            let .Some(ix) = s.sel else { return }
+            if s.chain.get_cloned(ix) is .Some(b) { set_block(mut s, ix, B_NORMALIZE, if b.normalize { 0.0 } else { 1.0 }) }
+        }
+        Msg.SavePreset => {
+            let name = if !s.preset_name.is_empty() { s.preset_name.clone() } else if s.chain.get_cloned(0) is .Some(b) { block_label(b) } else { "My rig" }
+            if pick_save("Save the rig as a preset", "${name}.nbpreset", ["nbpreset"]) is .Some(path) {
+                let stem = file_stem(path)
+                if Namb.preset_save(std.bytes.of_str(path), std.bytes.of_str(stem)) == 0i32 {
+                    s.preset_name = stem
+                    say(mut s, "Saved preset ${s.preset_name}.")
+                } else {
+                    complain(mut s, engine_error())
+                }
+            }
+        }
+        Msg.OpenPreset => {
+            if pick_file("Open a NAM Blood or TONE3000 preset", ["nbpreset", "t3kpreset"]) is .Some(path) { load_preset_file(mut s, path) }
+        }
+        Msg.LoadT3kPreset { ix } => {
+            if s.t3k_presets.get_cloned(ix) is .Some(pr) { load_preset_file(mut s, pr.path) }
         }
         Msg.LoadDi => {
             if pick_file("Open a DI recording", ["wav", "flac", "mp3"]) is .Some(path) {
@@ -846,7 +1203,7 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T
         Msg.Render => {
             if pick_file("Pick a DI recording to render", ["wav", "flac", "mp3"]) is .Some(src) {
                 let stem = file_stem(src)
-                if pick_save("Save the processed audio", "${stem} (NAM).wav") is .Some(dst) {
+                if pick_save("Save the processed audio", "${stem} (NAM Blood).wav", ["wav"]) is .Some(dst) {
                     if Namb.render_file(std.bytes.of_str(src), std.bytes.of_str(dst)) == 0i32 {
                         say(mut s, "Rendered ${stem} to ${dst}.")
                     } else {
@@ -877,7 +1234,7 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T
         }
         Msg.Knob { id, dy, phase } => {
             if phase == 0 {
-                s.grab = rig_value(s.rig, id)
+                s.grab = knob_value(s, id)
             } else {
                 knob_set(mut s, id, drag_value(id, s.grab, dy))
             }
@@ -885,7 +1242,7 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T
         Msg.KnobStep { id } => {
             // Keyboard and screen-reader activation step the knob up, wrapping at the top.
             let k = knob_range(id)
-            let next = rig_value(s.rig, id) + (k.max - k.min) / 20.0
+            let next = knob_value(s, id) + (k.max - k.min) / 20.0
             knob_set(mut s, id, if next > k.max + 0.001 { k.min } else { next })
         }
         Msg.Flip { id } => {
@@ -950,12 +1307,17 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T
             s.lib.open = .None
             s.lib.captures = []
         }
-        Msg.LoadCapture { ix } => {
+        Msg.LoadCapture { ix, replace } => {
             if s.lib.job != Job.Idle { return }
             let .Some(c) = s.lib.captures.get_cloned(ix) else { return }
             let .Some(t) = s.lib.open.clone() else { return }
-            s.lib.pending_format = t.format.clone()
+            if !replace && s.chain.len() >= MAX_BLOCKS {
+                complain(mut s, "The chain is full: swap a block or remove one first.")
+                return
+            }
             s.lib.pending_title = t.title.clone()
+            s.lib.pending_gear = if t.format == "ir" && t.gear.is_empty() { "cab" } else { t.gear.clone() }
+            s.lib.pending_replace = if replace { s.sel } else { .None }
             s.lib.loading_capture = .Some(ix)
             say(mut s, "Downloading ${c.name}…")
             begin(mut s, .Download, T3k.begin_download(std.bytes.of_str(c.url), std.bytes.of_str(t.title), std.bytes.of_str(c.name)), mut cmds)
@@ -1018,6 +1380,7 @@ pub fn initial_state() -> App needs { Namb, T3k } {
     s.inputs = device_names(true)
     s.outputs = device_names(false)
     sync_rig(s.rig)
+    s.t3k_presets = parse_preset_list(t3k_presets_text())
     T3k.init()
     refresh_account(mut s)
     if T3k.begin_list(LIB_TRENDING.to_i32(), 1) == 0i32 {

@@ -88,7 +88,7 @@ app: $(APP_BIN)
 
 test: build/namb_cli
 	$(BLOOD) test
-	./build/namb_cli $(NAM)/example_models/wavenet.nam assets/test_di.wav build/test_out.wav
+	./build/namb_cli assets/test_di.wav build/test_out.wav $(NAM)/example_models/wavenet.nam
 
 clean:
 	rm -rf build vendor

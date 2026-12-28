@@ -1,19 +1,47 @@
 namespace namblood
 
-test "model info lines become fields, with gear joined" {
-    let m = parse_model_info("name=Plexi Crunch\narchitecture=WaveNet\ngear_make=Marshall\ngear_model=1959SLP\ngear_type=amp\nmodeled_by=Someone\nsample_rate=48000\nloudness_db=-20.0\n")
-    assert m.name == "Plexi Crunch"
-    assert m.architecture == "WaveNet"
-    assert m.gear == "Marshall 1959SLP (amp)"
-    assert m.modeled_by == "Someone"
-    assert m.sample_rate == "48000"
-    assert m.loudness == "-20.0"
+test "block info lines become fields" {
+    let b = parse_block_info("kind=nam\nname=Plexi Crunch\ntitle=1968 Plexi\ngear=amp\nfile=/x/p.nam\narchitecture=WaveNet\ngear_make=Marshall\ngear_model=1959SLP\nmodeled_by=Someone\nloudness_db=-20.0\nno equals\n")
+    assert b.kind == "nam"
+    assert b.name == "Plexi Crunch"
+    assert b.title == "1968 Plexi"
+    assert b.loudness == "-20.0"
+    assert block_label(b) == "1968 Plexi"
+    assert block_detail(b) == "Marshall 1959SLP  ·  WaveNet  ·  captured by Someone  ·  Plexi Crunch"
+    assert parse_block_info("name=a=b\n").name == "a=b"
 }
 
-test "model info ignores junk lines and keeps = in values" {
-    let m = parse_model_info("no equals here\nname=a=b\n\n")
-    assert m.name == "a=b"
-    assert m.gear == ""
+test "blocks pick a gear type" {
+    assert block_gear(BlockView { kind: "ir" }) == "cab"
+    assert block_gear(BlockView { kind: "ir", gear: "space" }) == "space"
+    assert block_gear(BlockView { gear_type: "pedal" }) == "pedal"
+    assert block_gear(BlockView {}) == "amp"
+    assert block_label(BlockView { name: "Model" }) == "Model"
+    assert block_detail(BlockView { kind: "ir", name: "V30" }) == "Impulse response"
+}
+
+test "preset lists and short labels" {
+    let list = parse_preset_list("Ampeg Bass Drive\t/L/A.t3kpreset\nbad line\nStereo Fuzz\t/L/S.t3kpreset\n")
+    assert list.len() == 2
+    assert list[1].name == "Stereo Fuzz"
+    assert list[1].path == "/L/S.t3kpreset"
+    assert shorten("short", 10) == "short"
+    assert shorten("Marshall JTM-100 Black Flag", 12) == "Marshall JT…"
+    assert shorten("Ampeg — SVT", 8) == "Ampeg…"
+    assert insert_at(.None, 3) == 3
+    assert insert_at(.Some(0), 3) == 1
+    assert insert_at(.Some(7), 3) == 3
+}
+
+test "block knobs" {
+    let b = BlockView { in_db: 6.0, mix: 0.25 }
+    assert block_value(b, K_BLOCK_IN) == 6.0
+    assert block_ratio(b, K_BLOCK_IN) == 0.625
+    assert block_ratio(b, K_BLOCK_MIX) == 0.25
+    assert drag_value(K_BLOCK_MIX, 0.5, -20.0) == 0.6
+    assert drag_value(K_BLOCK_MIX, 0.5, 400.0) == 0.0
+    assert drag_value(K_BLOCK_OUT, 0.0, -25.0) == 6.0
+    assert percent(0.354) == "35%"
 }
 
 test "file stems drop folders and the last extension" {
@@ -47,18 +75,19 @@ test "params and switches update the rig" {
     assert r.gate_db == -55.0
     assert flip(mut r, P_BYPASS) == 1.0
     assert r.bypass
-    assert flip(mut r, P_IR_ON) == 0.0
-    assert !r.ir_on
+    assert flip(mut r, P_TONE_ON) == 0.0
+    assert !r.tone_on
 }
 
-test "the window draws with and without a model" {
+test "the window draws with and without a chain" {
     let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
     let sh = ui.FakeShell {}
     let empty = App { inputs: ["Interface"], outputs: ["Speakers"] }
     let _ = w.step_with(empty, mut sh, ui.OutlineText {}, draw)
     let loaded = App {
-        model: .Some(parse_model_info("name=Test\narchitecture=LSTM\n"))
-        ir_name: "Cab"
+        chain: [parse_block_info("kind=nam\nname=Test\narchitecture=LSTM\n"), BlockView { kind: "ir", name: "Cab", enabled: false }]
+        sel: .Some(0)
+        t3k_presets: parse_preset_list("Fuzz\t/x.t3kpreset\n")
         running: true
         rig: Rig { source: 1, gate_db: -60.0 }
         lib: Library { tones: parse_records("T\t1\tTone\tme\tamp\tnam\t1\t5\t2\n").tones, signed_in: true, key: "t3k_pub_x" }

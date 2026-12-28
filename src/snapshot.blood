@@ -9,9 +9,15 @@ priv const H: f32 = 840.0
 pub fn demo_state() -> namblood.App {
     let lib_text = "T\t129116\tFender Twin Reverb\tkogew666\tamp-cab\tnam\t1\t9263\t51\nT\t124373\tMarshall JTM-100 Black Flag 1967 - Crunch\tamalgamaudio\tamp-cab\tnam\t1\t26633\t264\nT\t121614\tMarshall Silver Jubilee 2555 1987 - Drive\tamalgamaudio\tamp-cab\tnam\t1\t49635\t503\nT\t9\tKlon Centaur\tpedalhead\tpedal\tnam\t4\t18200\t731\nT\t10\tMesa 4x12 V30 Pack\tcabguy\tcab\tir\t12\t7400\t190\nT\t11\tDumble ODS Clean\ttonechaser\tamp\tnam\t6\t3100\t88\n"
     namblood.App {
-        model: .Some(namblood.parse_model_info("name=Silver Jubilee Drive\narchitecture=WaveNet\ngear_make=Marshall\ngear_model=2555 Silver Jubilee\ngear_type=amp\ntone_type=hi_gain\nmodeled_by=amalgamaudio\nsample_rate=48000\nloudness_db=-21.4\n"))
-        model_tone: "Marshall Silver Jubilee 2555 1987 - Drive"
-        ir_name: "V30 4x12 SM57"
+        chain: [
+            namblood.BlockView { kind: "nam", name: "Sansamp (distorted bass set.)", title: "TECH21 Sansamp Bass Driver", gear: "pedal", architecture: "WaveNet", modeled_by: "bassguy", in_db: 0.0, out_db: -2.0, mix: 1.0 }
+            namblood.BlockView { kind: "nam", name: "AmpegSVT - Hi IN - Gain 4", title: "AMPEG SVT CL (GAIN STAGES)", gear: "amp", architecture: "WaveNet", gear_make: "Ampeg", gear_model: "SVT-CL", modeled_by: "lowend", tone_type: "crunch", in_db: 3.0, out_db: 0.0, mix: 1.0 }
+            namblood.BlockView { kind: "ir", name: "1970 Bassman Cabinet CTS - SM57", title: "1970 Fender Bassman 2x15 Cabinet", gear: "cab", out_db: 2.0, mix: 1.0 }
+            namblood.BlockView { kind: "ir", name: "Plate", title: "EMT 140 Plate", gear: "space", enabled: false, mix: 0.25 }
+        ]
+        sel: .Some(1)
+        preset_name: "Ampeg Bass Drive"
+        t3k_presets: namblood.parse_preset_list("Ampeg Bass Drive\t/a\nBogner Fullstack\t/b\nDumble Spread\t/c\nMarshall Bluesbreaker\t/d\nStereo Fuzz\t/e\n")
         running: true
         inputs: ["Scarlett 2i2 USB"]
         outputs: ["Scarlett 2i2 USB"]
@@ -20,7 +26,7 @@ pub fn demo_state() -> namblood.App {
         rig: namblood.Rig { input_db: 3.0, gate_db: -62.0, bass: 6.2, mid: 4.5, treble: 6.8, output_db: -6.0 }
         meters: namblood.Meters { in_db: -14.0, out_db: -7.5, gate_db: 0.0, cpu: 18.4, rate: 48000.0, block: 128.0 }
         lib: namblood.Library { tones: namblood.parse_records(lib_text).tones, signed_in: true, user: "adib", key: "t3k_pub_demo" }
-        status: "Loaded Silver Jubilee Drive."
+        status: "Loaded preset Ampeg Bass Drive: 4 blocks."
     }
 }
 
