@@ -2,8 +2,8 @@
 /// and visual checks without a display: `blood run namblood.snapshot.main -- out.png [loaded]`.
 namespace namblood.snapshot
 
-priv const W: f32 = 1220.0
-priv const H: f32 = 840.0
+priv const W: f32 = 1280.0
+priv const H: f32 = 900.0
 
 /// A state that shows every panel filled in.
 pub fn demo_state() -> namblood.App {
@@ -42,6 +42,9 @@ pub fn main() -> u8 {
         if mode == "pedal" { s.sel = .Some(0) }
         if mode == "cab" { s.sel = .Some(2) }
         if mode == "space" { s.sel = .Some(3) }
+        if mode == "split" { s.io = namblood.IO_MARK; s.sel = .None; s.route.split_type = [1.0, 0.0] }
+        if mode == "join" { s.io = namblood.IO_MARK + 1; s.sel = .None }
+        if mode == "picker" { s.picker = true; s.sel = .None; s.slot = .Some(namblood.Slot { row: 0, col: 3 }); s.lib.query_draft = "marshall"; s.lib.signed_in = true }
         if mode == "drag" { s.drag = .Some(namblood.ChainDrag { from: 0, row: 0, col: 0, to_row: 2, to_col: 3, cell_w: 87.0, cell_h: 82.0 }) }
         let sh = ui.Window.open(W, H, "NAM Blood", .Dark, ui.SurfaceMode.Standard { start_hidden: true })
         if !sh.is_open() { return 2u8 }

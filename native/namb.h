@@ -69,7 +69,13 @@ enum {
   NAMB_R_SPLIT_B = 10,  // the same for rows 3 and 4
   NAMB_R_MERGE_B = 11,
   NAMB_R_PARALLEL = 12, // 1: path B runs from the input, beside path A; 0: after path A
-  NAMB_R_COUNT = 13
+  // + pair (0: rows 1-2, 1: rows 3-4). Live: changing them does not rebuild the plan.
+  NAMB_R_SPLIT_TYPE = 13, // 0 balance, 1 crossover
+  NAMB_R_BALANCE = 15,    // balance split: -1 all on the main row .. 0 both full .. +1 all on the branch
+  NAMB_R_XOVER_HZ = 17,   // crossover split: 40..8000 Hz
+  NAMB_R_XOVER_SWAP = 19, // crossover split: 0 lows stay on the main row, highs go to the branch; 1 the reverse
+  NAMB_R_PHASE = 21,      // 1: the branch is inverted where it joins
+  NAMB_R_COUNT = 23
 };
 void namb_route_set(int32_t id, double value);
 double namb_route_get(int32_t id);
@@ -160,6 +166,71 @@ double namb_meter(int32_t id);
 // Offline: run a WAV file through the current rig (same chain and settings as live)
 // and write a 48 kHz float WAV. Returns 0 or -1.
 int32_t namb_render_file(const uint8_t* in_path, size_t in_len, const uint8_t* out_path, size_t out_len);
+
+// Undo history: whole-rig snapshots. Call namb_history_commit after each change (it records one
+// step only when something changed). namb_dirty: changed since the preset was loaded or saved.
+void namb_history_commit(void);
+int32_t namb_undo(void);  // 0 done, 1 nothing to undo, -1 error (namb_last_error)
+int32_t namb_redo(void);
+int32_t namb_can_undo(void);
+int32_t namb_can_redo(void);
+int32_t namb_dirty(void);
+
+// Fixes the window's size (no resize, no zoom). Main thread. Returns the windows locked.
+// ---------------------------------------------------------------------------
+// Plugin hosting. Each plugin instance owns an engine; namb_instance_use picks the engine the
+// other calls act on (main thread). The host's audio thread calls namb_host_process.
+void* namb_instance_new(void);           // creates an engine and makes it current
+void namb_instance_use(void* inst);
+void* namb_instance_current(void);
+void namb_instance_free(void* inst);
+int32_t namb_host_start(void* inst, double rate, int32_t max_frames); // main thread
+void namb_host_stop(void* inst);
+void namb_host_reset(void* inst);            // audio thread
+int32_t namb_host_latency(void* inst);   // frames at the host rate
+void namb_host_process(void* inst, const float* in, float* out_l, float* out_r, int32_t frames);
+double namb_instance_meter(void* inst, int32_t id); // any thread
+void namb_instance_set_param(void* inst, int32_t id, double value); // any thread
+double namb_instance_get_param(void* inst, int32_t id);
+uint64_t namb_state(uint8_t* buf, size_t cap);      // the current rig, as preset JSON
+int32_t namb_state_apply(const uint8_t* text, size_t len);
+void namb_history_reset(void);
+
+// ---------------------------------------------------------------------------
+// Link between a plugin instance and its editor (the NAM Blood app), over a local socket.
+// Editor side: after namb_link_connect, every setter and finished change goes to the plugin,
+// and meters come from it.
+enum { NAMB_LINK_PARAM = 1, NAMB_LINK_BLOCK = 2, NAMB_LINK_ROUTE = 3, NAMB_LINK_STATE = 4 };
+int32_t namb_link_connect(const uint8_t* path, size_t len); // 0 linked
+int32_t namb_linked(void);
+uint64_t namb_link_arg(uint8_t* buf, size_t cap); // the --link path the app was opened with
+void namb_window_front(void);                      // activate the app and raise its window
+// Main thread, often: applies what the plugin sent. Bits: 1 the rig changed, 2 the link closed,
+// 4 bring the window to the front.
+int32_t namb_link_poll(void);
+void namb_link_note(int32_t kind, int32_t a, int32_t b, double value); // engine hook
+int32_t namb_link_remote_meter(int32_t id, double* out);
+uint64_t namb_link_host(uint8_t* buf, size_t cap); // the DAW's name, as the plugin reports it
+
+// Plugin side: one server per instance. `wake` is called (from the link thread) when messages
+// wait for namb_link_pump on the main thread.
+void* namb_link_serve(void* inst, void (*wake)(void*), void* ctx, const char* host_name);
+void namb_link_close(void* srv);
+uint64_t namb_link_path(void* srv, uint8_t* buf, size_t cap);
+int32_t namb_link_clients(void* srv);
+// Main thread: applies queued editor messages to the server's engine. Bits: 1 a master
+// parameter changed, 2 the rig changed.
+int32_t namb_link_pump(void* srv);
+void namb_link_push_state(void* srv);                 // main thread: the whole rig to the editor
+void namb_link_push_param(void* srv, int32_t id, double value);
+void namb_link_front(void* srv);                      // ask the editor to come forward
+
+int32_t namb_window_lock(void);
+// Resizes the window's content to w x h points (within its screen) and centers it. Main thread.
+int32_t namb_window_size(double w, double h);
+// The interface zoom, in percent (50..200), kept across launches.
+int32_t namb_ui_zoom(void);
+void namb_set_ui_zoom(int32_t pct);
 
 #ifdef __cplusplus
 }

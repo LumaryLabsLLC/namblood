@@ -86,6 +86,22 @@ pub struct Routing {
     pub split_b: u64 = 0
     pub merge_b: u64 = 8
     pub parallel: bool = false
+    /// Per row pair: 0 balance split, 1 crossover; the balance (-1..1); the crossover frequency
+    /// and whether its bands swap rows; and whether the branch is inverted where it joins.
+    pub split_type: Vec<f32> = [0.0, 0.0]
+    pub balance: Vec<f32> = [0.0, 0.0]
+    pub xover_hz: Vec<f32> = [500.0, 500.0]
+    pub xover_swap: Vec<f32> = [0.0, 0.0]
+    pub phase: Vec<f32> = [0.0, 0.0]
+}
+
+/// A split (S) or join (J) marker being dragged along its branch row.
+@derive(Copy, Eq, Show)
+pub struct MarkDrag {
+    pub pair: u64
+    pub join: bool
+    pub from: u64
+    pub to: u64
 }
 
 /// Which way the signal runs through the cable cell before column `k` of a row.
@@ -138,7 +154,7 @@ pub struct Rig {
 @derive(Copy, Eq, Show)
 pub enum Job { Idle, List, Tone, Download, SignIn, Browse }
 
-/// The TONE3000 library sidebar.
+/// The TONE3000 library, browsed from the quick picker.
 pub struct Library {
     pub tab: u64 = LIB_TRENDING
     /// The search box as typed, and the text of the list on screen.
@@ -182,6 +198,26 @@ pub struct App {
     /// The IN (1) or OUT (2) jack picked, to show the input or output settings; 0 for none.
     pub io: u64 = 0
     pub presets_open: bool = false
+    pub mark: Option<MarkDrag> = .None
+    /// The quick picker over the window: the one place to find tones.
+    pub picker: bool = false
+    /// A tone clicked in the picker: add its capture as soon as its files arrive, when it has one.
+    pub pick_auto: bool = false
+    /// The picker swaps the selected block's capture instead of filling a slot.
+    pub pick_replace: bool = false
+    /// A knob value being typed.
+    pub kedit: KnobEdit = KnobEdit {}
+    /// The interface zoom, in percent.
+    pub zoom: u64 = 100
+    /// Opened by a plugin as its editor: the audio runs in the DAW, `link_host`.
+    pub linked: bool = false
+    pub link_host: str = ""
+    /// Rows 3-4 shown although empty (the grid starts with rows 1-2).
+    pub show_b: bool = false
+    /// Changed since the preset was loaded or saved; and whether undo / redo have a step.
+    pub dirty: bool = false
+    pub can_undo: bool = false
+    pub can_redo: bool = false
     /// The app icon, once uploaded to the window.
     pub icon: ui.ImageId = ui.ImageId.none()
     pub icon_tried: bool = false
@@ -206,7 +242,7 @@ pub struct App {
     pub out_open: bool = false
     pub meters: Meters = Meters {}
     pub lib: Library = Library {}
-    pub status: str = "Build a chain: add captures from TONE3000 or your files, or load a preset. Then press Start audio."
+    pub status: str = ""
     pub status_bad: bool = false
 }
 
@@ -229,6 +265,13 @@ pub enum Msg {
     ToggleAudio
     Tick
     Knob { id: u64, dy: f32, phase: u8 }
+    /// Typing a knob's value.
+    KnobField { id: u64, change: FieldEdit }
+    CommitKnob
+    CancelKnob
+    /// The interface zoom: one step bigger (`by` 1), smaller (-1), or back to 100% (0); or a level.
+    ZoomStep { by: i64 }
+    SetZoom { pct: u64 }
     KnobStep { id: u64 }
     Flip { id: u64 }
     Source { ix: u64 }
@@ -246,7 +289,19 @@ pub enum Msg {
     SelectSlot { row: u64, col: u64 }
     /// 1 the input settings (the IN jack), 2 the output settings (OUT).
     SelectIo { which: u64 }
+    /// Dragging a split or join marker: `stride` is one grid slot's width.
+    MarkDrag { pair: u64, join: bool, phase: u8, dx: f32, stride: f32 }
     TogglePresets
+    /// Shows or hides rows 3-4 (path B).
+    ShowPathB { open: bool }
+    /// The quick picker: closes it, or adds a tone from it.
+    ClosePicker
+    /// Opens the picker: for the next slot, or (`replace`) to swap the selected block's capture.
+    OpenPicker { replace: bool }
+    PickTone { ix: u64 }
+    PickerBack
+    Undo
+    Redo
     Route { id: u64, value: f32 }
     SearchDraft { text: str }
     /// Sent four times a second by the window, so background work is noticed.
@@ -274,6 +329,9 @@ pub enum Msg {
 }
 
 priv const TICK_MS: i64 = 33
+/// The window's one size.
+pub const WINDOW_W: f32 = 1280.0
+pub const WINDOW_H: f32 = 900.0
 /// How long typing pauses before the search runs.
 priv const SEARCH_SETTLE_MS: i64 = 450
 // Knob ids for the selected block, past the engine's parameter ids.
@@ -291,8 +349,14 @@ pub const K_BLOCK_PREDELAY: u64 = 111
 /// Row knobs: level and pan of row `id - K_ROW_LEVEL` / `id - K_ROW_PAN`.
 pub const K_ROW_LEVEL: u64 = 200
 pub const K_ROW_PAN: u64 = 210
+/// Split knobs, + pair: the balance and the crossover frequency.
+pub const K_BALANCE: u64 = 220
+pub const K_XOVER: u64 = 230
+/// `App.io` for a marker: IO_MARK + pair * 2, + 1 for a join.
+pub const IO_MARK: u64 = 3
 /// Gap between grid slots (the cable).
-priv const CABLE_W: f32 = 14.0
+priv const CABLE_W: f32 = 18.0
+priv const MARK: f32 = 16.0
 /// Vertical room around a card in its grid cell; rows touch, so cables can run between them.
 priv const ROW_PAD: f32 = 12.0
 /// Width of the macOS window buttons plus a gap: Blood windows draw under a transparent title bar.
@@ -454,6 +518,7 @@ pub fn chain_drag(mut s: App, ix: u64, phase: u8, dx: f32, dy: f32, w: f32, h: f
     }
     let .Some(d) = s.drag else { return .None }
     let to = grid_target(d.row, d.col, dx, dy, d.cell_w, d.cell_h)
+    if !shows_b(s) && to.row > 1 { to.row = 1 }
     if phase == 1 {
         s.drag = .Some(ChainDrag { from: d.from, row: d.row, col: d.col, to_row: to.row, to_col: to.col, cell_w: d.cell_w, cell_h: d.cell_h })
         return .None
@@ -503,6 +568,38 @@ pub fn slot_live(r: Routing, used: Vec<bool>, row: u64, col: u64) -> bool {
 pub fn pan_label(p: f32) -> str {
     let pct = std.f32.round(std.f32.abs(p) * 100.0).to_u64()
     if pct == 0 { "C" } else if p < 0.0 { "L ${pct}" } else { "R ${pct}" }
+}
+
+/// How the balance knob reads: "Even", or which row of the pair gets more.
+pub fn balance_label(bal: f32, pair: u64) -> str {
+    let pct = std.f32.round(std.f32.abs(bal) * 100.0).to_u64()
+    if pct == 0 { return "Even" }
+    let row = if bal > 0.0 { pair * 2 + 2 } else { pair * 2 + 1 }
+    "Row ${row} · ${pct}%"
+}
+
+/// Rows 3-4 show once they hold a block, or when asked for.
+pub fn shows_b(s: App) -> bool {
+    let used = rows_used(s.chain)
+    s.show_b || used[2] || used[3]
+}
+
+/// The routing as drawn: a marker being dragged shows where it would land.
+pub fn shown_route(s: App) -> Routing {
+    let r = s.route.clone()
+    let .Some(m) = s.mark else { return r }
+    let sp = if m.pair == 0 { r.split_a } else { r.split_b }
+    let mg = if m.pair == 0 { r.merge_a } else { r.merge_b }
+    let (ns, nm) = if m.join { clamp_route(sp.to_i64(), m.to.to_i64(), false) } else { clamp_route(m.to.to_i64(), mg.to_i64(), true) }
+    if m.pair == 0 { r.split_a = ns; r.merge_a = nm } else { r.split_b = ns; r.merge_b = nm }
+    r
+}
+
+/// One grid slot's width (a card and the cable before it) for a viewport `width` wide: the
+/// window less the library, the main padding, the chain panel's padding and the two jacks.
+pub fn grid_stride(width: f32) -> f32 {
+    let grid = width - 36.0 - 40.0
+    std.num.max<f32>((grid - 2.0 * JACK_W - CABLE_W) / COLS.to_f32(), 40.0)
 }
 
 /// Keeps a split before its merge: returns (split, merge) after setting one of them.
@@ -616,6 +713,8 @@ pub struct Range { pub min: f32, pub max: f32 }
 pub fn knob_range(id: u64) -> Range {
     if id >= K_ROW_PAN && id < K_ROW_PAN + ROWS { return Range { min: -1.0, max: 1.0 } }
     if id >= K_ROW_LEVEL && id < K_ROW_LEVEL + ROWS { return Range { min: -60.0, max: 12.0 } }
+    if id == K_BALANCE || id == K_BALANCE + 1 { return Range { min: -1.0, max: 1.0 } }
+    if id == K_XOVER || id == K_XOVER + 1 { return Range { min: 40.0, max: 8000.0 } }
     if id == P_INPUT { return Range { min: -24.0, max: 24.0 } }
     if id == K_BLOCK_IN || id == K_BLOCK_OUT { return Range { min: -24.0, max: 24.0 } }
     if id == K_BLOCK_MIX { return Range { min: 0.0, max: 1.0 } }
@@ -639,8 +738,48 @@ pub fn rig_value(r: Rig, id: u64) -> f32 {
 
 pub fn knob_ratio(r: Rig, id: u64) -> f32 { knob_pos(id, rig_value(r, id)) }
 
+/// A typed knob value: "-3", "-3 dB", "2.5k", "80%", "L30" / "R30" / "C" for pan, "off".
+/// Plain numbers are in the unit the knob shows; `.None` when nothing reads as a value.
+pub fn parse_knob(id: u64, text: str) -> Option<f32> {
+    let t = text.lower()
+    let b = std.bytes.of_str(t)
+    let n = b.len()
+    let pan = (id >= K_ROW_PAN && id < K_ROW_PAN + ROWS) || id == K_BALANCE || id == K_BALANCE + 1
+    let percent = pan || id == K_BLOCK_MIX
+    // Words first.
+    if t == "off" {
+        if id == P_GATE { return .Some(-100.0) }
+        if id == K_BLOCK_LOW_CUT { return .Some(20.0) }
+        if id == K_BLOCK_HIGH_CUT { return .Some(20000.0) }
+        return .None
+    }
+    if pan && (t == "c" || t == "center" || t == "even") { return .Some(0.0) }
+    // The number: optional sign, digits, a point.
+    let start: u64 = 0
+    while start < n && !(is_digit(b[start]) || b[start] == 45u8 || b[start] == 43u8 || b[start] == 46u8) { start += 1 }
+    if start >= n { return .None }
+    let end = start + 1
+    while end < n && (is_digit(b[end]) || b[end] == 46u8) { end += 1 }
+    let r = try std.num.parse_f64(t[start..end])
+    let .Ok(raw) = r else { return .None }
+    let x = raw.to_f32()
+    let before = t[0..start]
+    let after = t[end..n]
+    if pan {
+        // "L30" and "R30" name the side; a bare number is signed (-30 is left).
+        if before.contains("l") { return .Some(-std.f32.abs(x) / 100.0) }
+        if before.contains("r") { return .Some(std.f32.abs(x) / 100.0) }
+        return .Some(x / 100.0)
+    }
+    if percent { return .Some(x / 100.0) }
+    if is_freq(id) && after.contains("k") { return .Some(x * 1000.0) }
+    .Some(x)
+}
+
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
 /// Frequency knobs turn on a log scale.
-pub fn is_freq(id: u64) -> bool { id == K_BLOCK_LOW_CUT || id == K_BLOCK_HIGH_CUT }
+pub fn is_freq(id: u64) -> bool { id == K_BLOCK_LOW_CUT || id == K_BLOCK_HIGH_CUT || id == K_XOVER || id == K_XOVER + 1 }
 
 /// Where `value` sits on knob `id`, 0..1.
 pub fn knob_pos(id: u64, value: f32) -> f32 {
@@ -728,16 +867,22 @@ priv fn draw_topbar(s: App, mut v: ui.View<Msg>) {
         v.space()
         if s.running {
             let m = s.meters
-            top_meters(s, mut v)
             if m.xruns > 0.0 { txt(mut v, "late", "${m.xruns.to_u64()} late blocks", 11.0, ui.FACE_MEDIUM, c_warn()) }
             chip(mut v, "live", "LIVE", c_bg(), if m.xruns > 0.0 { c_warn() } else { c_ok() })
             let info = "${fixed1(m.rate / 1000.0)} kHz  ·  ${m.block.to_u64()} frames  ·  DSP ${fixed1(m.cpu)}%"
-            txt(mut v, "info", info, 11.5, ui.FACE_TABULAR_MONO, c_muted())
+            txt(mut v, "info", info, 12.0, ui.FACE_TABULAR_MONO, c_muted())
         }
+        account_chip(s, mut v)
+        zoom_control(s, mut v)
         settings_button(s, mut v)
-        let kind: ui.kit.ButtonKind = if s.running { .Secondary } else { .Primary }
-        let label = if s.running { "Stop audio" } else { "Start audio" }
-        ui.kit.button(mut v, "power", label, ui.kit.ButtonStyle { kind, size: .Md }, .Dark, Msg.ToggleAudio)
+        if s.linked {
+            // The editor of a plugin: the DAW runs the audio.
+            chip(mut v, "daw", if s.link_host.is_empty() { "IN YOUR DAW" } else { "IN ${std.text.upper(s.link_host)}" }, c_bg(), c_soft())
+        } else {
+            let kind: ui.kit.ButtonKind = if s.running { .Secondary } else { .Primary }
+            let label = if s.running { "Stop audio" } else { "Start audio" }
+            ui.kit.button(mut v, "power", label, ui.kit.ButtonStyle { kind, size: .Md }, .Dark, Msg.ToggleAudio)
+        }
     }
 }
 
@@ -748,39 +893,6 @@ priv fn spinner_row(mut v: ui.View<Msg>, key: str, label: str) {
     v.row(key, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 10.0) }) { mut v =>
         ui.kit.spinner(mut v, "spin", 14.0, c_blood())
         txt(mut v, "t", label, 12.0, ui.FACE_REGULAR, c_muted())
-    }
-}
-
-priv fn draw_lib_header(s: App, mut v: ui.View<Msg>) {
-    v.col("head", ui.Box { gap: 12.0 }) { mut v =>
-        v.row("brand", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            v.row("word", ui.Box { w: .Hug, align: .Baseline }) { mut v =>
-                txt(mut v, "a", "TONE", 16.0, ui.FACE_BOLD, c_text())
-                txt(mut v, "b", "3000", 16.0, ui.FACE_LIGHT, c_text())
-            }
-            v.space()
-            link(mut v, "site", "tone3000.com ↗", c_muted(), Msg.OpenWeb { url: T3K_HOME })
-        }
-        ui.kit.button(mut v, "browse", "Browse the full catalog", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.Browse)
-        ui.kit.segments(mut v, "tabs", ["Hot", "New", "Liked", "Saved", "Mine"], s.lib.tab, 312.0, .Dark) { ix => Msg.LibTab { ix } }
-        draw_search(s, mut v)
-        draw_gear_chips(s, mut v)
-    }
-}
-
-priv fn draw_search(s: App, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style { bg: .Some(c_bg()), border_w: 1.0, border: .Some(c_line()), radius: 9.0, corners: .Rounded, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 } })
-    v.row("search", ui.Box { align: .Center, gap: 6.0, h: .Fixed { pt: 34.0 }, style: st }) { mut v =>
-        v.on_key(.Enter, ui.Mods {}, Msg.SearchNow)
-        v.on_key(.Escape, ui.Mods {}, Msg.ClearSearch)
-        v.system_symbol("glass", "magnifyingglass", 16.0, 13.0, 5u8, .Color { color: c_muted() })
-        let hint = if s.lib.tab == LIB_TRENDING || s.lib.tab == LIB_LATEST { "Search TONE3000" } else { "Search this list" }
-        // The field sits inside the search box, so it takes the box's colour instead of its own.
-        let bare = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), border_w: 0.0, border: .Some(ui.Color.clear()), color: .Some(c_text()), pad: ui.Insets.xy(2.0, 0.0) })
-        v.field("q", hint, s.lib.query_draft, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: bare }) { move text => Msg.SearchDraft { text: move text } }
-        if !s.lib.query_draft.is_empty() {
-            link(mut v, "clear", "✕", c_muted(), Msg.ClearSearch)
-        }
     }
 }
 
@@ -801,20 +913,7 @@ priv fn gear_chip(s: App, mut v: ui.View<Msg>, ix: u64, label: str) {
             let dot = v.style(ui.Style { bg: .Some(gear_color(gear)), corners: .Capsule })
             v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
         }
-        txt(mut v, "t", label, 10.5, ui.FACE_MEDIUM, if on { c_bg() } else { c_soft() })
-    }
-}
-
-/// The gear chips, in two rows to fit the sidebar.
-priv fn draw_gear_chips(s: App, mut v: ui.View<Msg>) {
-    let labels = gear_filter_labels()
-    v.col("gears", ui.Box { gap: 6.0 }) { mut v =>
-        v.row("r1", ui.Box { gap: 4.0 }) { mut v =>
-            for i in 0..4 { gear_chip(s, mut v, i, labels[i].clone()) }
-        }
-        v.row("r2", ui.Box { gap: 4.0 }) { mut v =>
-            for i in 4..labels.len() { gear_chip(s, mut v, i, labels[i].clone()) }
-        }
+        txt(mut v, "t", label, 11.0, ui.FACE_MEDIUM, if on { c_bg() } else { c_soft() })
     }
 }
 
@@ -834,169 +933,6 @@ priv fn photo_tile(s: App, mut v: ui.View<Msg>, key: str, gear: str, url: str, s
     }
 }
 
-priv fn tone_row(s: App, mut v: ui.View<Msg>, ix: u64, t: Tone) {
-    let st = v.style(ui.Style {
-        pad: ui.Insets.all(8.0)
-        radius: 10.0
-        corners: .Rounded
-        hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.05))
-        pressed_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.10))
-    })
-    v.row_ix(ix, ui.Box { gap: 11.0, align: .Center, style: st }) { mut v =>
-        v.on_click(Msg.OpenTone { ix })
-        photo_tile(s, mut v, "tile", t.gear, t.image, 42.0)
-        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
-            txt(mut v, "title", t.title, 13.0, ui.FACE_SEMIBOLD, c_text())
-            txt(mut v, "by", "${t.creator}  ·  ${gear_label(t.gear)}  ·  ${t.format.upper()}", 11.0, ui.FACE_REGULAR, c_muted())
-            let files = if t.models == 1 { "1 file" } else { "${t.models} files" }
-            txt(mut v, "counts", "↓ ${compact(t.downloads)}    ♥ ${compact(t.favorites)}    ${files}", 10.5, ui.FACE_TABULAR_MONO, c_muted())
-        }
-    }
-}
-
-priv fn draw_tone_list(s: App, mut v: ui.View<Msg>) {
-    if s.lib.job == Job.List && s.lib.tones.is_empty() {
-        v.row("loading", ui.Box { align: .Center }) { mut v =>
-            spinner_row(mut v, "spin", "Loading tones…")
-            v.space()
-            link(mut v, "refresh", "Refresh", c_soft(), Msg.RefreshList)
-        }
-        return
-    }
-    if list_needs_sign_in(s.lib.tab, s.lib.query) && !s.lib.signed_in {
-        v.col("signin", ui.Box { gap: 6.0, pad: ui.Insets.xy(4.0, 10.0) }) { mut v =>
-            let searching = !s.lib.query.is_empty()
-            txt(mut v, "t", if searching { "Sign in to search TONE3000." } else { "Sign in to see this list." }, 12.5, ui.FACE_SEMIBOLD, c_soft())
-            txt(mut v, "u", "Hot and its gear filters are public. Search, New, your liked and saved tones and your own uploads need a TONE3000 account.", 11.5, ui.FACE_REGULAR, c_muted())
-        }
-        return
-    }
-    if s.lib.tones.is_empty() {
-        let none = if s.lib.query.is_empty() { "Nothing here yet." } else { "No tones match “${s.lib.query}”." }
-        let note = if s.lib.note.is_empty() { none } else { s.lib.note.clone() }
-        v.col("empty", ui.Box { pad: ui.Insets.xy(4.0, 10.0) }) { mut v => txt(mut v, "t", note, 12.0, ui.FACE_REGULAR, c_muted()) }
-        return
-    }
-    v.scroll("list", ui.Box { gap: 2.0, h: .Fill }) { mut v =>
-        for i in 0..s.lib.tones.len() {
-            tone_row(s, mut v, i, s.lib.tones[i].clone())
-        }
-        if s.lib.pages > 1 {
-            v.row("pager", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 8.0) }) { mut v =>
-                if s.lib.page > 1 { link(mut v, "prev", "← Previous", c_soft(), Msg.LibPage { next: false }) }
-                v.space()
-                txt(mut v, "n", "${s.lib.page} / ${s.lib.pages}", 11.0, ui.FACE_TABULAR_MONO, c_muted())
-                v.space()
-                if s.lib.page < s.lib.pages { link(mut v, "next", "Next →", c_soft(), Msg.LibPage { next: true }) }
-            }
-        }
-    }
-}
-
-priv fn draw_tone_detail(s: App, t: Tone, mut v: ui.View<Msg>) {
-    v.scroll("detail", ui.Box { gap: 12.0, h: .Fill }) { mut v =>
-        link(mut v, "back", "← Library", c_soft(), Msg.CloseTone)
-        v.row("hero", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            photo_tile(s, mut v, "tile", t.gear, t.image, 96.0)
-            v.col("t", ui.Box { gap: 4.0 }) { mut v =>
-                txt(mut v, "title", t.title, 16.0, ui.FACE_BOLD, c_text())
-                txt(mut v, "by", "by ${t.creator}", 12.0, ui.FACE_MEDIUM, c_blood())
-            }
-        }
-        v.row("chips", ui.Box { gap: 6.0 }) { mut v =>
-            chip(mut v, "gear", gear_label(t.gear), c_soft(), c_raised())
-            chip(mut v, "fmt", t.format.upper(), c_soft(), c_raised())
-            if !t.license.is_empty() { chip(mut v, "lic", t.license.upper(), c_soft(), c_raised()) }
-        }
-        if !t.makes.is_empty() { txt(mut v, "makes", t.makes, 11.5, ui.FACE_MEDIUM, c_soft()) }
-        if !t.description.is_empty() { txt(mut v, "desc", t.description, 11.5, ui.FACE_REGULAR, c_muted()) }
-        v.row("stats", ui.Box { align: .Center }) { mut v =>
-            txt(mut v, "n", "↓ ${compact(t.downloads)}    ♥ ${compact(t.favorites)}", 11.0, ui.FACE_TABULAR_MONO, c_muted())
-            v.space()
-            link(mut v, "web", "Open on TONE3000 ↗", c_soft(), Msg.OpenWeb { url: t.url.clone() })
-        }
-        eyebrow(mut v, "files", "Captures", c_muted())
-        if s.lib.job == Job.Tone {
-            spinner_row(mut v, "loading", "Fetching files…")
-        } else if !s.lib.signed_in {
-            txt(mut v, "need", "Sign in to TONE3000 to download these captures.", 12.0, ui.FACE_REGULAR, c_soft())
-            button(mut v, "signin", "Sign in", .Primary, Msg.SignIn)
-        } else if s.lib.captures.is_empty() {
-            txt(mut v, "none", "No downloadable files for this tone.", 12.0, ui.FACE_REGULAR, c_muted())
-        }
-        for i in 0..s.lib.captures.len() {
-            let c = s.lib.captures[i].clone()
-            let st = v.style(ui.Style { bg: .Some(c_raised()), radius: 8.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 8.0) })
-            v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: st }) { mut v =>
-                v.col("n", ui.Box { gap: 2.0 }) { mut v =>
-                    txt(mut v, "name", c.name, 12.5, ui.FACE_MEDIUM, c_text())
-                    let arch = if c.architecture.is_empty() { "" } else { "  ·  A${c.architecture}" }
-                    txt(mut v, "meta", "${c.size}${arch}", 10.5, ui.FACE_TABULAR_MONO, c_muted())
-                }
-                if s.lib.loading_capture is .Some(at) && at == i {
-                    ui.kit.spinner(mut v, "spin", 14.0, c_blood())
-                } else {
-                    if s.sel is .Some(_) {
-                        link(mut v, "swap", "Swap", c_muted(), Msg.LoadCapture { ix: i, replace: true })
-                    }
-                    if s.chain.len() < MAX_BLOCKS {
-                        button(mut v, "add", "Add", .Secondary, Msg.LoadCapture { ix: i, replace: false })
-                    }
-                }
-            }
-        }
-    }
-}
-
-priv fn draw_account(s: App, mut v: ui.View<Msg>) {
-    let st = v.style(panel(c_panel(), c_line(), 12.0))
-    v.col("account", ui.Box { gap: 8.0, style: st }) { mut v =>
-        if s.lib.job == Job.SignIn || s.lib.job == Job.Browse {
-            v.row("wait", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.spinner(mut v, "spin", 14.0, c_blood())
-                txt(mut v, "t", "Finish in your browser…", 12.0, ui.FACE_REGULAR, c_soft())
-                v.space()
-                link(mut v, "cancel", "Cancel", c_muted(), Msg.CancelJob)
-            }
-        } else if s.lib.editing_key || s.lib.key.is_empty() {
-            txt(mut v, "k", "Your TONE3000 publishable key", 11.5, ui.FACE_SEMIBOLD, c_soft())
-            v.field("key", "t3k_pub_…", s.lib.key_draft, ui.FieldSpec { h: .Fixed { pt: 30.0 } }) { move text => Msg.KeyDraft { text: move text } }
-            v.row("actions", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                button(mut v, "save", "Save key", .Primary, Msg.SaveKey)
-                v.space()
-                link(mut v, "get", "Get a key ↗", c_muted(), Msg.OpenWeb { url: T3K_API_DOCS })
-            }
-        } else if s.lib.signed_in {
-            v.row("who", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                chip(mut v, "dot", "●", c_ok(), ui.Color.clear())
-                txt(mut v, "u", if s.lib.user.is_empty() { "Signed in" } else { "@${s.lib.user}" }, 12.0, ui.FACE_SEMIBOLD, c_text())
-                v.space()
-                link(mut v, "key", "Key", c_muted(), Msg.EditKey)
-                link(mut v, "out", "Sign out", c_muted(), Msg.SignOut)
-            }
-        } else {
-            v.row("who", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                button(mut v, "in", "Sign in to TONE3000", .Secondary, Msg.SignIn)
-                v.space()
-                link(mut v, "key", "Key", c_muted(), Msg.EditKey)
-            }
-        }
-    }
-}
-
-priv fn draw_library(s: App, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets.all(16.0) })
-    v.col("library", ui.Box { w: .Fixed { pt: 344.0 }, h: .Fill, gap: 12.0, style: st }) { mut v =>
-        if s.lib.open is .Some(t) {
-            draw_tone_detail(s, t.clone(), mut v)
-        } else {
-            draw_lib_header(s, mut v)
-            draw_tone_list(s, mut v)
-        }
-        draw_account(s, mut v)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Draw: the signal chain
 
@@ -1010,14 +946,14 @@ priv fn jack(s: App, mut v: ui.View<Msg>, key: str, label: str, lit: bool, io: u
     let st = v.style(ui.Style {
         bg: .Some(if picked { c_blood().with_alpha(0.15) } else { c_bg() })
         border_w: if picked { 1.5 } else { 1.0 }
-        border: .Some(if picked { c_blood() } else if lit { c_cream().with_alpha(0.35) } else { c_plate_edge() })
-        hover_border: .Some(if io != 0 { c_cream().with_alpha(0.7) } else if lit { c_cream().with_alpha(0.35) } else { c_plate_edge() })
+        border: .Some(if picked { c_blood() } else if lit { c_muted() } else { c_plate_edge() })
+        hover_border: .Some(if io != 0 { c_soft() } else if lit { c_muted() } else { c_plate_edge() })
         corners: .Capsule
     })
     v.col(key, ui.Box { w: .Fixed { pt: JACK_W }, h: .Fixed { pt: CELL_H }, align: .Center, justify: .Center }) { mut v =>
         v.col("j", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
             if io != 0 { v.on_click(Msg.SelectIo { which: io }) }
-            txt(mut v, "t", label, 9.5, ui.FACE_BOLD, c_cream().with_alpha(if lit { 0.75 } else { 0.3 }))
+            txt(mut v, "t", label, 10.0, ui.FACE_BOLD, c_cream().with_alpha(if lit { 0.75 } else { 0.3 }))
         }
     }
 }
@@ -1025,11 +961,11 @@ priv fn jack(s: App, mut v: ui.View<Msg>, key: str, label: str, lit: bool, io: u
 /// The side cell of a branch row: no jack, just the row number.
 priv fn row_tag(mut v: ui.View<Msg>, key: str, label: str) {
     v.col(key, ui.Box { w: .Fixed { pt: JACK_W }, h: .Fixed { pt: CELL_H }, align: .Center, justify: .Center }) { mut v =>
-        txt(mut v, "t", label, 10.0, ui.FACE_TABULAR_MONO, c_cream().with_alpha(0.25))
+        txt(mut v, "t", label, 10.0, ui.FACE_TABULAR_MONO, c_faint())
     }
 }
 
-priv fn cable_ink(live: bool) -> ui.Color { if live { c_cream().with_alpha(0.55) } else { c_cream().with_alpha(0.1) } }
+priv fn cable_ink(live: bool) -> ui.Color { if live { c_soft() } else { c_line() } }
 
 /// The cable cell before column `k`: horizontal runs, and the vertical drops of splits and merges.
 priv fn cable_cell(mut v: ui.View<Msg>, ix: u64, c: Cable) {
@@ -1043,6 +979,49 @@ priv fn cable_cell(mut v: ui.View<Msg>, ix: u64, c: Cable) {
         if c.right { g.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(w, cy), st) }
         if c.top { g.line(ui.canvas.Pt.new(cx, 0.0), ui.canvas.Pt.new(cx, cy), st) }
         if c.bottom { g.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx, h), st) }
+    }
+}
+
+/// A split (S) or join (J) marker on a branch row, where the branch leaves or meets its main
+/// row. Click it for its settings; drag it along the row to move it.
+priv fn marker_cell(s: App, mut v: ui.View<Msg>, ix: u64, pair: u64, join: bool, c: Cable, stride: f32) {
+    let code = IO_MARK + pair * 2 + if join { 1 } else { 0 }
+    let picked = s.io == code
+    let dragging = s.mark is .Some(m) && m.pair == pair && m.join == join
+    let half = (CELL_H - MARK) * 0.5
+    v.col_ix(ix, ui.Box { w: .Fixed { pt: CABLE_W }, h: .Fixed { pt: CELL_H }, align: .Center }) { mut v =>
+        v.canvas("up", ui.Size { w: CABLE_W, h: half }) { mut g, _ =>
+            let cx = g.bounds.w * 0.5
+            if c.top { g.line(ui.canvas.Pt.new(cx, 0.0), ui.canvas.Pt.new(cx, g.bounds.h), ui.canvas.StrokeStyle { width: 2.0, ink: cable_ink(c.live), caps: ui.CAP_ROUND }) }
+        }
+        let st = v.style(ui.Style {
+            bg: .Some(if picked || dragging { c_blood() } else { c_raised() })
+            border_w: 1.5
+            border: .Some(if picked || dragging { c_blood() } else { c_soft() })
+            hover_border: .Some(c_text())
+            corners: .Capsule
+            scale: if dragging { 1.25 } else { 1.0 }
+            shadow_blur: if dragging { 10.0 } else { 0.0 }
+            shadow_alpha: if dragging { 0.5 } else { 0.0 }
+            animate: true
+        })
+        v.col("tok", ui.Box { w: .Fixed { pt: MARK }, h: .Fixed { pt: MARK }, align: .Center, justify: .Center, style: st }) { mut v =>
+            v.on_click(Msg.SelectIo { which: code })
+            v.on_drag { ev =>
+                let dx = ev.dx
+                match ev.kind {
+                    .Start => .Some(Msg.MarkDrag { pair, join, phase: 0u8, dx: 0.0, stride })
+                    .Move => .Some(Msg.MarkDrag { pair, join, phase: 1u8, dx, stride })
+                    .End => .Some(Msg.MarkDrag { pair, join, phase: 2u8, dx, stride })
+                    _ => .Some(Msg.MarkDrag { pair, join, phase: 3u8, dx, stride })
+                }
+            }
+            txt(mut v, "t", if join { "J" } else { "S" }, 9.0, ui.FACE_BOLD, c_text())
+        }
+        v.canvas("dn", ui.Size { w: CABLE_W, h: half }) { mut g, _ =>
+            let cx = g.bounds.w * 0.5
+            if c.bottom { g.line(ui.canvas.Pt.new(cx, 0.0), ui.canvas.Pt.new(cx, g.bounds.h), ui.canvas.StrokeStyle { width: 2.0, ink: cable_ink(c.live), caps: ui.CAP_ROUND }) }
+        }
     }
 }
 
@@ -1106,11 +1085,11 @@ priv fn card_face(s: App, mut v: ui.View<Msg>, b: BlockView, gear: str) {
     v.row("top", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
         photo_tile(s, mut v, "tile", gear, b.image, 22.0)
         v.space()
-        if !b.enabled { txt(mut v, "k", "Off", 8.5, ui.FACE_MEDIUM, c_muted()) }
+        if !b.enabled { txt(mut v, "k", "Off", 10.0, ui.FACE_MEDIUM, c_muted()) }
         let dot = v.style(ui.Style { bg: .Some(if b.enabled { c_ok() } else { c_muted().with_alpha(0.5) }), corners: .Capsule })
         v.rect("led", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
     }
-    txt(mut v, "name", shorten(block_label(b), 24), 9.5, ui.FACE_SEMIBOLD, if b.enabled { c_text() } else { c_muted() })
+    txt(mut v, "name", shorten(block_label(b), 20), 10.0, ui.FACE_SEMIBOLD, if b.enabled { c_text() } else { c_muted() })
 }
 
 /// A card drawn where a drag would put it: `lifted` for the block being dragged.
@@ -1141,7 +1120,7 @@ priv fn ghost_card(s: App, mut v: ui.View<Msg>, b: BlockView, lifted: bool) {
 priv fn drag_source(mut v: ui.View<Msg>, ix: u64, uid: u64, swapping: bool) {
     let st = v.style(ui.Style {
         border_w: if swapping { 0.0 } else { 1.0 }
-        border: .Some(c_cream().with_alpha(0.22))
+        border: .Some(c_faint())
         bg: .Some(ui.Color.from_rgb(0xffffffu32, if swapping { 0.0 } else { 0.025 }))
         radius: 9.0
         corners: .Rounded
@@ -1181,29 +1160,54 @@ priv fn grid_cell(s: App, mut v: ui.View<Msg>, row: u64, col: u64, live: bool) {
     }
 }
 
-/// An empty slot: the signal line runs through it when it is on the path. Click to pick it for
-/// the next block; click again to open a file into it.
+/// A plus drawn as two bars, so it sits exactly at the center of what holds it (a "+" glyph
+/// sits on the text baseline and reads thin next to the cable).
+priv fn plus_mark(mut v: ui.View<Msg>, key: str, size: f32, weight: f32, ink: ui.Color) {
+    let bar = v.style(ui.Style { bg: .Some(ink), radius: weight / 2.0, corners: .Rounded })
+    v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        v.col("h", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            v.rect("bar", ui.Box { w: .Fill, h: .Fixed { pt: weight }, style: bar })
+        }
+        v.row("v", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            v.rect("bar", ui.Box { w: .Fixed { pt: weight }, h: .Fill, style: bar })
+        }
+    }
+}
+
+/// An empty slot: the signal line runs through it when it is on the path. Click it to search
+/// for a block to put there.
 priv fn empty_slot(s: App, mut v: ui.View<Msg>, row: u64, col: u64, live: bool) {
     let picked = s.slot is .Some(sl) && sl.row == row && sl.col == col
     let target = is_drop_target(s, row, col)
     let st = v.style(ui.Style {
         border_w: if picked || target { 1.5 } else { 1.0 }
-        border: .Some(if picked || target { c_blood() } else { c_cream().with_alpha(0.09) })
+        border: .Some(if picked || target { c_blood() } else { c_line() })
         bg: .Some(if picked { c_blood().with_alpha(0.08) } else { ui.Color.clear() })
         radius: 9.0
         corners: .Rounded
         hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.05))
-        hover_border: .Some(c_cream().with_alpha(0.3))
+        hover_border: .Some(c_faint())
         animate: true
     })
     v.col_ix(3000 + row * COLS + col, ui.Box { w: .Fill, min_w: 58.0, h: .Fixed { pt: CARD_H }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(Msg.SelectSlot { row, col })
         if picked {
-            txt(mut v, "plus", "+", 20.0, ui.FACE_LIGHT, c_blood())
-            txt(mut v, "t", "Add here", 9.0, ui.FACE_MEDIUM, c_cream().with_alpha(0.6))
+            plus_mark(mut v, "plus", 16.0, 2.0, c_blood())
         } else if live {
-            let line = v.style(ui.Style { bg: .Some(cable_ink(true)) })
-            v.rect("wire", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: line })
+            // An insert point on the cable: the slot takes a block.
+            v.stack("on", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("w", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                    let line = v.style(ui.Style { bg: .Some(cable_ink(true)) })
+                    v.rect("wire", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: line })
+                }
+                v.col("p", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    // The cable's own weight and ink, on a disc that hides the cable behind it.
+                    let dot = v.style(ui.Style { bg: .Some(c_panel()), border_w: 2.0, border: .Some(cable_ink(true)), corners: .Capsule })
+                    v.col("dot", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: dot }) { mut v =>
+                        plus_mark(mut v, "plus", 10.0, 2.0, cable_ink(true))
+                    }
+                }
+            }
         } else {
             let line = v.style(ui.Style { bg: .Some(cable_ink(false)) })
             v.rect("wire", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: line })
@@ -1212,19 +1216,27 @@ priv fn empty_slot(s: App, mut v: ui.View<Msg>, row: u64, col: u64, live: bool) 
 }
 
 /// One row of the grid: its input, eight slots with cables between them, its output.
-priv fn draw_row(s: App, mut v: ui.View<Msg>, row: u64, used: Vec<bool>) {
-    let r = s.route
+priv fn draw_row(s: App, mut v: ui.View<Msg>, row: u64, used: Vec<bool>, stride: f32) {
+    let r = shown_route(s)
     let second = used[2] || used[3]
+    let pair = row / 2
+    let branch = row % 2 == 1 && used[row]
+    let sp = if pair == 0 { r.split_a } else { r.split_b }
+    let mg = if pair == 0 { r.merge_a } else { r.merge_b }
     v.row_ix(row, ui.Box { align: .Center }) { mut v =>
         if row == 0 {
-            jack(s, mut v, "in", "IN", true, 1)
+            jack(s, mut v, "in", "IN", true, 0)
         } else if row == 2 {
-            jack(s, mut v, "in", if r.parallel { "IN" } else { "A" }, second, if r.parallel { 1 } else { 0 })
+            jack(s, mut v, "in", if r.parallel { "IN" } else { "A" }, second, 0)
         } else {
             row_tag(mut v, "tag", "${row + 1}")
         }
         for k in 0..(COLS + 1) {
-            cable_cell(mut v, row * 100 + k, cable_at(r, used, row, k))
+            if branch && (k == sp || k == mg) {
+                marker_cell(s, mut v, row * 100 + k, pair, k == mg, cable_at(r, used, row, k), stride)
+            } else {
+                cable_cell(mut v, row * 100 + k, cable_at(r, used, row, k))
+            }
             if k < COLS {
                 v.col_ix(k, ui.Box { w: .Fill, min_w: 58.0, h: .Fixed { pt: CELL_H }, justify: .Center }) { mut v =>
                     grid_cell(s, mut v, row, k, slot_live(r, used, row, k))
@@ -1233,9 +1245,9 @@ priv fn draw_row(s: App, mut v: ui.View<Msg>, row: u64, used: Vec<bool>) {
         }
         if row == 0 {
             let to_b = second && !r.parallel
-            jack(s, mut v, "out", if to_b { "B" } else { "OUT" }, true, if to_b { 0 } else { 2 })
+            jack(s, mut v, "out", if to_b { "B" } else { "OUT" }, true, 0)
         } else if row == 2 {
-            jack(s, mut v, "out", "OUT", second, 2)
+            jack(s, mut v, "out", "OUT", second, 0)
         } else {
             row_tag(mut v, "tag2", "")
         }
@@ -1246,19 +1258,56 @@ priv fn draw_row(s: App, mut v: ui.View<Msg>, row: u64, used: Vec<bool>) {
 priv fn draw_grid(s: App, mut v: ui.View<Msg>) {
     let used = rows_used(s.chain)
     v.col("grid", ui.Box { gap: 0.0 }) { mut v =>
-        draw_row(s, mut v, 0, used.clone())
-        draw_row(s, mut v, 1, used.clone())
-        let gap = v.style(ui.Style { bg: .Some(c_plate_edge().with_alpha(0.5)) })
+        let stride = grid_stride(v.width())
+        draw_row(s, mut v, 0, used.clone(), stride)
+        draw_row(s, mut v, 1, used.clone(), stride)
+        let gap = v.style(ui.Style { bg: .Some(c_line()) })
         v.rect("between", ui.Box { h: .Fixed { pt: 1.0 }, style: gap })
-        draw_row(s, mut v, 2, used.clone())
-        draw_row(s, mut v, 3, used.clone())
+        if shows_b(s) {
+            v.col("path_b", ui.Box { gap: 0.0 }) { mut v =>
+                let st = v.style(ui.Style { fade_enter: true, enter_dy: -8.0 })
+                v.col("rows", ui.Box { style: st }) { mut v =>
+                    draw_row(s, mut v, 2, used.clone(), stride)
+                    draw_row(s, mut v, 3, used.clone(), stride)
+                }
+                if !used[2] && !used[3] {
+                    v.row("less", ui.Box { justify: .Center }) { mut v =>
+                        link(mut v, "hide", "Hide rows 3–4", c_muted(), Msg.ShowPathB { open: false })
+                    }
+                }
+            }
+        } else {
+            add_rows_button(mut v)
+        }
+    }
+}
+
+/// Opens rows 3-4: a second path, after the first or beside it.
+priv fn add_rows_button(mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(c_line())
+        hover_border: .Some(c_line_strong())
+        hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.03))
+        pressed_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.06))
+        radius: 10.0
+        corners: .Rounded
+        pad: ui.Insets.xy(16.0, 12.0)
+        animate: true
+    })
+    v.row("more", ui.Box { pad: ui.Insets.xy(JACK_W + CABLE_W, 10.0) }) { mut v =>
+        v.row("add_b", ui.Box { gap: 10.0, align: .Center, justify: .Center, style: st }) { mut v =>
+            v.on_click(Msg.ShowPathB { open: true })
+            plus_mark(mut v, "plus", 11.0, 1.5, c_soft())
+            txt(mut v, "t", "Add rows 3–4", 13.0, ui.FACE_SEMIBOLD, c_text())
+        }
     }
 }
 
 /// A "‹ value ›" stepper for a split or merge column.
 priv fn stepper(mut v: ui.View<Msg>, key: str, label: str, shown: str, id: u64, value: u64, lo: u64, hi: u64) {
     v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-        v.col("l", ui.Box { w: .Fixed { pt: 32.0 } }) { mut v => txt(mut v, "t", label, 11.0, ui.FACE_MEDIUM, c_cream().with_alpha(0.5)) }
+        v.col("l", ui.Box { w: .Fixed { pt: 32.0 } }) { mut v => txt(mut v, "t", label, 11.0, ui.FACE_MEDIUM, c_soft()) }
         let st = v.style(ui.Style { bg: .Some(c_bg()), border_w: 1.0, border: .Some(c_plate_edge()), radius: 7.0, corners: .Rounded })
         v.row("box", ui.Box { w: .Fixed { pt: 106.0 }, align: .Center, style: st }) { mut v =>
             arrow(mut v, "dn", "chevron.left", value > lo, Msg.Route { id, value: value.to_f32() - 1.0 })
@@ -1285,34 +1334,27 @@ priv fn draw_routing(s: App, mut v: ui.View<Msg>) {
     let used = rows_used(s.chain)
     let r = s.route
     v.row("routing", ui.Box { gap: 26.0, align: .Start }) { mut v =>
-        v.col("a", ui.Box { w: .Fixed { pt: 170.0 }, gap: 8.0 }) { mut v =>
-            eyebrow(mut v, "h", "Path A  ·  rows 1–2", c_cream().with_alpha(0.55))
-            if used[1] {
-                stepper(mut v, "split", "Split", col_name(r.split_a), R_SPLIT_A, r.split_a, 0, COLS - 1)
-                stepper(mut v, "merge", "Join", col_name(r.merge_a), R_MERGE_A, r.merge_a, r.split_a + 1, COLS)
-            } else {
-                txt(mut v, "hint", "Put a block on row 2 to split\nthe signal into two rows.", 11.0, ui.FACE_REGULAR, c_cream().with_alpha(0.4))
-            }
+        v.col("a", ui.Box { w: .Fixed { pt: 230.0 }, gap: 8.0 }) { mut v =>
+            eyebrow(mut v, "h", "Path A  ·  rows 1–2", c_soft())
         }
+        if shows_b(s) {
         v.col("b", ui.Box { w: .Fixed { pt: 240.0 }, gap: 8.0 }) { mut v =>
-            eyebrow(mut v, "h", "Path B  ·  rows 3–4", c_cream().with_alpha(0.55))
+            eyebrow(mut v, "h", "Path B  ·  rows 3–4", c_soft())
             ui.kit.segments(mut v, "mode", ["After path A", "From the input"], if r.parallel { 1 } else { 0 }, 230.0, .Dark) { ix => Msg.Route { id: R_PARALLEL, value: ix.to_f32() } }
-            if used[3] {
-                stepper(mut v, "split", "Split", col_name(r.split_b), R_SPLIT_B, r.split_b, 0, COLS - 1)
-                stepper(mut v, "merge", "Join", col_name(r.merge_b), R_MERGE_B, r.merge_b, r.split_b + 1, COLS)
-            }
+        }
         }
         v.space()
         v.row("mixer", ui.Box { w: .Hug, gap: 4.0, align: .Start }) { mut v =>
+            // A branched pair's level and pan live on its J marker.
             for row in 0..ROWS {
-                if row == 0 || used[row] {
+                if (row == 0 || used[row]) && !used[(row / 2) * 2 + 1] {
                     v.col_ix(row, ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
-                        txt(mut v, "r", "Row ${row + 1}", 10.0, ui.FACE_SEMIBOLD, c_cream().with_alpha(0.55))
+                        txt(mut v, "r", "Row ${row + 1}", 10.0, ui.FACE_SEMIBOLD, c_soft())
                         v.row("k", ui.Box { w: .Hug, gap: 0.0 }) { mut v =>
                             let lvl = K_ROW_LEVEL + row
                             let pan = K_ROW_PAN + row
-                            knob(mut v, "lvl", "Level", db_label(r.level[row]), knob_pos(lvl, r.level[row]), lvl, true)
-                            knob(mut v, "pan", "Pan", pan_label(r.pan[row]), knob_pos(pan, r.pan[row]), pan, true)
+                            knob_with(mut v, s.kedit, "lvl", "Level", db_label(r.level[row]), knob_pos(lvl, r.level[row]), lvl, true, c_soft(), 54.0)
+                            knob_with(mut v, s.kedit, "pan", "Pan", pan_label(r.pan[row]), knob_pos(pan, r.pan[row]), pan, true, c_soft(), 54.0)
                         }
                     }
                 }
@@ -1333,17 +1375,17 @@ priv fn draw_block_editor(s: App, ix: u64, b: BlockView, mut v: ui.View<Msg>) {
                 if !b.tone_type.is_empty() { chip(mut v, "tone", b.tone_type, c_cream(), c_blood_dim()) }
             }
             let detail = block_detail(b)
-            if !detail.is_empty() { txt(mut v, "detail", detail, 11.5, ui.FACE_REGULAR, c_cream().with_alpha(0.6)) }
+            if !detail.is_empty() { txt(mut v, "detail", detail, 12.0, ui.FACE_REGULAR, c_soft()) }
         }
         v.row("file", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-            link(mut v, "remove", "Remove", c_cream().with_alpha(0.6), Msg.RemoveBlock)
-            button(mut v, "replace", "Replace…", .Secondary, Msg.ReplaceFile)
+            link(mut v, "remove", "Remove", c_soft(), Msg.RemoveBlock)
+            button(mut v, "replace", "Replace…", .Secondary, Msg.OpenPicker { replace: true })
         }
     }
     let controls = role_controls(role)
     v.row("controls", ui.Box { gap: 4.0, align: .Center }) { mut v =>
         for c in controls {
-            knob(mut v, "k${c.id}", c.label, block_text(b, c.id), block_ratio(b, c.id), c.id, b.enabled)
+            knob_with(mut v, s.kedit, "k${c.id}", c.label, block_text(b, c.id), block_ratio(b, c.id), c.id, b.enabled, gear_color(gear), 74.0)
         }
         v.space()
         v.col("switches", ui.Box { w: .Hug, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
@@ -1359,78 +1401,101 @@ priv fn draw_chain(s: App, mut v: ui.View<Msg>) {
     let st = v.style(panel(c_plate(), c_plate_edge(), 20.0))
     v.col("chain", ui.Box { gap: 16.0, style: st }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            eyebrow(mut v, "h", "Signal chain", c_cream().with_alpha(0.55))
+            eyebrow(mut v, "h", "Signal chain", c_soft())
             preset_bar(s, mut v)
             v.space()
             if s.drag is .Some(d) && (d.to_row != d.row || d.to_col != d.col) {
                 txt(mut v, "count", "Drop on row ${d.to_row + 1}, slot ${d.to_col + 1}", 11.0, ui.FACE_MEDIUM, c_blood())
             } else {
-                txt(mut v, "count", "${s.chain.len()} ${if s.chain.len() == 1 { "block" } else { "blocks" }}  ·  drag to move  ·  click an empty slot to add", 11.0, ui.FACE_TABULAR_MONO, c_cream().with_alpha(0.4))
+                button(mut v, "addblock", "+ Add block  ⌘K", .Secondary, Msg.OpenPicker { replace: false })
+                txt(mut v, "count", "${s.chain.len()} ${if s.chain.len() == 1 { "block" } else { "blocks" }}", 11.0, ui.FACE_TABULAR_MONO, c_muted())
             }
         }
         draw_grid(s, mut v)
         let rule = v.style(ui.Style { bg: .Some(c_plate_edge()) })
-        v.rect("rule0", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
-        draw_routing(s, mut v)
-        v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
-        if s.io != 0 {
-            draw_io_editor(s, mut v, s.io)
+        let used = rows_used(s.chain)
+        // The routing panel only with a second path: one path needs nothing beyond the OUT jack.
+        if shows_b(s) {
+            v.rect("rule0", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+            draw_routing(s, mut v)
+        }
+        // Below the grid: the settings of whatever is picked, and nothing when nothing is.
+        let picked = s.io >= IO_MARK || (s.sel is .Some(i) && i < s.chain.len())
+        if picked { v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule }) }
+        if s.io >= IO_MARK {
+            let code = s.io - IO_MARK
+            if code % 2 == 1 { draw_join_editor(s, mut v, code / 2) } else { draw_split_editor(s, mut v, code / 2) }
         } else if s.sel is .Some(i) && i < s.chain.len() {
             draw_block_editor(s, i, s.chain[i].clone(), mut v)
-        } else if s.slot is .Some(sl) {
-            v.row("slot", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
-                v.col("t", ui.Box { gap: 4.0 }) { mut v =>
-                    txt(mut v, "h", "Row ${sl.row + 1}, slot ${sl.col + 1}", 14.0, ui.FACE_SEMIBOLD, c_cream().with_alpha(0.85))
-                    txt(mut v, "u", "Pick a tone in the TONE3000 library and press Add, or open a .nam or .wav file.", 12.0, ui.FACE_REGULAR, c_cream().with_alpha(0.45))
-                }
-                v.space()
-                button(mut v, "open", "Open file…", .Secondary, Msg.AddFile)
-            }
-        } else if s.chain.is_empty() {
-            v.col("empty", ui.Box { gap: 5.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
-                txt(mut v, "t", "The chain is empty: your guitar goes straight to the output.", 14.0, ui.FACE_SEMIBOLD, c_cream().with_alpha(0.75))
-                txt(mut v, "u", "Click a slot, then add pedals, amps and cabs from the TONE3000 library on the left (or click the slot again to open a file). Click IN or OUT for the input and output settings.", 12.0, ui.FACE_REGULAR, c_cream().with_alpha(0.45))
-            }
-        } else {
-            txt(mut v, "pick", "Select a block to change its settings, or IN and OUT for the input and output. Drag blocks to move them between slots and rows.", 12.0, ui.FACE_REGULAR, c_cream().with_alpha(0.45))
         }
     }
 }
 
-/// The settings behind the IN jack (input gain, gate) or the OUT jack (EQ, output level).
-priv fn draw_io_editor(s: App, mut v: ui.View<Msg>, which: u64) {
-    let r = s.rig
-    let input = which == 1
+priv fn pair_rows(pair: u64) -> str { if pair == 0 { "rows 1 and 2" } else { "rows 3 and 4" } }
+
+/// A split's settings: how row `pair*2+1` takes the signal from the row above it.
+priv fn draw_split_editor(s: App, mut v: ui.View<Msg>, pair: u64) {
+    let r = s.route
+    let a = pair * 2 + 1
+    let xover = r.split_type[pair] > 0.5
+    let sp = if pair == 0 { r.split_a } else { r.split_b }
+    let mg = if pair == 0 { r.merge_a } else { r.merge_b }
     v.row("ident", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-        jack_badge(mut v, if input { "IN" } else { "OUT" })
-        v.col("t", ui.Box { gap: 4.0 }) { mut v =>
-            txt(mut v, "title", if input { "Input" } else { "Output" }, 18.0, ui.FACE_BOLD, c_cream())
-            txt(mut v, "sub", if input { "Before the grid: input gain and the noise gate (it closes after the last capture on each path)." } else { "After the grid: the EQ, output level and a soft limiter." }, 12.0, ui.FACE_REGULAR, c_cream().with_alpha(0.5))
+        jack_badge(mut v, "S")
+        v.col("t", ui.Box { max_w: 560.0, gap: 4.0 }) { mut v =>
+            txt(mut v, "title", "Split", 18.0, ui.FACE_BOLD, c_text())
+            txt(mut v, "sub", "Row ${a + 1} branches off row ${a}.", 12.0, ui.FACE_REGULAR, c_soft())
         }
         v.space()
-        if input && r.gate_db > -99.5 && s.running {
-            let closed = s.meters.gate_db < -6.0
-            chip(mut v, "gate", if closed { "GATE CLOSED" } else { "GATE OPEN" }, c_bg(), if closed { c_warn() } else { c_ok() })
-        }
-        if !input {
-            v.row("s1", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v => ui.kit.switch_compact(mut v, "tone", "EQ", r.tone_on, Msg.Flip { id: P_TONE_ON }, .Dark) }
-            v.row("s2", ui.Box { w: .Fixed { pt: 170.0 } }) { mut v => ui.kit.switch_compact(mut v, "bypass", "Bypass grid", r.bypass, Msg.Flip { id: P_BYPASS }, .Dark) }
+        stepper(mut v, "pos", "At", col_name(sp), if pair == 0 { R_SPLIT_A } else { R_SPLIT_B }, sp, 0, COLS - 1)
+    }
+    v.row("type", ui.Box { gap: 24.0, align: .Center }) { mut v =>
+        ui.kit.segments(mut v, "kind", ["Balance", "Crossover"], if xover { 1 } else { 0 }, 220.0, .Dark) { ix => Msg.Route { id: R_SPLIT_TYPE + pair, value: ix.to_f32() } }
+        if xover {
+            knob_with(mut v, s.kedit, "hz", "Frequency", hz_label(r.xover_hz[pair], -1.0), knob_pos(K_XOVER + pair, r.xover_hz[pair]), K_XOVER + pair, true, c_soft(), 64.0)
+            let swap = r.xover_swap[pair] > 0.5
+            v.col("bands", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                txt(mut v, "lo", if swap { "Lows → row ${a + 1},  highs → row ${a}" } else { "Lows → row ${a},  highs → row ${a + 1}" }, 12.0, ui.FACE_MEDIUM, c_soft())
+                v.row("sw", ui.Box { w: .Fixed { pt: 170.0 } }) { mut v => ui.kit.switch_compact(mut v, "swap", "Swap bands", swap, Msg.Route { id: R_XOVER_SWAP + pair, value: if swap { 0.0 } else { 1.0 } }, .Dark) }
+            }
+        } else {
+            knob_with(mut v, s.kedit, "bal", "Balance", balance_label(r.balance[pair], pair), knob_pos(K_BALANCE + pair, r.balance[pair]), K_BALANCE + pair, true, c_soft(), 64.0)
         }
     }
-    v.row("knobs", ui.Box { gap: 18.0, align: .Center }) { mut v =>
-        if input {
-            knob(mut v, "input", "Input", db_label(r.input_db), knob_ratio(r, P_INPUT), P_INPUT, true)
-            knob(mut v, "gate", "Gate", gate_label(r.gate_db), knob_ratio(r, P_GATE), P_GATE, r.gate_db > -99.5)
-        } else {
-            knob(mut v, "bass", "Bass", fixed1(r.bass), knob_ratio(r, P_BASS), P_BASS, r.tone_on)
-            knob(mut v, "mid", "Middle", fixed1(r.mid), knob_ratio(r, P_MID), P_MID, r.tone_on)
-            knob(mut v, "treble", "Treble", fixed1(r.treble), knob_ratio(r, P_TREBLE), P_TREBLE, r.tone_on)
-            knob(mut v, "output", "Output", db_label(r.output_db), knob_ratio(r, P_OUTPUT), P_OUTPUT, true)
+    if mg <= sp + 1 && mg < COLS {
+        txt(mut v, "tight", "The branch is one slot long: drag J to the right to give it more room.", 11.0, ui.FACE_REGULAR, c_muted())
+    }
+}
+
+/// A join's settings: the two rows' level and pan where they mix, and the branch's phase.
+priv fn draw_join_editor(s: App, mut v: ui.View<Msg>, pair: u64) {
+    let r = s.route
+    let a = pair * 2
+    let mg = if pair == 0 { r.merge_a } else { r.merge_b }
+    let sp = if pair == 0 { r.split_a } else { r.split_b }
+    let inverted = r.phase[pair] > 0.5
+    v.row("ident", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        jack_badge(mut v, "J")
+        v.col("t", ui.Box { max_w: 560.0, gap: 4.0 }) { mut v =>
+            txt(mut v, "title", "Join", 18.0, ui.FACE_BOLD, c_text())
+            txt(mut v, "sub", "Row ${a + 2} mixes back into row ${a + 1}.", 12.0, ui.FACE_REGULAR, c_soft())
         }
         v.space()
-        v.col("meter", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
-            led_meter(mut v, "m", if input { "IN" } else { "OUT" }, if input { s.meters.in_db } else { s.meters.out_db }, 200.0)
+        stepper(mut v, "pos", "At", col_name(mg), if pair == 0 { R_MERGE_A } else { R_MERGE_B }, mg, sp + 1, COLS)
+    }
+    v.row("mix", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+        for k in 0..2u64 {
+            let row = a + k
+            v.col_ix(k, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                txt(mut v, "r", "Row ${row + 1}", 11.0, ui.FACE_SEMIBOLD, c_soft())
+                v.row("k", ui.Box { w: .Hug }) { mut v =>
+                    knob_with(mut v, s.kedit, "lvl", "Level", db_label(r.level[row]), knob_pos(K_ROW_LEVEL + row, r.level[row]), K_ROW_LEVEL + row, true, c_soft(), 64.0)
+                    knob_with(mut v, s.kedit, "pan", "Pan", pan_label(r.pan[row]), knob_pos(K_ROW_PAN + row, r.pan[row]), K_ROW_PAN + row, true, c_soft(), 64.0)
+                }
+            }
         }
+        v.space()
+        v.row("ph", ui.Box { w: .Fixed { pt: 200.0 } }) { mut v => ui.kit.switch_compact(mut v, "phase", "Invert row ${a + 2}", inverted, Msg.Route { id: R_PHASE + pair, value: if inverted { 0.0 } else { 1.0 } }, .Dark) }
     }
 }
 
@@ -1450,20 +1515,146 @@ priv fn preset_bar(s: App, mut v: ui.View<Msg>) {
         if s.presets[i].name == s.preset_name { current = .Some(i) }
     }
     v.row("presets", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-        v.col("pick", ui.Box { w: .Fixed { pt: 230.0 } }) { mut v =>
+        v.col("pick", ui.Box { w: .Fixed { pt: 210.0 } }) { mut v =>
             let hint = if !s.preset_name.is_empty() { s.preset_name.clone() } else if names.is_empty() { "No saved presets" } else { "Choose a preset" }
             ui.kit.select(mut v, "sel", hint, names, current, s.presets_open, .Dark, Msg.TogglePresets) { ix => Msg.LoadPreset { ix } }
         }
+        if s.dirty {
+            v.row("edited", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                let dot = v.style(ui.Style { bg: .Some(c_warn()), corners: .Capsule })
+                v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+                txt(mut v, "t", "Edited", 11.0, ui.FACE_MEDIUM, c_warn())
+            }
+        }
         button(mut v, "save", "Save…", .Secondary, Msg.SavePreset)
-        link(mut v, "open", "Open…", c_cream().with_alpha(0.6), Msg.OpenPreset)
+        link(mut v, "open", "Open…", c_soft(), Msg.OpenPreset)
+        v.row("hist", ui.Box { w: .Hug, gap: 0.0, align: .Center }) { mut v =>
+            arrow(mut v, "undo", "arrow.uturn.backward", s.can_undo, Msg.Undo)
+            arrow(mut v, "redo", "arrow.uturn.forward", s.can_redo, Msg.Redo)
+        }
     }
 }
 
-/// Compact input and output meters for the top bar.
-priv fn top_meters(s: App, mut v: ui.View<Msg>) {
-    v.col("meters", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
-        led_meter(mut v, "in", "IN", s.meters.in_db, 96.0)
-        led_meter(mut v, "out", "OUT", s.meters.out_db, 96.0)
+/// One end of the zoom control: a small square button.
+priv fn zoom_button(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 6.0, corners: .Rounded, hover_bg: .Some(if enabled { c_line() } else { ui.Color.clear() }), pressed_bg: .Some(c_line_strong()) })
+    v.row(key, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        if enabled { v.on_click(move msg) }
+        txt(mut v, "t", label, 15.0, ui.FACE_MEDIUM, if enabled { c_soft() } else { c_faint() })
+    }
+}
+
+/// The interface size in the top bar: smaller, the size (click for 100%), bigger.
+priv fn zoom_control(s: App, mut v: ui.View<Msg>) {
+    let levels = zoom_levels()
+    let st = v.style(ui.Style { border_w: 1.0, border: .Some(c_line()), radius: 8.0, corners: .Rounded, pad: ui.Insets.xy(2.0, 2.0) })
+    v.row("zoom", ui.Box { w: .Hug, gap: 0.0, align: .Center, style: st }) { mut v =>
+        zoom_button(mut v, "out", "−", s.zoom > levels[0], Msg.ZoomStep { by: -1 })
+        let pst = v.style(ui.Style { radius: 6.0, corners: .Rounded, hover_bg: .Some(c_line()) })
+        v.row("pct", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: pst }) { mut v =>
+            v.on_click(Msg.ZoomStep { by: 0 })
+            txt(mut v, "t", "${s.zoom}%", 11.0, ui.FACE_TABULAR_MONO, c_soft())
+        }
+        zoom_button(mut v, "in", "+", s.zoom < levels[levels.len() - 1], Msg.ZoomStep { by: 1 })
+    }
+}
+
+/// TONE3000 in the top bar: who is signed in (opens Settings), or a way to sign in.
+priv fn account_chip(s: App, mut v: ui.View<Msg>) {
+    if s.lib.job == Job.SignIn {
+        v.row("acct", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            ui.kit.spinner(mut v, "spin", 12.0, c_muted())
+            txt(mut v, "t", "Finish signing in in your browser…", 12.0, ui.FACE_REGULAR, c_soft())
+            link(mut v, "cancel", "Cancel", c_muted(), Msg.CancelJob)
+        }
+    } else if s.lib.signed_in {
+        let st = v.style(ui.Style { corners: .Capsule, pad: ui.Insets.xy(10.0, 5.0), hover_bg: .Some(c_raised()) })
+        v.row("acct", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: st }) { mut v =>
+            v.on_click(Msg.ShowSettings { open: true })
+            let dot = v.style(ui.Style { bg: .Some(c_ok()), corners: .Capsule })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+            txt(mut v, "t", if s.lib.user.is_empty() { "TONE3000" } else { "@${s.lib.user}" }, 12.0, ui.FACE_MEDIUM, c_soft())
+        }
+    } else {
+        link(mut v, "acct", "Sign in to TONE3000", c_soft(), if s.lib.key.is_empty() { Msg.ShowSettings { open: true } } else { Msg.SignIn })
+    }
+}
+
+/// A thin upright rule between groups of the master strip.
+priv fn strip_rule(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(c_line()) })
+    v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 96.0 }, style: st })
+}
+
+/// A labelled group of the master strip: a small heading over its controls.
+priv fn strip_group(mut v: ui.View<Msg>, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+        v.row("hd", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }) { mut v => txt(mut v, "h", title.upper(), 10.0, ui.FACE_SEMIBOLD, c_muted()) }
+        v.row("k", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v => body(mut v) }
+    }
+}
+
+/// A small switch for a group heading: a 26 x 14 track, lit when on.
+priv fn mini_switch(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg) {
+    let track = v.style(ui.Style {
+        bg: .Some(if on { c_blood() } else { c_line_strong() })
+        corners: .Capsule
+        pad: ui.Insets.xy(2.0, 2.0)
+        hover_bg: .Some(if on { c_blood().with_alpha(0.85) } else { c_faint() })
+        animate: true
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 14.0 }, align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(on)
+        let thumb = v.style(ui.Style { bg: .Some(c_text()), corners: .Capsule })
+        v.rect("thumb", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: thumb })
+    }
+}
+
+priv const MASTER_KNOB: f32 = 64.0
+
+/// The master strip: what acts on the whole rig, always in reach under the chain.
+priv fn draw_master(s: App, mut v: ui.View<Msg>) {
+    let r = s.rig
+    let st = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets { left: 24.0, top: 10.0, right: 24.0, bottom: 8.0 } })
+    let edge = v.style(ui.Style { bg: .Some(c_line()) })
+    v.rect("master_edge", ui.Box { h: .Fixed { pt: 1.0 }, style: edge })
+    v.row("master", ui.Box { gap: 28.0, align: .Center, style: st }) { mut v =>
+        strip_group(mut v, "in", "Input") { mut v =>
+            knob_with(mut v, s.kedit, "input", "Level", db_label(r.input_db), knob_ratio(r, P_INPUT), P_INPUT, true, c_soft(), MASTER_KNOB)
+            knob_with(mut v, s.kedit, "gate", "Gate", gate_label(r.gate_db), knob_ratio(r, P_GATE), P_GATE, r.gate_db > -99.5, c_soft(), MASTER_KNOB)
+            if r.gate_db > -99.5 && s.running {
+                // Lit while the gate is holding the signal down.
+                let closed = s.meters.gate_db < -6.0
+                let dot = v.style(ui.Style { bg: .Some(if closed { c_warn() } else { c_line_strong() }), corners: .Capsule })
+                v.rect("gate_led", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot })
+            }
+        }
+        strip_rule(mut v, "r1")
+        v.col("eq", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            // The heading carries the EQ's on switch, like the other groups' headings.
+            v.row("hd", ui.Box { h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+                txt(mut v, "h", "EQ", 10.0, ui.FACE_SEMIBOLD, if r.tone_on { c_muted() } else { c_faint() })
+                mini_switch(mut v, "tone", r.tone_on, Msg.Flip { id: P_TONE_ON })
+            }
+            v.row("k", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                knob_with(mut v, s.kedit, "bass", "Bass", fixed1(r.bass), knob_ratio(r, P_BASS), P_BASS, r.tone_on, c_soft(), MASTER_KNOB)
+                knob_with(mut v, s.kedit, "mid", "Middle", fixed1(r.mid), knob_ratio(r, P_MID), P_MID, r.tone_on, c_soft(), MASTER_KNOB)
+                knob_with(mut v, s.kedit, "treble", "Treble", fixed1(r.treble), knob_ratio(r, P_TREBLE), P_TREBLE, r.tone_on, c_soft(), MASTER_KNOB)
+            }
+        }
+        strip_rule(mut v, "r2")
+        strip_group(mut v, "out", "Output") { mut v =>
+            knob_with(mut v, s.kedit, "output", "Volume", db_label(r.output_db), knob_ratio(r, P_OUTPUT), P_OUTPUT, true, c_soft(), MASTER_KNOB)
+        }
+        v.space()
+        v.col("right", ui.Box { w: .Hug, gap: 12.0 }) { mut v =>
+            v.col("meters", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                led_meter(mut v, "in", "IN", if s.running { s.meters.in_db } else { -100.0 }, 110.0)
+                led_meter(mut v, "out", "OUT", if s.running { s.meters.out_db } else { -100.0 }, 110.0)
+            }
+            v.row("byp", ui.Box { w: .Fixed { pt: 196.0 } }) { mut v => ui.kit.switch_compact(mut v, "bypass", "Bypass all", r.bypass, Msg.Flip { id: P_BYPASS }, .Dark) }
+        }
     }
 }
 
@@ -1490,7 +1681,7 @@ priv fn settings_row(mut v: ui.View<Msg>, key: str, label: str, detail: str, bod
     v.row(key, ui.Box { gap: 14.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
         v.col("l", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
             txt(mut v, "t", label, 13.0, ui.FACE_MEDIUM, c_text())
-            if !detail.is_empty() { txt(mut v, "d", detail, 11.5, ui.FACE_REGULAR, c_muted()) }
+            if !detail.is_empty() { txt(mut v, "d", detail, 12.0, ui.FACE_REGULAR, c_muted()) }
         }
         body(mut v)
     }
@@ -1525,14 +1716,29 @@ priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
         }
         v.row("cols", ui.Box { gap: 14.0, align: .Start }) { mut v =>
             v.col("a", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
-                draw_io(s, mut v)
+                if !s.linked { draw_io(s, mut v) }
+                settings_section(mut v, "ui", "Interface") { mut v =>
+                    settings_row(mut v, "zoom", "Size", "⌘+ and ⌘− change it, ⌘0 resets") { mut v => {} }
+                    let levels = zoom_levels()
+                    let labels: Vec<str> = []
+                    let at: u64 = 2
+                    for i in 0..levels.len() {
+                        labels.push("${levels[i]}%")
+                        if levels[i] == s.zoom { at = i }
+                    }
+                    ui.kit.segments(mut v, "levels", labels, at, 440.0, .Dark) { ix => Msg.SetZoom { pct: zoom_levels()[ix] } }
+                }
                 settings_section(mut v, "engine", "Engine") { mut v =>
                     let info = if s.running {
                         "${fixed1(s.meters.rate / 1000.0)} kHz  ·  ${s.meters.block.to_u64()} frames  ·  DSP ${fixed1(s.meters.cpu)}%"
                     } else { "48 kHz  ·  128-frame blocks" }
                     settings_row(mut v, "rate", "Processing", info) { mut v => {} }
-                    settings_row(mut v, "power", "Audio", if s.running { "Running" } else { "Stopped" }) { mut v =>
-                        button(mut v, "toggle", if s.running { "Stop audio" } else { "Start audio" }, .Secondary, Msg.ToggleAudio)
+                    if s.linked {
+                        settings_row(mut v, "power", "Audio", "From the plugin in ${if s.link_host.is_empty() { "your DAW" } else { s.link_host.clone() }}") { mut v => {} }
+                    } else {
+                        settings_row(mut v, "power", "Audio", if s.running { "Running" } else { "Stopped" }) { mut v =>
+                            button(mut v, "toggle", if s.running { "Stop audio" } else { "Start audio" }, .Secondary, Msg.ToggleAudio)
+                        }
                     }
                 }
             }
@@ -1617,26 +1823,41 @@ priv fn draw_io(s: App, mut v: ui.View<Msg>) {
         txt(mut v, "o", "Output", 11.0, ui.FACE_MEDIUM, c_muted())
         ui.kit.select(mut v, "outdev", "System default", s.outputs, s.out_sel, s.out_open, .Dark, Msg.OpenOutputs) { ix => Msg.PickOutput { ix } }
         if s.output_only {
-            txt(mut v, "warn", "No input (or microphone access denied): playing the DI loop.", 11.5, ui.FACE_REGULAR, c_warn())
+            txt(mut v, "warn", "No input (or microphone access denied): playing the DI loop.", 12.0, ui.FACE_REGULAR, c_warn())
         }
     }
 }
 
 pub fn draw(s: App, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(c_bg()) })
-    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+    // A stack, so the quick picker can float over the window.
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+    v.col("app", ui.Box { h: .Fill }) { mut v =>
         // Cmd+, opens settings, as in every Mac app; Escape closes them.
         v.on_key(.Char { ch: 44u32 }, ui.Mods { cmd: true }, Msg.ShowSettings { open: !s.settings })
         if s.settings { v.on_key(.Escape, ui.Mods {}, Msg.ShowSettings { open: false }) }
+        // Cmd+Z undoes, Shift+Cmd+Z redoes; Cmd+K searches for a block to add.
+        if !s.settings {
+            v.on_key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.OpenPicker { replace: false })
+        }
+        // Cmd + and Cmd - zoom the interface; Cmd 0 puts it back to 100%.
+        v.on_key(.Char { ch: 61u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: 1 })
+        v.on_key(.Char { ch: 43u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: 1 })
+        v.on_key(.Char { ch: 43u32 }, ui.Mods { cmd: true, shift: true }, Msg.ZoomStep { by: 1 })
+        v.on_key(.Char { ch: 45u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: -1 })
+        v.on_key(.Char { ch: 48u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: 0 })
+        if !s.settings {
+            v.on_key(.Char { ch: 122u32 }, ui.Mods { cmd: true }, Msg.Undo)
+            v.on_key(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, Msg.Redo)
+        }
         // With a block selected: Backspace removes it and B bypasses it (as in Cortex Control).
-        if !s.settings && s.sel is .Some(i) && i < s.chain.len() {
+        if !s.settings && !s.picker && s.kedit.id == NO_KNOB && s.sel is .Some(i) && i < s.chain.len() {
             v.on_key(.Backspace, ui.Mods {}, Msg.RemoveBlock)
             v.on_key(.Delete, ui.Mods {}, Msg.RemoveBlock)
             v.on_key(.Char { ch: 98u32 }, ui.Mods {}, Msg.ToggleBlock { ix: i })
         }
         draw_topbar(s, mut v)
         v.row("body", ui.Box { h: .Fill }) { mut v =>
-            draw_library(s, mut v)
             if s.settings {
                 draw_settings(s, mut v)
             } else {
@@ -1645,10 +1866,199 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
             }
             }
         }
-        let bar = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets.xy(20.0, 7.0) })
-        v.row("status", ui.Box { style: bar, align: .Center }) { mut v =>
-            txt(mut v, "t", s.status, 11.5, ui.FACE_REGULAR, if s.status_bad { c_blood() } else { c_muted() })
+        if !s.settings { draw_master(s, mut v) }
+        if !s.status.is_empty() {
+            let bar = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 8.0 } })
+            v.row("status", ui.Box { style: bar, align: .Center }) { mut v =>
+                txt(mut v, "t", s.status, 12.0, ui.FACE_REGULAR, if s.status_bad { c_blood() } else { c_muted() })
+            }
         }
+    }
+        if s.picker && !s.settings { draw_picker(s, mut v) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Draw: the quick picker
+
+priv const PICKER_W: f32 = 680.0
+
+/// A search over TONE3000 in front of the window: click a slot, type, click a tone, done.
+priv fn draw_picker(s: App, mut v: ui.View<Msg>) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000u32, 0.6)) })
+    v.stack("picker", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        let back = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: back })
+        v.on_click(Msg.ClosePicker)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 72.0, right: 0.0, bottom: 48.0 } }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(c_panel())
+                border_w: 1.0
+                border: .Some(c_line_strong())
+                radius: 14.0
+                corners: .Rounded
+                clip_children: true
+                shadow_blur: 40.0
+                shadow_dy: 18.0
+                shadow_alpha: 0.5
+                fade_enter: true
+                enter_dy: -10.0
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: PICKER_W }, h: .Fill, max_h: 620.0, style: panel_st }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, if s.lib.open is .Some(_) { Msg.PickerBack } else { Msg.ClosePicker })
+                picker_search(s, mut v)
+                let rule = v.style(ui.Style { bg: .Some(c_line()) })
+                v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+                if s.lib.open is .Some(t) {
+                    picker_tone(s, t.clone(), mut v)
+                } else {
+                    v.col("filters", ui.Box { pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 4.0 }, gap: 10.0 }) { mut v =>
+                        ui.kit.segments(mut v, "tabs", ["Hot", "New", "Liked", "Saved", "Mine"], s.lib.tab, 360.0, .Dark) { ix => Msg.LibTab { ix } }
+                        v.row("chips", ui.Box { gap: 4.0 }) { mut v =>
+                            let labels = gear_filter_labels()
+                            for i in 0..labels.len() { gear_chip(s, mut v, i, labels[i].clone()) }
+                        }
+                    }
+                    picker_list(s, mut v)
+                }
+                v.rect("rule2", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+                picker_footer(s, mut v)
+            }
+        }
+    }
+}
+
+priv fn picker_search(s: App, mut v: ui.View<Msg>) {
+    v.row("search", ui.Box { align: .Center, gap: 10.0, h: .Fixed { pt: 56.0 }, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        v.on_key(.Enter, ui.Mods {}, Msg.SearchNow)
+        v.system_symbol("glass", "magnifyingglass", 20.0, 16.0, 5u8, .Color { color: c_muted() })
+        let where = if s.pick_replace { "this block" } else if s.slot is .Some(sl) { "row ${sl.row + 1}, slot ${sl.col + 1}" } else { "the chain" }
+        let bare = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(ui.Color.clear())
+            border_w: 0.0
+            border: .Some(ui.Color.clear())
+            color: .Some(c_text())
+            font: ui.Font.sized(18.0, ui.FACE_REGULAR)
+            pad: ui.Insets.xy(2.0, 0.0)
+        })
+        v.field("q", "Search amps, pedals, cabs for ${where}…", s.lib.query_draft, ui.FieldSpec { h: .Fixed { pt: 40.0 }, style: bare }) { move text => Msg.SearchDraft { text: move text } }
+        if s.lib.job == Job.List { ui.kit.spinner(mut v, "spin", 14.0, c_muted()) }
+        if !s.lib.query_draft.is_empty() { link(mut v, "clear", "✕", c_muted(), Msg.ClearSearch) }
+    }
+}
+
+priv fn picker_row(s: App, mut v: ui.View<Msg>, ix: u64, t: Tone) {
+    let busy = s.lib.job == Job.Tone && s.pick_auto
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 8.0)
+        radius: 10.0
+        corners: .Rounded
+        hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.05))
+        pressed_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.09))
+        fade_enter: true
+    })
+    v.row_ix(ix, ui.Box { gap: 12.0, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.PickTone { ix })
+        photo_tile(s, mut v, "tile", t.gear, t.image, 40.0)
+        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+            txt(mut v, "title", t.title, 13.0, ui.FACE_SEMIBOLD, c_text())
+            let files = if t.models == 1 { "1 file" } else { "${t.models} files" }
+            txt(mut v, "by", "${gear_label(t.gear)}  ·  ${t.creator}  ·  ${files}  ·  ↓ ${compact(t.downloads)}", 11.0, ui.FACE_REGULAR, c_muted())
+        }
+        if !busy { button(mut v, "add", if s.pick_replace { "Use" } else { "Add" }, .Secondary, Msg.PickTone { ix }) }
+    }
+}
+
+priv fn picker_list(s: App, mut v: ui.View<Msg>) {
+    let pad = ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 8.0 }
+    if list_needs_sign_in(s.lib.tab, s.lib.query) && !s.lib.signed_in {
+        v.col("signin", ui.Box { gap: 10.0, h: .Fill, pad: ui.Insets.all(24.0), align: .Center, justify: .Center }) { mut v =>
+            txt(mut v, "t", "Sign in to search TONE3000", 15.0, ui.FACE_SEMIBOLD, c_text())
+            txt(mut v, "u", "The Hot list works without an account. Clear the search to see it.", 12.0, ui.FACE_REGULAR, c_muted())
+            button(mut v, "in", "Sign in", .Primary, Msg.SignIn)
+        }
+        return
+    }
+    if s.lib.tones.is_empty() {
+        let note = if s.lib.job == Job.List { "Searching…" } else if !s.lib.note.is_empty() { s.lib.note.clone() } else if s.lib.query.is_empty() { "Nothing here yet." } else { "No tones match “${s.lib.query}”." }
+        v.col("empty", ui.Box { h: .Fill, pad: ui.Insets.all(24.0), align: .Center, justify: .Center }) { mut v =>
+            txt(mut v, "t", note, 13.0, ui.FACE_REGULAR, c_muted())
+        }
+        return
+    }
+    v.scroll("list", ui.Box { gap: 2.0, h: .Fill, pad }) { mut v =>
+        for i in 0..s.lib.tones.len() { picker_row(s, mut v, i, s.lib.tones[i].clone()) }
+        if s.lib.pages > 1 {
+            v.row("pager", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                if s.lib.page > 1 { link(mut v, "prev", "← Previous", c_soft(), Msg.LibPage { next: false }) }
+                v.space()
+                txt(mut v, "n", "${s.lib.page} / ${s.lib.pages}", 11.0, ui.FACE_TABULAR_MONO, c_muted())
+                v.space()
+                if s.lib.page < s.lib.pages { link(mut v, "next", "Next →", c_soft(), Msg.LibPage { next: true }) }
+            }
+        }
+    }
+}
+
+/// A tone with several files (or one still loading): pick which capture goes into the slot.
+priv fn picker_tone(s: App, t: Tone, mut v: ui.View<Msg>) {
+    v.col("tone", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.row("hero", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            link(mut v, "back", "←", c_soft(), Msg.PickerBack)
+            photo_tile(s, mut v, "tile", t.gear, t.image, 48.0)
+            v.col("t", ui.Box { gap: 3.0 }) { mut v =>
+                txt(mut v, "title", t.title, 15.0, ui.FACE_SEMIBOLD, c_text())
+                txt(mut v, "by", "${gear_label(t.gear)}  ·  by ${t.creator}", 12.0, ui.FACE_REGULAR, c_muted())
+            }
+        }
+        if s.lib.job == Job.Tone {
+            spinner_row(mut v, "loading", "Fetching files…")
+        } else if !s.lib.signed_in {
+            txt(mut v, "need", "Sign in to TONE3000 to download these captures.", 12.0, ui.FACE_REGULAR, c_soft())
+            button(mut v, "signin", "Sign in", .Primary, Msg.SignIn)
+        } else if s.lib.captures.is_empty() {
+            txt(mut v, "none", "No downloadable files for this tone.", 12.0, ui.FACE_REGULAR, c_muted())
+        } else {
+            txt(mut v, "pick", if s.lib.captures.len() == 1 { "Adding…" } else { "${s.lib.captures.len()} captures: pick one" }, 11.0, ui.FACE_SEMIBOLD, c_muted())
+        }
+        v.scroll("files", ui.Box { gap: 4.0, h: .Fill }) { mut v =>
+            for i in 0..s.lib.captures.len() {
+                let c = s.lib.captures[i].clone()
+                let st = v.style(ui.Style { bg: .Some(c_raised()), radius: 9.0, corners: .Rounded, pad: ui.Insets.xy(12.0, 9.0), hover_bg: .Some(c_line()) })
+                v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: st }) { mut v =>
+                    v.on_click(Msg.LoadCapture { ix: i, replace: s.pick_replace })
+                    v.col("n", ui.Box { gap: 2.0 }) { mut v =>
+                        txt(mut v, "name", c.name, 13.0, ui.FACE_MEDIUM, c_text())
+                        let arch = if c.architecture.is_empty() { "" } else { "  ·  A${c.architecture}" }
+                        txt(mut v, "meta", "${c.size}${arch}", 11.0, ui.FACE_TABULAR_MONO, c_muted())
+                    }
+                    if s.lib.loading_capture is .Some(at) && at == i {
+                        ui.kit.spinner(mut v, "spin", 14.0, c_blood())
+                    } else {
+                        button(mut v, "add", if s.pick_replace { "Use" } else { "Add" }, .Primary, Msg.LoadCapture { ix: i, replace: s.pick_replace })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn picker_footer(s: App, mut v: ui.View<Msg>) {
+    v.row("foot", ui.Box { align: .Center, gap: 14.0, pad: ui.Insets.xy(18.0, 10.0) }) { mut v =>
+        v.space()
+        if s.lib.job == Job.Browse {
+            ui.kit.spinner(mut v, "spin", 12.0, c_muted())
+            txt(mut v, "wait", "Finish in your browser…", 11.0, ui.FACE_REGULAR, c_soft())
+            link(mut v, "cancel", "Cancel", c_muted(), Msg.CancelJob)
+        } else {
+            link(mut v, "browse", "Browse tone3000.com ↗", c_soft(), Msg.Browse)
+        }
+        link(mut v, "file", "Open a file…", c_soft(), Msg.AddFile)
     }
 }
 
@@ -1708,6 +2118,8 @@ priv fn ensure_tick(mut s: App, mut cmds: ui.Cmds<Msg>) {
 }
 
 priv fn start_audio(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
+    // As a plugin's editor, the audio is the DAW's.
+    if s.linked { return }
     if Namb.audio_start(device_index(s.in_sel), device_index(s.out_sel)) != 0i32 {
         complain(mut s, engine_error())
         return
@@ -1720,6 +2132,20 @@ priv fn start_audio(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
     }
     say(mut s, if s.output_only { "Audio running, output only." } else { "Audio running. Play!" })
     ensure_tick(mut s, mut cmds)
+}
+
+/// As a plugin's editor: takes what the plugin sent (a rig the DAW loaded, automation), and
+/// closes with the plugin.
+priv fn link_poll(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
+    let bits = Namb.link_poll()
+    if bits == 0i32 { return }
+    if (bits & 1i32) != 0i32 {
+        after_history(mut s, "")
+        s.preset_name = preset_name_text()
+    }
+    if (bits & 4i32) != 0i32 { Namb.window_front() }
+    if s.link_host.is_empty() { s.link_host = link_host_text() }
+    if (bits & 2i32) != 0i32 { cmds.quit() }
 }
 
 priv fn restart_if_running(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
@@ -1762,6 +2188,150 @@ priv fn read_block(ix: u64) -> BlockView needs { Namb } {
 }
 
 /// Rebuilds the chain view from the engine, keeping the selection in range.
+/// A text field edit, carried in a message (messages compare and print; field edits do not).
+pub struct FieldEdit { pub change: ui.FieldChange }
+
+impl std.Eq for FieldEdit {
+    fn eq(a: FieldEdit, b: FieldEdit) -> bool { a.change.text == b.change.text && a.change.time_ns == b.change.time_ns }
+}
+
+impl std.Show for FieldEdit {
+    fn show(x: Self, mut s: str) { s.push("FieldEdit") }
+}
+
+/// Applies the typed knob value, if any, and ends the edit.
+priv fn commit_knob(mut s: App) needs { Namb } {
+    let id = s.kedit.id
+    if id == NO_KNOB { return }
+    if parse_knob(id, s.kedit.field.value) is .Some(value) {
+        let k = knob_range(id)
+        knob_set(mut s, id, std.num.clamp<f32>(value, k.min, k.max))
+    }
+    s.kedit = KnobEdit {}
+}
+
+/// Keeps the characters of a number: digits, a point and a sign.
+pub fn numeric(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    for i in 0..b.len() {
+        let c = b[i]
+        if (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 45u8 || c == 43u8 { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether `text` is a number being typed for this knob: at most a leading sign (only where the
+/// knob goes below zero), digits with one point, and no bigger than the knob's largest value.
+/// Partial numbers ("", "-", "1.") pass; Return clamps what is left into range.
+pub fn typable(id: u64, text: str) -> bool {
+    let b = std.bytes.of_str(text)
+    let k = knob_range(id)
+    let pan = (id >= K_ROW_PAN && id < K_ROW_PAN + ROWS) || id == K_BALANCE || id == K_BALANCE + 1
+    let negative_ok = k.min < 0.0
+    let points: u64 = 0
+    let digits: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 45u8 || c == 43u8 {
+            if i != 0 || (c == 45u8 && !negative_ok) { return false }
+        } else if c == 46u8 {
+            points += 1
+            if points > 1 || pan || id == K_BLOCK_MIX { return false }
+        } else if c >= 48u8 && c <= 57u8 {
+            digits += 1
+        } else {
+            return false
+        }
+    }
+    if digits > 6 { return false }
+    if parse_knob(id, text) is .Some(v) {
+        let top = std.f32.max(std.f32.abs(k.min), std.f32.abs(k.max))
+        if std.f32.abs(v) > top + 0.0001 { return false }
+    }
+    true
+}
+
+/// A knob's value as a bare number to type over: percent for mix and pan, whole Hz and ms.
+pub fn edit_text(id: u64, value: f32) -> str {
+    let pan = (id >= K_ROW_PAN && id < K_ROW_PAN + ROWS) || id == K_BALANCE || id == K_BALANCE + 1
+    if pan || id == K_BLOCK_MIX { return "${std.f32.round(value * 100.0).to_i64()}" }
+    if is_freq(id) || id == K_BLOCK_PREDELAY { return "${std.f32.round(value).to_i64()}" }
+    fixed1(value)
+}
+
+/// The interface sizes on offer, in percent.
+pub fn zoom_levels() -> Vec<u64> { [80, 90, 100, 110, 125, 150, 175, 200] }
+
+/// The next zoom level up (`by` > 0) or down from `at`.
+pub fn zoom_step(at: u64, by: i64) -> u64 {
+    let levels = zoom_levels()
+    if by > 0 {
+        for z in levels { if z > at { return z } }
+        return levels[levels.len() - 1]
+    }
+    let i = levels.len()
+    while i > 0 {
+        i -= 1
+        if levels[i] < at { return levels[i] }
+    }
+    levels[0]
+}
+
+priv fn set_zoom(mut s: App, pct: u64) needs { Namb } {
+    s.zoom = std.num.clamp<u64>(pct, 50, 200)
+    Namb.set_ui_zoom(s.zoom.to_i32())
+    say(mut s, "Interface size ${s.zoom}%.")
+}
+
+/// Whether a message ends a change: not the heartbeat, and not the middle of a drag.
+priv fn records_step(m: Msg) -> bool {
+    match m {
+        Msg.Heartbeat => false
+        Msg.Undo => false
+        Msg.Redo => false
+        Msg.KnobField { id, change } => false
+        Msg.ZoomStep { by } => false
+        Msg.SetZoom { pct } => false
+        Msg.CancelKnob => false
+        Msg.Knob { id, dy, phase } => phase == 2u8
+        Msg.BlockDrag { ix, phase, dx, dy, w, h } => phase == 2u8
+        Msg.MarkDrag { pair, join, phase, dx, stride } => false
+        _ => true
+    }
+}
+
+priv fn read_history(mut s: App) needs { Namb } {
+    s.dirty = Namb.dirty() != 0
+    s.can_undo = Namb.can_undo() != 0
+    s.can_redo = Namb.can_redo() != 0
+}
+
+priv fn after_history(mut s: App, note: str) needs { Namb } {
+    refresh_chain(mut s)
+    refresh_rig(mut s)
+    s.drag = .None
+    s.mark = .None
+    if s.sel is .Some(i) && i >= s.chain.len() { s.sel = .None }
+    read_history(mut s)
+    say(mut s, note)
+}
+
+/// The picker's search field, to focus when it opens.
+pub fn picker_field_id() -> ui.Id {
+    ui.key("root").child("picker").child("center").child("panel").child("search").child("q")
+}
+
+priv fn open_picker(mut s: App, mut cmds: ui.Cmds<Msg>) {
+    s.picker = true
+    s.pick_auto = false
+    if s.lib.loading_capture is .None {
+        s.lib.open = .None
+        s.lib.captures = []
+    }
+    cmds.focus(picker_field_id())
+}
+
 priv fn refresh_chain(mut s: App) needs { Namb } {
     let n = Namb.chain_count().to_u64()
     let out: Vec<BlockView> = []
@@ -1784,6 +2354,13 @@ priv fn refresh_route(mut s: App) needs { Namb } {
     r.split_b = Namb.route_get(R_SPLIT_B.to_i32()).to_u64()
     r.merge_b = Namb.route_get(R_MERGE_B.to_i32()).to_u64()
     r.parallel = Namb.route_get(R_PARALLEL.to_i32()) > 0.5
+    for p in 0..2u64 {
+        r.split_type[p] = Namb.route_get((R_SPLIT_TYPE + p).to_i32()).to_f32()
+        r.balance[p] = Namb.route_get((R_BALANCE + p).to_i32()).to_f32()
+        r.xover_hz[p] = Namb.route_get((R_XOVER_HZ + p).to_i32()).to_f32()
+        r.xover_swap[p] = Namb.route_get((R_XOVER_SWAP + p).to_i32()).to_f32()
+        r.phase[p] = Namb.route_get((R_PHASE + p).to_i32()).to_f32()
+    }
     s.route = r
 }
 
@@ -1931,6 +2508,9 @@ priv fn finish_one(mut s: App, job: Job, state: i32, mut cmds: ui.Cmds<Msg>) nee
         Job.Tone => {
             if rec.tones.get_cloned(0) is .Some(t) { s.lib.open = .Some(t) }
             s.lib.captures = move rec.captures
+            // From the picker, a tone with one file goes straight into the slot.
+            if s.picker && s.pick_auto && s.lib.captures.len() == 1 { cmds.send(Msg.LoadCapture { ix: 0, replace: s.pick_replace }) }
+            s.pick_auto = false
         }
         Job.SignIn => {
             refresh_account(mut s)
@@ -1943,6 +2523,7 @@ priv fn finish_one(mut s: App, job: Job, state: i32, mut cmds: ui.Cmds<Msg>) nee
                 say(mut s, "Picked ${t.title} on TONE3000.")
                 s.lib.open = .Some(t)
                 s.lib.captures = move rec.captures
+                s.picker = true
             } else {
                 say(mut s, "Signed in to TONE3000.")
             }
@@ -1958,6 +2539,12 @@ priv fn finish_one(mut s: App, job: Job, state: i32, mut cmds: ui.Cmds<Msg>) nee
             } else {
                 let _ = add_block(mut s, path, title, gear, image)
             }
+            if s.picker {
+                s.picker = false
+                s.pick_replace = false
+                s.lib.open = .None
+                s.lib.captures = []
+            }
         }
         Job.Idle => {}
     }
@@ -1967,6 +2554,8 @@ priv fn finish_one(mut s: App, job: Job, state: i32, mut cmds: ui.Cmds<Msg>) nee
 priv fn knob_value(s: App, id: u64) -> f32 {
     if id >= K_ROW_PAN && id < K_ROW_PAN + ROWS { return s.route.pan[id - K_ROW_PAN] }
     if id >= K_ROW_LEVEL && id < K_ROW_LEVEL + ROWS { return s.route.level[id - K_ROW_LEVEL] }
+    if id == K_BALANCE || id == K_BALANCE + 1 { return s.route.balance[id - K_BALANCE] }
+    if id == K_XOVER || id == K_XOVER + 1 { return s.route.xover_hz[id - K_XOVER] }
     if id >= K_BLOCK_IN {
         if s.sel is .Some(i) && i < s.chain.len() { return block_value(s.chain[i].clone(), id) }
         return 0.0
@@ -1983,6 +2572,16 @@ priv fn knob_set(mut s: App, id: u64, value: f32) needs { Namb } {
     if id >= K_ROW_LEVEL && id < K_ROW_LEVEL + ROWS {
         s.route.level[id - K_ROW_LEVEL] = value
         Namb.route_set((R_LEVEL_DB + id - K_ROW_LEVEL).to_i32(), value.to_f64())
+        return
+    }
+    if id == K_BALANCE || id == K_BALANCE + 1 {
+        s.route.balance[id - K_BALANCE] = value
+        Namb.route_set((R_BALANCE + id - K_BALANCE).to_i32(), value.to_f64())
+        return
+    }
+    if id == K_XOVER || id == K_XOVER + 1 {
+        s.route.xover_hz[id - K_XOVER] = value
+        Namb.route_set((R_XOVER_HZ + id - K_XOVER).to_i32(), value.to_f64())
         return
     }
     if id >= K_BLOCK_IN {
@@ -2002,9 +2601,15 @@ priv fn read_folders(mut s: App) needs { T3k } {
 }
 
 pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T3k, ui.desktop.Host } {
+    let step = records_step(msg)
     handle(mut s, move msg, mut cmds)
+    // Each finished change becomes one undo step (the engine skips it when nothing changed).
+    if step {
+        Namb.history_commit()
+        read_history(mut s)
+    }
     // A request started before the window opened has no tick yet: the first message starts one.
-    if s.lib.job != Job.Idle { ensure_tick(mut s, mut cmds) }
+    if s.lib.job != Job.Idle || s.linked { ensure_tick(mut s, mut cmds) }
 }
 
 priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T3k, ui.desktop.Host } {
@@ -2013,6 +2618,12 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
         Msg.AddFile => {
             if s.chain.len() >= MAX_BLOCKS {
                 complain(mut s, "The chain is full: remove a block first.")
+                return
+            }
+            s.picker = false
+            if s.pick_replace {
+                s.pick_replace = false
+                handle(mut s, Msg.ReplaceFile, mut cmds)
                 return
             }
             if pick_file("Add a NAM capture or an impulse response", ["nam", "wav"]) is .Some(path) {
@@ -2040,25 +2651,93 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             s.slot = .None
             s.io = 0
         }
+        Msg.MarkDrag { pair, join, phase, dx, stride } => {
+            let r = s.route
+            let at = if join { if pair == 0 { r.merge_a } else { r.merge_b } } else { if pair == 0 { r.split_a } else { r.split_b } }
+            if phase == 0u8 {
+                s.mark = .Some(MarkDrag { pair, join, from: at, to: at })
+                s.io = IO_MARK + pair * 2 + if join { 1 } else { 0 }
+                s.sel = .None
+                s.slot = .None
+                return
+            }
+            let .Some(m) = s.mark else { return }
+            let steps = std.f32.round(dx / std.num.max<f32>(stride, 1.0)).to_i64()
+            let hi: i64 = if join { COLS.to_i64() } else { COLS.to_i64() - 1 }
+            let lo: i64 = if join { 1i64 } else { 0i64 }
+            let to = std.num.clamp<i64>(m.from.to_i64() + steps, lo, hi).to_u64()
+            if phase == 1u8 {
+                s.mark = .Some(MarkDrag { pair: m.pair, join: m.join, from: m.from, to })
+                return
+            }
+            s.mark = .None
+            if phase == 2u8 && to != m.from {
+                let id = if join { if pair == 0 { R_MERGE_A } else { R_MERGE_B } } else { if pair == 0 { R_SPLIT_A } else { R_SPLIT_B } }
+                cmds.send(Msg.Route { id, value: to.to_f32() })
+                say(mut s, "${if join { "Join" } else { "Split" }} moved to ${col_name(to).lower()}.")
+            }
+        }
         Msg.SelectIo { which } => {
             s.io = if s.io == which { 0 } else { which }
             s.sel = .None
             s.slot = .None
+        }
+        Msg.ShowPathB { open } => {
+            s.show_b = open
+            if !open && s.route.parallel { Namb.route_set(R_PARALLEL.to_i32(), 0.0) }
+        }
+        Msg.Undo => {
+            let rc = Namb.undo()
+            if rc == 0 { after_history(mut s, "Undone.") } else if rc < 0 { say(mut s, engine_error()) }
+        }
+        Msg.Redo => {
+            let rc = Namb.redo()
+            if rc == 0 { after_history(mut s, "Redone.") } else if rc < 0 { say(mut s, engine_error()) }
         }
         Msg.TogglePresets => {
             s.presets_open = !s.presets_open
             if s.presets_open { s.presets = parse_preset_list(presets_text()) }
         }
         Msg.SelectSlot { row, col } => {
-            if s.slot is .Some(sl) && sl.row == row && sl.col == col {
-                // A second click on the picked slot opens a file for it.
-                handle(mut s, Msg.AddFile, mut cmds)
+            if s.chain.len() >= MAX_BLOCKS {
+                complain(mut s, "The chain is full: remove a block first.")
                 return
             }
             s.slot = .Some(Slot { row, col })
             s.sel = .None
             s.io = 0
-            say(mut s, "Row ${row + 1}, slot ${col + 1}: pick a tone in the library and press Add, or click again to open a file.")
+            open_picker(mut s, mut cmds)
+            s.pick_replace = false
+        }
+        Msg.OpenPicker { replace } => {
+            if replace && s.sel is .None { return }
+            if !replace && s.chain.len() >= MAX_BLOCKS {
+                complain(mut s, "The chain is full: remove a block first.")
+                return
+            }
+            if !replace { s.io = 0 }
+            open_picker(mut s, mut cmds)
+            s.pick_replace = replace
+        }
+        Msg.ClosePicker => {
+            s.picker = false
+            s.pick_auto = false
+            if s.lib.loading_capture is .None { s.slot = .None }
+            if s.lib.loading_capture is .None {
+                s.lib.open = .None
+                s.lib.captures = []
+            }
+        }
+        Msg.PickerBack => {
+            s.pick_auto = false
+            s.lib.open = .None
+            s.lib.captures = []
+            cmds.focus(picker_field_id())
+        }
+        Msg.PickTone { ix } => {
+            s.pick_auto = true
+            handle(mut s, Msg.OpenTone { ix }, mut cmds)
+            if !s.lib.signed_in { s.pick_auto = false }
         }
         Msg.Route { id, value } => {
             if id == R_SPLIT_A || id == R_MERGE_A || id == R_SPLIT_B || id == R_MERGE_B {
@@ -2144,7 +2823,9 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             }
         }
         Msg.ToggleAudio => {
-            if s.running {
+            if s.linked {
+                {}
+            } else if s.running {
                 Namb.audio_stop()
                 s.running = false
                 s.output_only = false
@@ -2155,6 +2836,7 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             }
         }
         Msg.Tick => {
+            if s.linked { link_poll(mut s, mut cmds) }
             if s.running { s.meters = read_meters() }
             if s.lib.job != Job.Idle { finish_job(mut s, mut cmds) }
             if s.running || s.lib.job != Job.Idle {
@@ -2163,7 +2845,33 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
                 s.ticking = false
             }
         }
+        Msg.KnobField { id, change: edit } => {
+            let change = edit.change
+            if s.kedit.id != id {
+                // A click on a value: finish the one being typed, then hold this knob's number,
+                // all selected, so what is typed replaces it.
+                commit_knob(mut s)
+                let f = ui.TextField { value: edit_text(id, knob_value(s, id)) }
+                f.select_all()
+                let typed = match change.operation { .Select => false, _ => true }
+                if typed && !change.text.is_empty() && typable(id, numeric(change.text)) { let _ = f.commit(numeric(change.text), change.time_ns) }
+                s.kedit = KnobEdit { id, field: f }
+                return
+            }
+            // Only a number the knob can reach: any other edit is dropped.
+            let before = s.kedit.field.clone()
+            let _ = s.kedit.field.apply_change(change)
+            if !typable(id, s.kedit.field.value) { s.kedit.field = before }
+        }
+        Msg.CommitKnob => { commit_knob(mut s) }
+        Msg.CancelKnob => { s.kedit = KnobEdit {} }
+        Msg.ZoomStep { by } => {
+            let next = if by == 0 { 100 } else { zoom_step(s.zoom, by) }
+            set_zoom(mut s, next)
+        }
+        Msg.SetZoom { pct } => { set_zoom(mut s, pct) }
         Msg.Knob { id, dy, phase } => {
+            if phase == 0 { s.kedit = KnobEdit {} }
             if phase == 0 {
                 s.grab = knob_value(s, id)
             } else {
@@ -2171,9 +2879,10 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             }
         }
         Msg.KnobStep { id } => {
-            // Keyboard and screen-reader activation step the knob up, wrapping at the top.
+            // Keyboard and screen-reader activation step the knob up, stopping at the top (a
+            // stray click never drops a level from full to nothing).
             let pos = knob_pos(id, knob_value(s, id)) + 0.05
-            knob_set(mut s, id, knob_at(id, if pos > 1.001 { 0.0 } else { pos }))
+            knob_set(mut s, id, knob_at(id, if pos > 1.0 { 1.0 } else { pos }))
         }
         Msg.Flip { id } => {
             let value = flip(mut s.rig, id)
@@ -2300,7 +3009,6 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
                 return
             }
             if s.lib.job != Job.Idle { return }
-            say(mut s, "Pick a tone in your browser: it comes straight back here.")
             begin(mut s, .Browse, T3k.begin_sign_in(1), mut cmds)
         }
         Msg.SignIn => {
@@ -2350,6 +3058,16 @@ pub fn initial_state() -> App needs { Namb, T3k } {
     if Namb.init() != 0i32 { complain(mut s, engine_error()) }
     s.inputs = device_names(true)
     s.outputs = device_names(false)
+    s.zoom = Namb.ui_zoom().to_u64()
+    let link = link_arg_text()
+    if !link.is_empty() {
+        if Namb.link_connect(std.bytes.of_str(link)) == 0i32 {
+            s.linked = true
+            s.running = true
+        } else {
+            complain(mut s, "Could not reach the plugin. Open the editor again from the plugin's window.")
+        }
+    }
     sync_rig(s.rig)
     s.presets = parse_preset_list(presets_text())
     T3k.init()
@@ -2423,22 +3141,63 @@ priv fn load_thumbs(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool 
     changed
 }
 
+/// The element of the main window that has keyboard focus.
+priv fn focused_in(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<ui.Id> {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return .None }
+    let .Some(slot) = r.take_slot(ix) else { return .None }
+    let id = slot.session.scene.focused()
+    r.restore_slot(ix, move slot)
+    .Some(id)
+}
+
 pub fn main() -> u8 {
     provide { ui.WindowHost, ui.desktop.DesktopSys, Namb, T3k } {
         provide { ui.desktop.Host.Live } {
             let s = initial_state()
             let r = ui.app.Runner.open<ui.app.Main, Msg>()
             defer r.close()
+            let locked = false
+            let zoomed: u64 = 0
+            // The knob value being typed, and where focus was when it started.
+            let edit_for: u64 = NO_KNOB
+            let edit_focus: Option<ui.Id> = .None
             while r.next(
                 mut s,
                 { _s, mut sh => {
-                    sh.window(ui.app.MAIN, "NAM Blood", 1220.0, 840.0)
+                    sh.window(ui.app.MAIN, "NAM Blood", WINDOW_W, WINDOW_H)
                     sh.every("heartbeat", std.time.millis(250), Msg.Heartbeat)
                 } },
                 { _w, s, mut v => { draw(s, mut v) } },
                 { mut s, move msg, mut cmds => { update(mut s, move msg, mut cmds) } },
             ) {
+                // One window size, big enough for the whole grid: locked once the window exists.
+                if !locked { locked = Namb.window_lock() > 0i32 }
+                // The zoom scales the drawing and the window together, so the layout stays the same.
+                if locked && zoomed != s.zoom {
+                    let z = s.zoom
+                    let _ = r.with_window(ui.app.MAIN) { mut w => let _ = w.set_ui_scale(z * 10) }
+                    let _ = Namb.window_size((WINDOW_W * z.to_f32() / 100.0).to_f64(), (WINDOW_H * z.to_f32() / 100.0).to_f64())
+                    zoomed = z
+                    r.invalidate(ui.app.MAIN)
+                }
                 if load_thumbs(mut r, mut s) { r.invalidate(ui.app.MAIN) }
+                // Clicking away from a value being typed applies it (an empty or unreadable value
+                // keeps the old one).
+                if s.kedit.id == NO_KNOB {
+                    edit_for = NO_KNOB
+                    edit_focus = .None
+                } else {
+                    let now = focused_in(mut r)
+                    if edit_for != s.kedit.id {
+                        edit_for = s.kedit.id
+                        edit_focus = now
+                    } else if now != edit_focus {
+                        commit_knob(mut s)
+                        Namb.history_commit()
+                        read_history(mut s)
+                        r.invalidate(ui.app.MAIN)
+                    }
+                }
             }
             Namb.shutdown()
             0u8

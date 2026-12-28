@@ -5,36 +5,43 @@ namespace namblood
 // ---------------------------------------------------------------------------
 // Palette
 
-pub fn c_bg() -> ui.Color { ui.Color.from_rgb(0x0d0c0fu32, 1.0) }
-pub fn c_side() -> ui.Color { ui.Color.from_rgb(0x141317u32, 1.0) }
-pub fn c_panel() -> ui.Color { ui.Color.from_rgb(0x1a191eu32, 1.0) }
-pub fn c_raised() -> ui.Color { ui.Color.from_rgb(0x232129u32, 1.0) }
-pub fn c_line() -> ui.Color { ui.Color.from_rgb(0x2b2932u32, 1.0) }
-pub fn c_text() -> ui.Color { ui.Color.from_rgb(0xf1edf2u32, 1.0) }
-pub fn c_soft() -> ui.Color { ui.Color.from_rgb(0xbdb7c2u32, 1.0) }
-pub fn c_muted() -> ui.Color { ui.Color.from_rgb(0x847e8bu32, 1.0) }
-pub fn c_blood() -> ui.Color { ui.Color.from_rgb(0xd7193au32, 1.0) }
-pub fn c_blood_dim() -> ui.Color { ui.Color.from_rgb(0x5c0e1cu32, 1.0) }
-pub fn c_ok() -> ui.Color { ui.Color.from_rgb(0x39d07fu32, 1.0) }
+// One neutral scale (a touch warm), three text levels, and a single accent. Elevation reads from
+// lightness: bg < side < panel < raised. Color is kept for state (accent, ok, warn) and gear type.
+pub fn c_bg() -> ui.Color { ui.Color.from_rgb(0x0c0c0eu32, 1.0) }
+pub fn c_side() -> ui.Color { ui.Color.from_rgb(0x121215u32, 1.0) }
+pub fn c_panel() -> ui.Color { ui.Color.from_rgb(0x18181cu32, 1.0) }
+pub fn c_raised() -> ui.Color { ui.Color.from_rgb(0x212126u32, 1.0) }
+pub fn c_line() -> ui.Color { ui.Color.from_rgb(0x2a2a30u32, 1.0) }
+pub fn c_line_strong() -> ui.Color { ui.Color.from_rgb(0x3b3b43u32, 1.0) }
+/// Text: primary, secondary, muted, and faint (disabled, placeholders).
+pub fn c_text() -> ui.Color { ui.Color.from_rgb(0xf3f2f5u32, 1.0) }
+pub fn c_soft() -> ui.Color { ui.Color.from_rgb(0xaeabb4u32, 1.0) }
+pub fn c_muted() -> ui.Color { ui.Color.from_rgb(0x75727bu32, 1.0) }
+pub fn c_faint() -> ui.Color { ui.Color.from_rgb(0x4d4b53u32, 1.0) }
+/// The accent: the main action, the selection, and what is live.
+pub fn c_blood() -> ui.Color { ui.Color.from_rgb(0xe5283fu32, 1.0) }
+pub fn c_blood_dim() -> ui.Color { ui.Color.from_rgb(0x3d1219u32, 1.0) }
+pub fn c_ok() -> ui.Color { ui.Color.from_rgb(0x3dcf86u32, 1.0) }
 pub fn c_warn() -> ui.Color { ui.Color.from_rgb(0xf2b33du32, 1.0) }
-pub fn c_cream() -> ui.Color { ui.Color.from_rgb(0xefe6d6u32, 1.0) }
+/// Kept for older call sites: the primary text color.
+pub fn c_cream() -> ui.Color { c_text() }
 
-// Faceplate: a deep oxblood tolex with a cream silkscreen.
-pub fn c_plate() -> ui.Color { ui.Color.from_rgb(0x1f1013u32, 1.0) }
-pub fn c_plate_edge() -> ui.Color { ui.Color.from_rgb(0x4a1520u32, 1.0) }
-pub fn c_knob() -> ui.Color { ui.Color.from_rgb(0x2b2427u32, 1.0) }
-pub fn c_knob_rim() -> ui.Color { ui.Color.from_rgb(0x463b40u32, 1.0) }
+pub fn c_plate() -> ui.Color { c_panel() }
+pub fn c_plate_edge() -> ui.Color { c_line() }
+pub fn c_knob() -> ui.Color { ui.Color.from_rgb(0x26262bu32, 1.0) }
+pub fn c_knob_rim() -> ui.Color { ui.Color.from_rgb(0x3d3d45u32, 1.0) }
 
 /// A tile color per gear type.
 pub fn gear_color(gear: str) -> ui.Color {
-    if gear == "amp" { return ui.Color.from_rgb(0xd7193au32, 1.0) }
-    if gear == "amp-cab" { return ui.Color.from_rgb(0xe0562au32, 1.0) }
-    if gear == "pedal" { return ui.Color.from_rgb(0x3d9bf0u32, 1.0) }
-    if gear == "cab" { return ui.Color.from_rgb(0x8f6bf2u32, 1.0) }
-    if gear == "outboard" { return ui.Color.from_rgb(0x2fc1a4u32, 1.0) }
-    if gear == "space" { return ui.Color.from_rgb(0xd9a03cu32, 1.0) }
-    if gear == "experimental" { return ui.Color.from_rgb(0xd264c4u32, 1.0) }
-    ui.Color.from_rgb(0x7d7784u32, 1.0)
+    // Hues kept apart from each other and from the accent red.
+    if gear == "amp" { return ui.Color.from_rgb(0xf5a23du32, 1.0) }
+    if gear == "amp-cab" { return ui.Color.from_rgb(0xf27a45u32, 1.0) }
+    if gear == "pedal" { return ui.Color.from_rgb(0x5b8dffu32, 1.0) }
+    if gear == "cab" { return ui.Color.from_rgb(0xa07cf5u32, 1.0) }
+    if gear == "outboard" { return ui.Color.from_rgb(0x8fd14fu32, 1.0) }
+    if gear == "space" { return ui.Color.from_rgb(0x4fd0dcu32, 1.0) }
+    if gear == "experimental" { return ui.Color.from_rgb(0xdd6bd3u32, 1.0) }
+    ui.Color.from_rgb(0x7d7a84u32, 1.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -51,7 +58,7 @@ pub fn txt(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color:
 
 /// Small spaced capitals over a group.
 pub fn eyebrow(mut v: ui.View<Msg>, key: str, title: str, color: ui.Color) {
-    let st = v.style(text_style(10.5, ui.FACE_SEMIBOLD, color))
+    let st = v.style(text_style(11.0, ui.FACE_SEMIBOLD, color))
     v.text(key, title.upper(), st)
 }
 
@@ -67,7 +74,7 @@ pub fn chip(mut v: ui.View<Msg>, key: str, label: str, fg: ui.Color, bg: ui.Colo
         pad: ui.Insets.xy(8.0, 2.0)
     })
     v.row(key, ui.Box { w: .Hug, style: st }) { mut v =>
-        txt(mut v, "t", label, 10.5, ui.FACE_SEMIBOLD, fg)
+        txt(mut v, "t", label, 11.0, ui.FACE_SEMIBOLD, fg)
     }
 }
 
@@ -103,7 +110,7 @@ priv fn polar(cx: f32, cy: f32, r: f32, a: f32) -> ui.canvas.Pt {
     ui.canvas.Pt.new(cx + r * std.f32.cos(a), cy + r * std.f32.sin(a))
 }
 
-priv fn paint_knob(ratio: f32, lit: bool, mut c: ui.canvas.Ctx) {
+priv fn paint_knob(ratio: f32, lit: bool, ink: ui.Color, mut c: ui.canvas.Ctx) {
     let w = c.bounds.w
     let h = c.bounds.h
     let cx = w * 0.5
@@ -113,15 +120,14 @@ priv fn paint_knob(ratio: f32, lit: bool, mut c: ui.canvas.Ctx) {
     // Scale ticks.
     for i in 0..11u64 {
         let a = knob_angle(i.to_f32() / 10.0)
-        let tick = ui.canvas.StrokeStyle { width: 1.5, ink: c_cream().with_alpha(if i % 5 == 0 { 0.55 } else { 0.22 }), caps: ui.CAP_ROUND }
+        let tick = ui.canvas.StrokeStyle { width: 1.5, ink: if i % 5 == 0 { c_muted() } else { c_faint() }, caps: ui.CAP_ROUND }
         c.line(polar(cx, cy, r + 1.0, a), polar(cx, cy, r - 3.0, a), tick)
     }
     // Track and value arcs.
     let track = ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.from_rgb(0x000000u32, 0.45), caps: ui.CAP_ROUND }
     c.arc(ui.canvas.Pt.new(cx, cy), r - 7.0, KNOB_START, end, track)
     if ratio > 0.002 {
-        let ink = if lit { c_blood() } else { c_muted() }
-        let value = ui.canvas.StrokeStyle { width: 3.0, ink, caps: ui.CAP_ROUND }
+        let value = ui.canvas.StrokeStyle { width: 3.0, ink: if lit { ink } else { c_faint() }, caps: ui.CAP_ROUND }
         c.arc(ui.canvas.Pt.new(cx, cy), r - 7.0, KNOB_START, knob_angle(ratio), value)
     }
     // Body: a disc drawn as a thick ring, with a lighter rim.
@@ -135,10 +141,18 @@ priv fn paint_knob(ratio: f32, lit: bool, mut c: ui.canvas.Ctx) {
 }
 
 /// A rotary knob. Dragging up turns it up; `Msg.Knob` carries the drag so `on` can scale it.
-pub fn knob(mut v: ui.View<Msg>, key: str, label: str, shown: str, ratio: f32, id: u64, lit: bool) {
-    v.col(key, ui.Box { w: .Fixed { pt: 86.0 }, gap: 2.0, align: .Center }) { mut v =>
-        v.stack("dial", ui.Box { w: .Fixed { pt: 74.0 }, h: .Fixed { pt: 74.0 } }) { mut v =>
-            v.canvas("paint", ui.Size { w: 74.0, h: 74.0 }) { mut c, _ => paint_knob(ratio, lit, mut c) }
+/// The knob whose value is being typed, and the text so far.
+pub struct KnobEdit {
+    pub id: u64 = NO_KNOB
+    pub field: ui.TextField = ui.TextField {}
+}
+
+pub const NO_KNOB: u64 = 999999
+
+pub fn knob_with(mut v: ui.View<Msg>, edit: KnobEdit, key: str, label: str, shown: str, ratio: f32, id: u64, lit: bool, ink: ui.Color, size: f32) {
+    v.col(key, ui.Box { w: .Fixed { pt: size + 12.0 }, gap: 2.0, align: .Center }) { mut v =>
+        v.stack("dial", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+            v.canvas("paint", ui.Size { w: size, h: size }) { mut c, _ => paint_knob(ratio, lit, ink, mut c) }
             let grab = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
             v.button_box("grab", "", .Fill, .Fill, grab, Msg.KnobStep { id })
             v.on_drag { ev =>
@@ -149,10 +163,29 @@ pub fn knob(mut v: ui.View<Msg>, key: str, label: str, shown: str, ratio: f32, i
                 }
             }
         }
-        let name = v.style(text_style(10.5, ui.FACE_BOLD, c_cream().with_alpha(0.9)))
+        // The value is the data, and it can be typed: click it, type, press Return.
+        let editing = edit.id == id
+        let fst = v.style(ui.Style {
+            bg: .Some(if editing { c_bg() } else { ui.Color.clear() })
+            hover_bg: .Some(c_raised())
+            border_w: 1.0
+            border: .Some(if editing { c_line_strong() } else { ui.Color.clear() })
+            radius: 5.0
+            corners: .Rounded
+            color: .Some(if lit || editing { c_text() } else { c_muted() })
+            caret_ink: .Some(c_blood())
+            font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+            text_align: .Some(.Center)
+            pad: ui.Insets.xy(2.0, 0.0)
+        })
+        v.row("val", ui.Box { w: .Fixed { pt: size + 12.0 }, h: .Fixed { pt: 20.0 } }) { mut v =>
+            v.on_key(.Enter, ui.Mods {}, Msg.CommitKnob)
+            v.on_key(.Escape, ui.Mods {}, Msg.CancelKnob)
+            let f = if editing { edit.field.clone() } else { ui.TextField { value: shown.clone() } }
+            v.text_field("value", shown, f, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: fst }) { move change => Msg.KnobField { id, change: FieldEdit { change: move change } } }
+        }
+        let name = v.style(text_style(10.0, ui.FACE_SEMIBOLD, c_muted()))
         v.text("label", label.upper(), name)
-        let val = v.style(text_style(11.0, ui.FACE_TABULAR_MONO, if lit { c_soft() } else { c_muted() }))
-        v.text("value", shown, val)
     }
 }
 
@@ -185,7 +218,7 @@ priv fn paint_leds(db: f32, mut c: ui.canvas.Ctx) {
 /// A horizontal LED ladder over -60..0 dBFS.
 pub fn led_meter(mut v: ui.View<Msg>, key: str, label: str, db: f32, width: f32) {
     v.row(key, ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        let st = v.style(text_style(10.5, ui.FACE_BOLD, c_muted()))
+        let st = v.style(text_style(11.0, ui.FACE_BOLD, c_muted()))
         v.col("l", ui.Box { w: .Fixed { pt: 28.0 } }) { mut v => v.text("t", label, st) }
         v.canvas("leds", ui.Size { w: width, h: 10.0 }) { mut c, _ => paint_leds(db, mut c) }
         let shown = if db <= -99.0 { "-inf" } else { fixed1(db) }

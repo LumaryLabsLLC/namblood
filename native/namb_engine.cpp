@@ -409,6 +409,65 @@ struct Hot
 
 std::unique_ptr<nam::DSP> load_dsp(const std::string& path, nam::dspData& data);
 
+// Audio from a plugin host at the host's rate: resampled to the engine rate and back, through a
+// short FIFO so every host block gets exactly the frames it asks for.
+struct HostIO
+{
+  double rate = kRate;
+  bool resample = false;
+  bool ok = false;
+  int max_frames = 0;
+  ma_resampler up{}, down{}; // host -> engine (mono), engine -> host (stereo)
+  std::vector<float> in48, out48, fifo, host_out;
+  size_t fifo_frames = 0;
+  int latency = 0; // host frames
+  static constexpr int kPrime = 64; // engine frames queued ahead of the output resampler
+
+  void close()
+  {
+    if (ok && resample)
+    {
+      ma_resampler_uninit(&up, nullptr);
+      ma_resampler_uninit(&down, nullptr);
+    }
+    ok = false;
+  }
+
+  bool open(double host_rate, int frames)
+  {
+    close();
+    rate = host_rate > 0 ? host_rate : kRate;
+    max_frames = std::max(frames, 16);
+    resample = std::fabs(rate - kRate) > 0.5;
+    const size_t cap48 = size_t(std::ceil(double(max_frames) * kRate / rate)) + 64;
+    host_out.assign(size_t(max_frames) * 2, 0.0f);
+    in48.assign(cap48, 0.0f);
+    out48.assign(cap48 * 2, 0.0f);
+    fifo.assign((cap48 * 2 + kPrime * 2 + 256) * 2, 0.0f);
+    latency = 0;
+    if (resample)
+    {
+      auto cu = ma_resampler_config_init(ma_format_f32, 1, ma_uint32(rate), ma_uint32(kRate), ma_resample_algorithm_linear);
+      cu.linear.lpfOrder = 8;
+      auto cd = ma_resampler_config_init(ma_format_f32, 2, ma_uint32(kRate), ma_uint32(rate), ma_resample_algorithm_linear);
+      cd.linear.lpfOrder = 8;
+      if (ma_resampler_init(&cu, nullptr, &up) != MA_SUCCESS)
+        return false;
+      if (ma_resampler_init(&cd, nullptr, &down) != MA_SUCCESS)
+      {
+        ma_resampler_uninit(&up, nullptr);
+        return false;
+      }
+      fifo_frames = kPrime;
+      std::fill(fifo.begin(), fifo.end(), 0.0f);
+      const double l48 = double(kPrime) + double(ma_resampler_get_output_latency(&up)) + double(ma_resampler_get_input_latency(&down));
+      latency = int(std::lround(l48 * rate / kRate));
+    }
+    ok = true;
+    return true;
+  }
+};
+
 struct Engine
 {
   ma_context context{};
@@ -441,6 +500,10 @@ struct Engine
   bool lane_st[kLanes] = {};
   std::vector<double> g_in, g_wet, g_dry, g_out; // per-sample block gains
   double row_l_s[kLanes] = {1, 1, 1, 1}, row_r_s[kLanes] = {1, 1, 1, 1};
+  // Splits, per row pair: smoothed balance gains, and Linkwitz-Riley crossovers ([pair][channel][stage]).
+  double split_ga_s[2] = {1, 1}, split_gb_s[2] = {1, 1};
+  Biquad xo_lp[2][2][2], xo_hp[2][2][2];
+  double xo_hz_now[2] = {0, 0};
   uint64_t di_pos = 0;
   double out_gain_smooth = 1.0, in_gain_smooth = 1.0;
 
@@ -450,6 +513,16 @@ struct Engine
   std::atomic<uint32_t> period{0};
 
   std::string error;
+
+  // Undo history: whole-rig snapshots; `h_committed` is the state after the last change.
+  std::vector<std::string> h_undo, h_redo;
+  std::string h_committed, h_saved;
+  bool h_started = false;
+
+  // Plugin hosting (namb_host_*): the host's audio thread renders; edits swap under a light lock.
+  bool hosted = false;
+  std::atomic<bool> in_render{false}, blocked{false};
+  HostIO io;
 
   Engine()
   {
@@ -485,6 +558,72 @@ struct Engine
     route[NAMB_R_MERGE_A] = NAMB_COLS;
     route[NAMB_R_SPLIT_B] = 0;
     route[NAMB_R_MERGE_B] = NAMB_COLS;
+    route[NAMB_R_XOVER_HZ] = 500;
+    route[NAMB_R_XOVER_HZ + 1] = 500;
+  }
+
+  // Balance law, as for pan: at 0 both sides get the full signal.
+  void split_gains(int pair, double& ga, double& gb) const
+  {
+    const double bal = std::clamp(r(NAMB_R_BALANCE + pair), -1.0, 1.0);
+    ga = std::min(1.0, 1.0 - bal);
+    gb = std::min(1.0, 1.0 + bal);
+  }
+
+  // After lane a was copied to lane b at a split: shape what each side gets.
+  void split_apply(int a, int b, int n, double smooth)
+  {
+    const int pair = a / 2;
+    double* AL = lane_l[a].data();
+    double* AR = lane_r[a].data();
+    double* BL = lane_l[b].data();
+    double* BR = lane_r[b].data();
+    const int chans = lane_st[a] ? 2 : 1;
+    if (r(NAMB_R_SPLIT_TYPE + pair) > 0.5)
+    {
+      const double hz = std::clamp(r(NAMB_R_XOVER_HZ + pair), 40.0, 8000.0);
+      if (hz != xo_hz_now[pair])
+      {
+        for (int ch = 0; ch < 2; ++ch)
+          for (int st = 0; st < 2; ++st)
+          {
+            xo_lp[pair][ch][st].set_lowpass(kRate, hz);
+            xo_hp[pair][ch][st].set_highpass(kRate, hz);
+          }
+        xo_hz_now[pair] = hz;
+      }
+      const bool swap = r(NAMB_R_XOVER_SWAP + pair) > 0.5;
+      for (int ch = 0; ch < chans; ++ch)
+      {
+        double* A = ch ? AR : AL;
+        double* B = ch ? BR : BL;
+        auto& lp = xo_lp[pair][ch];
+        auto& hp = xo_hp[pair][ch];
+        for (int i = 0; i < n; ++i)
+        {
+          const double x = A[i];
+          const double lo = lp[1].tick(lp[0].tick(x));
+          const double hi = hp[1].tick(hp[0].tick(x));
+          A[i] = swap ? hi : lo;
+          B[i] = swap ? lo : hi;
+        }
+      }
+      return;
+    }
+    double ta = 1, tb = 1;
+    split_gains(pair, ta, tb);
+    for (int i = 0; i < n; ++i)
+    {
+      split_ga_s[pair] = smooth * split_ga_s[pair] + (1 - smooth) * ta;
+      split_gb_s[pair] = smooth * split_gb_s[pair] + (1 - smooth) * tb;
+      AL[i] *= split_ga_s[pair];
+      BL[i] *= split_gb_s[pair];
+      if (chans == 2)
+      {
+        AR[i] *= split_ga_s[pair];
+        BR[i] *= split_gb_s[pair];
+      }
+    }
   }
   double r(int id) const { return route[id].load(std::memory_order_relaxed); }
 
@@ -625,6 +764,7 @@ struct Engine
       if (lane_st[op.a])
         std::copy(lane_r[op.a].begin(), lane_r[op.a].begin() + n, lane_r[op.b].begin());
       lane_st[op.b] = lane_st[op.a];
+      split_apply(op.a, op.b, n, smooth);
       break;
     case Op::Run:
       run_block(op, n, smooth);
@@ -660,6 +800,7 @@ struct Engine
       const double* AL = lane_l[op.a].data();
       const double* AR = lane_r[op.a].data();
       const bool bs = lane_st[op.b], as = lane_st[op.a];
+      const double sign = r(NAMB_R_PHASE + op.b / 2) > 0.5 ? -1.0 : 1.0;
       for (int i = 0; i < n; ++i)
       {
         double bl, br, al, ar;
@@ -667,8 +808,8 @@ struct Engine
         row_step(op.a, smooth, al, ar);
         const double b_l = BL[i], b_r = bs ? BR[i] : BL[i];
         const double a_l = AL[i], a_r = as ? AR[i] : AL[i];
-        BL[i] = b_l * bl + a_l * al;
-        BR[i] = b_r * br + a_r * ar;
+        BL[i] = b_l * bl + sign * a_l * al;
+        BR[i] = b_r * br + sign * a_r * ar;
       }
       lane_st[op.b] = true;
       break;
@@ -834,6 +975,17 @@ struct Engine
   template <class T>
   void publish(Hot<T>& slot, T* next)
   {
+    if (hosted)
+    {
+      // The host's thread skips a block while `blocked` is up, so the swap never meets a render.
+      blocked.store(true);
+      while (in_render.load())
+        std::this_thread::yield();
+      delete slot.active;
+      slot.active = next;
+      blocked.store(false);
+      return;
+    }
     if (!running)
     {
       delete slot.active;
@@ -874,6 +1026,16 @@ struct Engine
       row_gains(i, gl, gr);
       row_l_s[i] = gl;
       row_r_s[i] = gr;
+    }
+    for (int pr = 0; pr < 2; ++pr)
+    {
+      split_gains(pr, split_ga_s[pr], split_gb_s[pr]);
+      for (int ch = 0; ch < 2; ++ch)
+        for (int st = 0; st < 2; ++st)
+        {
+          xo_lp[pr][ch][st].z1 = xo_lp[pr][ch][st].z2 = 0;
+          xo_hp[pr][ch][st].z1 = xo_hp[pr][ch][st].z2 = 0;
+        }
     }
     xruns = 0;
   }
@@ -1664,15 +1826,25 @@ const struct
   {"pan_3", NAMB_R_PAN + 2},           {"pan_4", NAMB_R_PAN + 3},             {"split_a", NAMB_R_SPLIT_A},
   {"merge_a", NAMB_R_MERGE_A},         {"split_b", NAMB_R_SPLIT_B},           {"merge_b", NAMB_R_MERGE_B},
   {"parallel", NAMB_R_PARALLEL},
+  {"split_type_a", NAMB_R_SPLIT_TYPE + 0}, {"split_type_b", NAMB_R_SPLIT_TYPE + 1},
+  {"balance_a", NAMB_R_BALANCE + 0},       {"balance_b", NAMB_R_BALANCE + 1},
+  {"xover_hz_a", NAMB_R_XOVER_HZ + 0},     {"xover_hz_b", NAMB_R_XOVER_HZ + 1},
+  {"xover_swap_a", NAMB_R_XOVER_SWAP + 0}, {"xover_swap_b", NAMB_R_XOVER_SWAP + 1},
+  {"phase_a", NAMB_R_PHASE + 0},           {"phase_b", NAMB_R_PHASE + 1},
 };
 
-Preset parse_json_preset(const std::string& path)
+std::string state_json(const std::string& name);
+void apply_preset(const Preset& pr);
+void history_commit();
+void history_saved();
+
+Preset parse_json_text(const std::string& text, const std::string& fallback_name)
 {
-  const auto j = nlohmann::json::parse(read_file(path));
+  const auto j = nlohmann::json::parse(text);
   if (!j.is_object() || j.value("format", "") != "namblood-preset")
     throw std::runtime_error("not a NAM Blood preset");
   Preset out;
-  out.name = j.value("name", base_name(path));
+  out.name = j.value("name", fallback_name);
   if (j.contains("params") && j["params"].is_object())
     for (const auto& kp : kPresetParams)
       if (j["params"].contains(kp.key) && j["params"][kp.key].is_number())
@@ -1704,6 +1876,8 @@ Preset parse_json_preset(const std::string& path)
         out.route.push_back({kr.id, j["routing"][kr.key].get<double>()});
   return out;
 }
+
+Preset parse_json_preset(const std::string& path) { return parse_json_text(read_file(path), base_name(path)); }
 
 void find_presets(const std::string& dir, std::vector<std::pair<std::string, std::string>>& out)
 {
@@ -1891,8 +2065,9 @@ void namb_route_set(int32_t id, double value)
     return;
   const double before = g->r(id);
   g->route[id].store(value, std::memory_order_relaxed);
-  // Splits, merges and the path mode change the plan.
-  if (id >= NAMB_R_SPLIT_A && before != value)
+  namb_link_note(NAMB_LINK_ROUTE, id, 0, value);
+  // Splits, merges and the path mode change the plan; the rest is read live.
+  if (id >= NAMB_R_SPLIT_A && id <= NAMB_R_PARALLEL && before != value)
     g->publish_chain();
 }
 
@@ -1922,6 +2097,7 @@ void namb_block_set(int32_t index, int32_t param, double value)
   if (!g || index < 0 || size_t(index) >= g->blocks.size() || param < 0 || param >= NAMB_B_COUNT || !std::isfinite(value))
     return;
   g->blocks[size_t(index)]->params[param].store(value, std::memory_order_relaxed);
+  namb_link_note(NAMB_LINK_BLOCK, index, param, value);
 }
 
 double namb_block_get(int32_t index, int32_t param)
@@ -1962,10 +2138,34 @@ int32_t namb_preset_save(const uint8_t* path, size_t len, const uint8_t* name, s
     return -1;
   try
   {
+    const std::string out = to_string(path, len);
+    std::ofstream f(out, std::ios::trunc);
+    f << state_json(to_string(name, name_len)) << "\n";
+    if (!f)
+      throw std::runtime_error("could not write " + out);
+    g->preset_name = to_string(name, name_len);
+    history_saved();
+    return 0;
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not save the preset: ") + ex.what());
+    return -1;
+  }
+}
+
+} // extern "C"
+
+namespace
+{
+// The whole rig (settings, blocks, routing) as preset JSON.
+std::string state_json(const std::string& name)
+{
+  {
     nlohmann::json j;
     j["format"] = "namblood-preset";
     j["version"] = 1;
-    j["name"] = to_string(name, name_len);
+    j["name"] = name;
     for (const auto& kp : kPresetParams)
       j["params"][kp.key] = g->p(kp.id);
     j["blocks"] = nlohmann::json::array();
@@ -1986,20 +2186,13 @@ int32_t namb_preset_save(const uint8_t* path, size_t len, const uint8_t* name, s
     }
     for (const auto& kr : kRouteKeys)
       j["routing"][kr.key] = g->r(kr.id);
-    const std::string out = to_string(path, len);
-    std::ofstream f(out, std::ios::trunc);
-    f << j.dump(2) << "\n";
-    if (!f)
-      throw std::runtime_error("could not write " + out);
-    g->preset_name = to_string(name, name_len);
-    return 0;
-  }
-  catch (const std::exception& ex)
-  {
-    set_error(std::string("Could not save the preset: ") + ex.what());
-    return -1;
+    return j.dump(2);
   }
 }
+
+} // namespace
+
+extern "C" {
 
 int32_t namb_preset_load(const uint8_t* path, size_t len)
 {
@@ -2010,13 +2203,45 @@ int32_t namb_preset_load(const uint8_t* path, size_t len)
   {
     const bool t3k = ends_with(lower(file), ".t3kpreset") || read_file(file).compare(0, 4, "T3KH") == 0;
     const Preset pr = t3k ? parse_t3k_preset(file) : parse_json_preset(file);
+    history_commit();
+    apply_preset(pr);
+    g->preset_name = pr.name;
+    history_saved();
+    return 0;
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not load the preset: ") + ex.what());
+    return -1;
+  }
+}
+
+} // extern "C"
+
+namespace
+{
+// Replaces the rig with `pr`. Models already loaded for the current blocks are reused.
+void apply_preset(const Preset& pr)
+{
+  {
+    // Blocks already loaded are reused (same model, same uid, so the UI can animate them back).
+    std::multimap<std::string, BlockPtr> have;
+    for (const auto& b : g->blocks)
+      have.emplace(b->file, b);
     std::vector<BlockPtr> next;
     for (const auto& pb : pr.blocks)
     {
       BlockPtr b;
       try
       {
-        b = make_block(pb.file);
+        auto it = have.find(pb.file);
+        if (it != have.end() && it->second)
+        {
+          b = it->second;
+          have.erase(it);
+        }
+        else
+          b = make_block(pb.file);
       }
       catch (const std::exception& ex)
       {
@@ -2065,15 +2290,197 @@ int32_t namb_preset_load(const uint8_t* path, size_t len)
         g->route[id].store(v, std::memory_order_relaxed);
     g->blocks = std::move(next);
     g->publish_chain();
-    g->preset_name = pr.name;
+  }
+}
+
+constexpr size_t kHistoryMax = 50;
+
+void history_commit()
+{
+  if (!g)
+    return;
+  const std::string now = state_json(g->preset_name);
+  if (!g->h_started)
+  {
+    g->h_committed = g->h_saved = now;
+    g->h_started = true;
+    return;
+  }
+  if (now == g->h_committed)
+    return;
+  g->h_undo.push_back(g->h_committed);
+  if (g->h_undo.size() > kHistoryMax)
+    g->h_undo.erase(g->h_undo.begin());
+  g->h_redo.clear();
+  g->h_committed = now;
+  namb_link_note(NAMB_LINK_STATE, 0, 0, 0.0);
+}
+
+void history_saved()
+{
+  if (!g)
+    return;
+  g->h_committed = g->h_saved = state_json(g->preset_name);
+  g->h_started = true;
+  namb_link_note(NAMB_LINK_STATE, 0, 0, 0.0);
+}
+
+int32_t history_step(std::vector<std::string>& from, std::vector<std::string>& to)
+{
+  if (!g || from.empty())
+    return 1;
+  try
+  {
+    history_commit();
+    const std::string target = from.back();
+    from.pop_back();
+    const std::string name = g->preset_name;
+    apply_preset(parse_json_text(target, name));
+    g->preset_name = name;
+    to.push_back(g->h_committed);
+    g->h_committed = target;
+    namb_link_note(NAMB_LINK_STATE, 0, 0, 0.0);
     return 0;
   }
   catch (const std::exception& ex)
   {
-    set_error(std::string("Could not load the preset: ") + ex.what());
+    set_error(std::string("Could not undo: ") + ex.what());
     return -1;
   }
 }
+
+} // namespace
+
+extern "C" {
+
+void namb_history_commit(void) { history_commit(); }
+
+} // extern "C"
+
+// The Objective-C runtime, declared here: its headers define YES and NO, which NAM uses as names.
+extern "C" void* objc_getClass(const char* name);
+extern "C" void* sel_registerName(const char* name);
+extern "C" void objc_msgSend(void);
+
+extern "C" {
+
+// One window size: no resizing and no zoom button. Main thread only (AppKit). Returns how many
+// windows it locked, 0 before the window exists.
+int32_t namb_window_lock(void)
+{
+  using Msg0 = void* (*)(void*, void*);
+  using MsgU = unsigned long (*)(void*, void*);
+  using MsgAt = void* (*)(void*, void*, unsigned long);
+  using MsgSetU = void (*)(void*, void*, unsigned long);
+  using MsgBtn = void* (*)(void*, void*, long);
+  using MsgSetB = void (*)(void*, void*, signed char);
+  void* app = reinterpret_cast<Msg0>(objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+  if (!app)
+    return 0;
+  void* wins = reinterpret_cast<Msg0>(objc_msgSend)(app, sel_registerName("windows"));
+  const unsigned long n = wins ? reinterpret_cast<MsgU>(objc_msgSend)(wins, sel_registerName("count")) : 0;
+  int32_t locked = 0;
+  for (unsigned long i = 0; i < n; ++i)
+  {
+    void* w = reinterpret_cast<MsgAt>(objc_msgSend)(wins, sel_registerName("objectAtIndex:"), i);
+    if (!w)
+      continue;
+    const unsigned long mask = reinterpret_cast<MsgU>(objc_msgSend)(w, sel_registerName("styleMask"));
+    constexpr unsigned long kResizable = 1ul << 3;
+    if (mask & kResizable)
+      reinterpret_cast<MsgSetU>(objc_msgSend)(w, sel_registerName("setStyleMask:"), mask & ~kResizable);
+    void* zoom = reinterpret_cast<MsgBtn>(objc_msgSend)(w, sel_registerName("standardWindowButton:"), 2 /* NSWindowZoomButton */);
+    if (zoom)
+      reinterpret_cast<MsgSetB>(objc_msgSend)(zoom, sel_registerName("setEnabled:"), 0);
+    ++locked;
+  }
+  return locked;
+}
+
+void namb_window_front(void)
+{
+  using Msg0 = void* (*)(void*, void*);
+  using MsgB = void (*)(void*, void*, signed char);
+  using MsgAt = void* (*)(void*, void*, unsigned long);
+  using MsgU = unsigned long (*)(void*, void*);
+  using MsgO = void (*)(void*, void*, void*);
+  void* app = reinterpret_cast<Msg0>(objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+  if (!app)
+    return;
+  reinterpret_cast<MsgB>(objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), 1);
+  void* wins = reinterpret_cast<Msg0>(objc_msgSend)(app, sel_registerName("windows"));
+  if (wins && reinterpret_cast<MsgU>(objc_msgSend)(wins, sel_registerName("count")) > 0)
+  {
+    void* win = reinterpret_cast<MsgAt>(objc_msgSend)(wins, sel_registerName("objectAtIndex:"), 0);
+    reinterpret_cast<MsgO>(objc_msgSend)(win, sel_registerName("makeKeyAndOrderFront:"), nullptr);
+  }
+}
+
+// Resizes each window's content to w x h points, kept within its screen, and centers it.
+int32_t namb_window_size(double w, double h)
+{
+  struct Size { double w, h; };
+  struct Rect { double x, y, w, h; };
+  using Msg0 = void* (*)(void*, void*);
+  using MsgU = unsigned long (*)(void*, void*);
+  using MsgAt = void* (*)(void*, void*, unsigned long);
+  using MsgRect = Rect (*)(void*, void*);
+  using MsgSize = void (*)(void*, void*, Size);
+  void* app = reinterpret_cast<Msg0>(objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+  if (!app)
+    return 0;
+  void* wins = reinterpret_cast<Msg0>(objc_msgSend)(app, sel_registerName("windows"));
+  const unsigned long n = wins ? reinterpret_cast<MsgU>(objc_msgSend)(wins, sel_registerName("count")) : 0;
+  int32_t done = 0;
+  for (unsigned long i = 0; i < n; ++i)
+  {
+    void* win = reinterpret_cast<MsgAt>(objc_msgSend)(wins, sel_registerName("objectAtIndex:"), i);
+    if (!win)
+      continue;
+    Size want{w, h};
+#if defined(__arm64__) || defined(__aarch64__)
+    // Rect returns come back in registers on arm64, so plain objc_msgSend works here.
+    void* screen = reinterpret_cast<Msg0>(objc_msgSend)(win, sel_registerName("screen"));
+    if (screen)
+    {
+      const Rect vis = reinterpret_cast<MsgRect>(objc_msgSend)(screen, sel_registerName("visibleFrame"));
+      want.w = std::min(want.w, vis.w);
+      want.h = std::min(want.h, vis.h - 28.0); // the title bar
+    }
+#endif
+    reinterpret_cast<MsgSize>(objc_msgSend)(win, sel_registerName("setContentSize:"), want);
+    reinterpret_cast<Msg0>(objc_msgSend)(win, sel_registerName("center"));
+    ++done;
+  }
+  return done;
+}
+
+namespace
+{
+std::string zoom_file() { return home_dir() + "/Library/Application Support/NAM Blood/ui-zoom"; }
+} // namespace
+
+int32_t namb_ui_zoom(void)
+{
+  std::ifstream f(zoom_file());
+  int pct = 100;
+  if (!(f >> pct))
+    return 100;
+  return std::clamp(pct, 50, 200);
+}
+
+void namb_set_ui_zoom(int32_t pct)
+{
+  std::error_code ec;
+  std::filesystem::create_directories(home_dir() + "/Library/Application Support/NAM Blood", ec);
+  std::ofstream f(zoom_file(), std::ios::trunc);
+  f << std::clamp(int(pct), 50, 200) << "\n";
+}
+int32_t namb_undo(void) { return g ? history_step(g->h_undo, g->h_redo) : 1; }
+int32_t namb_redo(void) { return g ? history_step(g->h_redo, g->h_undo) : 1; }
+int32_t namb_can_undo(void) { return g && !g->h_undo.empty() ? 1 : 0; }
+int32_t namb_can_redo(void) { return g && !g->h_redo.empty() ? 1 : 0; }
+int32_t namb_dirty(void) { return g && g->h_started && g->h_committed != g->h_saved ? 1 : 0; }
 
 uint64_t namb_preset_name(uint8_t* buf, size_t cap) { return g ? copy_out(g->preset_name, buf, cap) : 0; }
 
@@ -2212,7 +2619,7 @@ void namb_audio_stop(void)
   g->m_cpu = 0;
 }
 
-int32_t namb_audio_running(void) { return g && g->running ? 1 : 0; }
+int32_t namb_audio_running(void) { return namb_linked() || (g && g->running) ? 1 : 0; }
 int32_t namb_audio_output_only(void) { return g && g->running && g->output_only ? 1 : 0; }
 
 void namb_set_param(int32_t id, double value)
@@ -2220,7 +2627,10 @@ void namb_set_param(int32_t id, double value)
   if (namb_init() != 0 && g == nullptr)
     return;
   if (id >= 0 && id < NAMB_P_COUNT && std::isfinite(value))
+  {
     g->params[id].store(value, std::memory_order_relaxed);
+    namb_link_note(NAMB_LINK_PARAM, id, 0, value);
+  }
 }
 
 double namb_get_param(int32_t id)
@@ -2232,6 +2642,9 @@ double namb_get_param(int32_t id)
 
 double namb_meter(int32_t id)
 {
+  double remote = 0.0;
+  if (namb_link_remote_meter(id, &remote))
+    return remote;
   if (!g)
     return 0.0;
   switch (id)
@@ -2240,7 +2653,7 @@ double namb_meter(int32_t id)
     case NAMB_M_OUT_DB: return g->m_out.load();
     case NAMB_M_GATE_DB: return g->m_gate.load();
     case NAMB_M_CPU: return g->m_cpu.load();
-    case NAMB_M_RATE: return g->running ? kRate : 0.0;
+    case NAMB_M_RATE: return g->hosted ? (g->running ? g->io.rate : 0.0) : (g->running ? kRate : 0.0);
     case NAMB_M_BLOCK: return g->running ? double(g->period.load()) : 0.0;
     case NAMB_M_DI_POS: return g->m_di.load();
     case NAMB_M_XRUNS: return double(g->xruns.load());
@@ -2290,6 +2703,237 @@ int32_t namb_render_file(const uint8_t* in_path, size_t in_len, const uint8_t* o
   if (was_running)
     namb_audio_start(g->last_in, g->last_out);
   return rc;
+}
+
+} // extern "C"
+
+// ---------------------------------------------------------------------------
+// Plugin hosting: one engine per plugin instance, driven by the host's audio thread.
+
+extern "C" {
+
+void* namb_instance_new(void)
+{
+  auto* e = new Engine();
+  e->hosted = true;
+  g = e;
+  return e;
+}
+
+void namb_instance_use(void* inst) { g = static_cast<Engine*>(inst); }
+
+void* namb_instance_current(void) { return g; }
+
+void namb_instance_free(void* inst)
+{
+  auto* e = static_cast<Engine*>(inst);
+  if (e == nullptr)
+    return;
+  e->io.close();
+  e->running = false;
+  delete e->chain.active;
+  delete e->di.active;
+  if (g == e)
+    g = nullptr;
+  delete e;
+}
+
+int32_t namb_host_start(void* inst, double rate, int32_t max_frames)
+{
+  auto* e = static_cast<Engine*>(inst);
+  if (e == nullptr)
+    return -1;
+  e->blocked.store(true);
+  while (e->in_render.load())
+    std::this_thread::yield();
+  const bool ok = e->io.open(rate, max_frames);
+  e->reset_state();
+  e->running = ok;
+  e->blocked.store(false);
+  return ok ? 0 : -1;
+}
+
+void namb_host_stop(void* inst)
+{
+  auto* e = static_cast<Engine*>(inst);
+  if (e == nullptr)
+    return;
+  e->blocked.store(true);
+  while (e->in_render.load())
+    std::this_thread::yield();
+  e->running = false;
+  e->io.close();
+  e->blocked.store(false);
+}
+
+// Host audio thread (CLAP reset): clears the gate and the tone stack.
+void namb_host_reset(void* inst)
+{
+  auto* e = static_cast<Engine*>(inst);
+  // Only audio-thread state: the models' own history is the UI thread's to prime.
+  if (e != nullptr && !e->blocked.load())
+  {
+    e->gate = Gate{};
+    e->tone.reset();
+    e->tone_r.reset();
+  }
+}
+
+int32_t namb_host_latency(void* inst)
+{
+  auto* e = static_cast<Engine*>(inst);
+  return e && e->io.ok ? e->io.latency : 0;
+}
+
+// Any thread: a master parameter of one instance (plain atomics, safe on the audio thread).
+void namb_instance_set_param(void* inst, int32_t id, double value)
+{
+  auto* e = static_cast<Engine*>(inst);
+  if (e != nullptr && id >= 0 && id < NAMB_P_COUNT && std::isfinite(value))
+    e->params[id].store(value, std::memory_order_relaxed);
+}
+
+double namb_instance_get_param(void* inst, int32_t id)
+{
+  auto* e = static_cast<Engine*>(inst);
+  return e != nullptr && id >= 0 && id < NAMB_P_COUNT ? e->params[id].load(std::memory_order_relaxed) : 0.0;
+}
+
+double namb_instance_meter(void* inst, int32_t id)
+{
+  auto* e = static_cast<Engine*>(inst);
+  if (e == nullptr)
+    return 0.0;
+  switch (id)
+  {
+    case NAMB_M_IN_DB: return e->m_in.load();
+    case NAMB_M_OUT_DB: return e->m_out.load();
+    case NAMB_M_GATE_DB: return e->m_gate.load();
+    case NAMB_M_CPU: return e->m_cpu.load();
+    case NAMB_M_RATE: return e->running ? e->io.rate : 0.0;
+    case NAMB_M_BLOCK: return e->running ? double(e->period.load()) : 0.0;
+    default: return 0.0;
+  }
+}
+
+// Host audio thread. `in` is one channel; `out_l` and `out_r` get the stereo result.
+void namb_host_process(void* inst, const float* in, float* out_l, float* out_r, int32_t frames)
+{
+  thread_local bool ftz = false;
+  if (!ftz)
+  {
+    enable_ftz();
+    ftz = true;
+  }
+  auto* e = static_cast<Engine*>(inst);
+  auto silence = [&](int from) {
+    for (int i = from; i < frames; ++i)
+    {
+      out_l[i] = 0.0f;
+      if (out_r)
+        out_r[i] = 0.0f;
+    }
+  };
+  if (e == nullptr || frames <= 0)
+    return;
+  e->in_render.store(true);
+  if (e->blocked.load() || !e->running || !e->io.ok)
+  {
+    e->in_render.store(false);
+    silence(0);
+    return;
+  }
+  HostIO& io = e->io;
+  int done = 0;
+  while (done < frames)
+  {
+    const int n = std::min(frames - done, io.max_frames);
+    const float* src = in ? in + done : nullptr;
+    if (!io.resample)
+    {
+      e->render(src, src ? 1 : 0, io.host_out.data(), 2, n);
+    }
+    else
+    {
+      // Host rate -> engine rate.
+      ma_uint64 in_n = ma_uint64(n), m = ma_uint64(io.in48.size());
+      if (src)
+        ma_resampler_process_pcm_frames(&io.up, src, &in_n, io.in48.data(), &m);
+      else
+      {
+        std::vector<float>& z = io.host_out; // zeros stand in for a missing input
+        std::fill(z.begin(), z.begin() + n, 0.0f);
+        ma_resampler_process_pcm_frames(&io.up, z.data(), &in_n, io.in48.data(), &m);
+      }
+      const int m48 = int(m);
+      if (m48 > 0)
+      {
+        e->render(io.in48.data(), 1, io.out48.data(), 2, m48);
+        const size_t room = io.fifo.size() / 2 - io.fifo_frames;
+        const size_t add = std::min(room, size_t(m48));
+        std::memcpy(io.fifo.data() + io.fifo_frames * 2, io.out48.data(), add * 2 * sizeof(float));
+        io.fifo_frames += add;
+      }
+      // Engine rate -> host rate: exactly n frames out.
+      ma_uint64 have = ma_uint64(io.fifo_frames), want = ma_uint64(n);
+      ma_resampler_process_pcm_frames(&io.down, io.fifo.data(), &have, io.host_out.data(), &want);
+      const size_t used = size_t(have);
+      if (used > 0 && used <= io.fifo_frames)
+      {
+        std::memmove(io.fifo.data(), io.fifo.data() + used * 2, (io.fifo_frames - used) * 2 * sizeof(float));
+        io.fifo_frames -= used;
+      }
+      for (size_t k = size_t(want) * 2; k < size_t(n) * 2; ++k)
+        io.host_out[k] = 0.0f;
+    }
+    for (int i = 0; i < n; ++i)
+    {
+      out_l[done + i] = io.host_out[size_t(i) * 2];
+      if (out_r)
+        out_r[done + i] = io.host_out[size_t(i) * 2 + 1];
+    }
+    done += n;
+  }
+  e->in_render.store(false);
+}
+
+uint64_t namb_state(uint8_t* buf, size_t cap)
+{
+  if (!g)
+    return 0;
+  return copy_out(state_json(g->preset_name), buf, cap);
+}
+
+int32_t namb_state_apply(const uint8_t* text, size_t len)
+{
+  if (!g)
+    return -1;
+  try
+  {
+    const std::string body = to_string(text, len);
+    const std::string name = g->preset_name;
+    Preset pr = parse_json_text(body, name);
+    apply_preset(pr);
+    if (!pr.name.empty())
+      g->preset_name = pr.name;
+    return 0;
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not read the rig: ") + ex.what());
+    return -1;
+  }
+}
+
+// Marks the current rig as the saved one (no "Edited" dot), as after loading a preset.
+void namb_history_reset(void)
+{
+  if (!g)
+    return;
+  g->h_undo.clear();
+  g->h_redo.clear();
+  g->h_committed = g->h_saved = state_json(g->preset_name);
+  g->h_started = true;
 }
 
 } // extern "C"

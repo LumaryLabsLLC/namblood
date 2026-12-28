@@ -16,6 +16,21 @@ pub extern service Namb {
     fn block_place(index: i32, row: i32, col: i32) -> i32 = "namb_block_place"
     fn route_set(id: i32, value: f64) = "namb_route_set"
     fn route_get(id: i32) -> f64 = "namb_route_get"
+    fn history_commit() = "namb_history_commit"
+    fn undo() -> i32 = "namb_undo"
+    fn redo() -> i32 = "namb_redo"
+    fn can_undo() -> i32 = "namb_can_undo"
+    fn can_redo() -> i32 = "namb_can_redo"
+    fn dirty() -> i32 = "namb_dirty"
+    fn window_lock() -> i32 = "namb_window_lock"
+    fn window_front() = "namb_window_front"
+    fn link_arg(mut buf: [u8]) -> u64 = "namb_link_arg"
+    fn link_connect(path: [u8]) -> i32 = "namb_link_connect"
+    fn link_poll() -> i32 = "namb_link_poll"
+    fn link_host(mut buf: [u8]) -> u64 = "namb_link_host"
+    fn window_size(w: f64, h: f64) -> i32 = "namb_window_size"
+    fn ui_zoom() -> i32 = "namb_ui_zoom"
+    fn set_ui_zoom(pct: i32) = "namb_set_ui_zoom"
     fn chain_clear() = "namb_chain_clear"
     fn block_set(index: i32, param: i32, value: f64) = "namb_block_set"
     fn block_get(index: i32, param: i32) -> f64 = "namb_block_get"
@@ -80,6 +95,12 @@ pub const R_MERGE_A: u64 = 9
 pub const R_SPLIT_B: u64 = 10
 pub const R_MERGE_B: u64 = 11
 pub const R_PARALLEL: u64 = 12
+/// + pair (0: rows 1-2, 1: rows 3-4).
+pub const R_SPLIT_TYPE: u64 = 13
+pub const R_BALANCE: u64 = 15
+pub const R_XOVER_HZ: u64 = 17
+pub const R_XOVER_SWAP: u64 = 19
+pub const R_PHASE: u64 = 21
 
 // Meter ids.
 pub const M_IN: i32 = 0
@@ -126,6 +147,16 @@ pub fn block_info_text(ix: u64) -> str needs { Namb } {
 
 pub fn preset_name_text() -> str needs { Namb } {
     read_text { mut b => Namb.preset_name(mut b) }
+}
+
+/// The plugin link the app was opened with (`--link <path>`), or "".
+pub fn link_arg_text() -> str needs { Namb } {
+    read_text { mut b => Namb.link_arg(mut b) }
+}
+
+/// The DAW the linked plugin runs in.
+pub fn link_host_text() -> str needs { Namb } {
+    read_text { mut b => Namb.link_host(mut b) }
 }
 
 pub fn presets_text() -> str needs { Namb } {
