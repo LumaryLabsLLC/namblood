@@ -11,7 +11,7 @@ pub extern service T3k {
     fn sign_out() = "t3k_sign_out"
     fn begin_sign_in(prompt: i32) -> i32 = "t3k_begin_sign_in"
     fn begin_list(list: i32, page: i32) -> i32 = "t3k_begin_list"
-    fn begin_search(list: i32, page: i32, query: [u8], gear: [u8], tags: [u8]) -> i32 = "t3k_begin_search"
+    fn begin_search(list: i32, page: i32, query: [u8], gear: [u8], tags: [u8], creator: [u8]) -> i32 = "t3k_begin_search"
     fn begin_tone(tone_id: i64) -> i32 = "t3k_begin_tone"
     fn begin_download(url: [u8], folder: [u8], name: [u8]) -> i32 = "t3k_begin_download"
     fn cancel() = "t3k_cancel"

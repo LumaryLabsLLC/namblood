@@ -1,21 +1,26 @@
-/// The output EQ's parametric mode: ten bands (a low cut, a low shelf, six bells, a high shelf
-/// and a high cut), the curve they make, and the window that edits them. The engine runs the
-/// same filters (`ParamEq` in namb_engine.cpp); the curve here is worked out from the same
-/// formulas, so what you see is what you hear.
+/// The output EQ's parametric mode: up to twenty bands of any type (bell, shelf, cut or notch),
+/// the curve they make, and the window that edits them. The first ten start as a low cut, a low
+/// shelf, six bells, a high shelf and a high cut; more can be added. The engine runs the same
+/// filters (`ParamEq` in namb_engine.cpp); the curve here is worked out from the same formulas,
+/// so what you see is what you hear.
 namespace namblood
 
 // ---------------------------------------------------------------------------
 // Bands
 
-pub const EQ_BANDS: u64 = 10
+pub const EQ_BANDS: u64 = 20
+/// The bands every EQ starts with.
+pub const EQ_START_BANDS: u64 = 10
+pub const EQ_FIELDS: u64 = 5
 pub const EQ_ON: u64 = 0
 pub const EQ_HZ: u64 = 1
 pub const EQ_DB: u64 = 2
 pub const EQ_Q: u64 = 3
-/// The engine's parameters: the mode, then four per band (`NAMB_EQ_PARAM`).
+pub const EQ_TYPE: u64 = 4
+/// The engine's parameters: the mode, then five per band (`NAMB_EQ_PARAM`).
 pub const P_EQ_MODE: u64 = 22
 pub const P_EQ_BAND: u64 = 23
-/// Knob ids for the bands' frequency, gain and Q: `K_EQ + band * 4 + field`.
+/// Knob ids for the bands' frequency, gain and Q: `K_EQ + eq_ix(band, field)`.
 pub const K_EQ: u64 = 300
 pub const EQ_DB_MAX: f32 = 18.0
 pub const EQ_Q_MIN: f32 = 0.1
@@ -24,84 +29,177 @@ pub const EQ_Q_MAX: f32 = 10.0
 pub const EQ_VIEW_DB: f32 = 24.0
 priv const EQ_FS: f64 = 48000.0
 
-pub const EQ_LOW_CUT: u64 = 0
-pub const EQ_LOW_SHELF: u64 = 1
-pub const EQ_BELL: u64 = 2
-pub const EQ_HIGH_SHELF: u64 = 3
-pub const EQ_HIGH_CUT: u64 = 4
+// Band types, as in `namb.h` (NONE marks an unused slot).
+pub const EQ_NONE: u64 = 0
+pub const EQ_LOW_CUT: u64 = 1
+pub const EQ_LOW_SHELF: u64 = 2
+pub const EQ_BELL: u64 = 3
+pub const EQ_HIGH_SHELF: u64 = 4
+pub const EQ_HIGH_CUT: u64 = 5
+pub const EQ_NOTCH: u64 = 6
 
-/// Each band's starting point, four values a band: on, Hz, dB, Q.
+/// Where a band's field sits in the list of values.
+pub fn eq_ix(band: u64, field: u64) -> u64 { band * EQ_FIELDS + field }
+
+/// Each slot's starting point, five values a band: on, Hz, dB, Q, type.
 pub fn eq_defaults() -> Vec<f32> {
-    [
-        0.0, 40.0, 0.0, 0.71,
-        1.0, 80.0, 0.0, 0.71,
-        1.0, 200.0, 0.0, 1.0,
-        1.0, 400.0, 0.0, 1.0,
-        1.0, 800.0, 0.0, 1.0,
-        1.0, 1600.0, 0.0, 1.0,
-        1.0, 3200.0, 0.0, 1.0,
-        1.0, 6400.0, 0.0, 1.0,
-        1.0, 10000.0, 0.0, 0.71,
-        0.0, 16000.0, 0.0, 0.71,
+    let out: Vec<f32> = [
+        0.0, 40.0, 0.0, 0.71, 1.0,
+        1.0, 80.0, 0.0, 0.71, 2.0,
+        1.0, 200.0, 0.0, 1.0, 3.0,
+        1.0, 400.0, 0.0, 1.0, 3.0,
+        1.0, 800.0, 0.0, 1.0, 3.0,
+        1.0, 1600.0, 0.0, 1.0, 3.0,
+        1.0, 3200.0, 0.0, 1.0, 3.0,
+        1.0, 6400.0, 0.0, 1.0, 3.0,
+        1.0, 10000.0, 0.0, 0.71, 4.0,
+        0.0, 16000.0, 0.0, 0.71, 5.0,
     ]
+    for _ in EQ_START_BANDS..EQ_BANDS {
+        out.push(1.0)
+        out.push(1000.0)
+        out.push(0.0)
+        out.push(1.0)
+        out.push(0.0)
+    }
+    out
 }
 
 /// One value of one band; the defaults stand in until the engine has been read.
 pub fn eq_get(eq: Vec<f32>, band: u64, field: u64) -> f32 {
-    let i = band * 4 + field
-    if eq.len() == EQ_BANDS * 4 { return eq[i] }
+    let i = eq_ix(band, field)
+    if eq.len() == EQ_BANDS * EQ_FIELDS { return eq[i] }
     eq_defaults()[i]
 }
 
-pub fn eq_kind(band: u64) -> u64 {
-    if band == 0 { return EQ_LOW_CUT }
-    if band == 1 { return EQ_LOW_SHELF }
-    if band == 8 { return EQ_HIGH_SHELF }
-    if band == 9 { return EQ_HIGH_CUT }
-    EQ_BELL
+pub fn eq_kind(eq: Vec<f32>, band: u64) -> u64 {
+    let k = std.f32.round(eq_get(eq, band, EQ_TYPE))
+    if k < 0.5 || k > 6.5 { return EQ_NONE }
+    k.to_u64()
 }
 
-pub fn eq_is_cut(band: u64) -> bool { eq_kind(band) == EQ_LOW_CUT || eq_kind(band) == EQ_HIGH_CUT }
+/// Whether a slot holds a band.
+pub fn eq_used(eq: Vec<f32>, band: u64) -> bool { eq_kind(eq, band) != EQ_NONE }
 
-pub fn eq_kind_name(band: u64) -> str {
-    let k = eq_kind(band)
-    if k == EQ_LOW_CUT { return "Low cut" }
-    if k == EQ_LOW_SHELF { return "Low shelf" }
-    if k == EQ_HIGH_SHELF { return "High shelf" }
-    if k == EQ_HIGH_CUT { return "High cut" }
-    "Bell"
+/// Cuts and notches have no gain: only frequency and Q.
+pub fn eq_type_has_gain(kind: u64) -> bool { kind == EQ_LOW_SHELF || kind == EQ_BELL || kind == EQ_HIGH_SHELF }
+
+pub fn eq_has_gain(eq: Vec<f32>, band: u64) -> bool { eq_type_has_gain(eq_kind(eq, band)) }
+
+/// The types, in the order the type menu lists them.
+pub fn eq_type_order() -> Vec<u64> { [EQ_BELL, EQ_LOW_SHELF, EQ_HIGH_SHELF, EQ_LOW_CUT, EQ_HIGH_CUT, EQ_NOTCH] }
+
+pub fn eq_type_name(kind: u64) -> str {
+    if kind == EQ_LOW_CUT { return "Low cut" }
+    if kind == EQ_LOW_SHELF { return "Low shelf" }
+    if kind == EQ_HIGH_SHELF { return "High shelf" }
+    if kind == EQ_HIGH_CUT { return "High cut" }
+    if kind == EQ_NOTCH { return "Notch" }
+    if kind == EQ_BELL { return "Bell" }
+    "Unused"
 }
 
-pub fn eq_on(eq: Vec<f32>, band: u64) -> bool { eq_get(eq, band, EQ_ON) > 0.5 }
+pub fn eq_kind_name(eq: Vec<f32>, band: u64) -> str { eq_type_name(eq_kind(eq, band)) }
 
-/// Whether a band changes the sound: on, and a cut or a gain away from 0 dB.
+pub fn eq_on(eq: Vec<f32>, band: u64) -> bool { eq_used(eq, band) && eq_get(eq, band, EQ_ON) > 0.5 }
+
+/// Whether a band changes the sound: on, and a cut, a notch or a gain away from 0 dB.
 pub fn eq_active(eq: Vec<f32>, band: u64) -> bool {
-    eq_on(eq, band) && (eq_is_cut(band) || std.f32.abs(eq_get(eq, band, EQ_DB)) > 0.01)
+    eq_on(eq, band) && (!eq_has_gain(eq, band) || std.f32.abs(eq_get(eq, band, EQ_DB)) > 0.01)
+}
+
+/// The slots in use, in order.
+pub fn eq_bands_used(eq: Vec<f32>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for b in 0..EQ_BANDS { if eq_used(eq, b) { out.push(b) } }
+    out
+}
+
+/// A band's number as shown: its place among the bands in use, from 1.
+pub fn eq_band_number(eq: Vec<f32>, band: u64) -> u64 {
+    let n: u64 = 0
+    for b in 0..band { if eq_used(eq, b) { n += 1 } }
+    n + 1
+}
+
+/// The first unused slot, if there is one.
+pub fn eq_free_slot(eq: Vec<f32>) -> Option<u64> {
+    for b in 0..EQ_BANDS { if !eq_used(eq, b) { return .Some(b) } }
+    .None
+}
+
+/// The EQ with a new band in a free slot: a bell at `hz` and `db` (its slot, or `.None` when all
+/// twenty are in use).
+pub fn eq_add_band(mut eq: Vec<f32>, hz: f32, db: f32) -> Option<u64> {
+    if eq.len() != EQ_BANDS * EQ_FIELDS { eq = eq_defaults() }
+    let .Some(b) = eq_free_slot(eq.clone()) else { return .None }
+    eq[eq_ix(b, EQ_ON)] = 1.0
+    eq[eq_ix(b, EQ_HZ)] = eq_round_hz(hz)
+    eq[eq_ix(b, EQ_DB)] = eq_round_db(db)
+    eq[eq_ix(b, EQ_Q)] = 1.0
+    eq[eq_ix(b, EQ_TYPE)] = EQ_BELL.to_f32()
+    .Some(b)
+}
+
+/// Where a new band goes when no place is given: the middle of the widest stretch (on the log
+/// scale) between the bands in use, within 40 Hz to 12 kHz.
+pub fn eq_roomiest_hz(eq: Vec<f32>) -> f32 {
+    let xs: Vec<f32> = [eq_hz_x(40.0), eq_hz_x(12000.0)]
+    for b in eq_bands_used(eq) {
+        let x = eq_hz_x(eq_get(eq, b, EQ_HZ))
+        if x > xs[0] && x < xs[1] { xs.push(x) }
+    }
+    // Sort (a handful of values).
+    for i in 0..xs.len() {
+        for j in (i + 1)..xs.len() {
+            if xs[j] < xs[i] {
+                let t = xs[i]
+                xs[i] = xs[j]
+                xs[j] = t
+            }
+        }
+    }
+    let best: f32 = 0.0
+    let at: f32 = 0.5
+    for i in 1..xs.len() {
+        if xs[i] - xs[i - 1] > best {
+            best = xs[i] - xs[i - 1]
+            at = (xs[i] + xs[i - 1]) * 0.5
+        }
+    }
+    eq_x_hz(at)
+}
+
+/// The EQ without band `band`: the bands after it move up a slot, so the numbers stay in order.
+pub fn eq_remove_band(eq: Vec<f32>, band: u64) -> Vec<f32> {
+    let out = if eq.len() == EQ_BANDS * EQ_FIELDS { eq.clone() } else { eq_defaults() }
+    if band >= EQ_BANDS { return out }
+    for b in band..(EQ_BANDS - 1) {
+        for f in 0..EQ_FIELDS { out[eq_ix(b, f)] = out[eq_ix(b + 1, f)] }
+    }
+    let last = EQ_BANDS - 1
+    out[eq_ix(last, EQ_ON)] = 1.0
+    out[eq_ix(last, EQ_HZ)] = 1000.0
+    out[eq_ix(last, EQ_DB)] = 0.0
+    out[eq_ix(last, EQ_Q)] = 1.0
+    out[eq_ix(last, EQ_TYPE)] = 0.0
+    out
 }
 
 /// Whether every band is at its starting point.
-pub fn eq_is_default(eq: Vec<f32>) -> bool {
-    let d = eq_defaults()
-    for i in 0..d.len() {
-        if std.f32.abs(eq_get(eq, i / 4, i % 4) - d[i]) > 0.001 { return false }
-    }
-    true
-}
+pub fn eq_is_default(eq: Vec<f32>) -> bool { eq_same(eq, eq_defaults()) }
 
 /// The bands that sound like bass, middle and treble at these settings: the simple mode's
 /// voicing (a 150 Hz shelf, a 425 Hz bell and a 1.8 kHz shelf), so switching sounds the same.
 pub fn eq_from_simple(bass: f32, mid: f32, treble: f32) -> Vec<f32> {
     let out = eq_defaults()
-    out[1 * 4 + EQ_HZ] = 150.0
-    out[1 * 4 + EQ_DB] = (bass - 5.0) * 4.0
-    out[3 * 4 + EQ_HZ] = 425.0
-    out[3 * 4 + EQ_DB] = (mid - 5.0) * 3.0
-    out[3 * 4 + EQ_Q] = if mid >= 5.0 { 0.7 } else { 1.5 }
-    out[8 * 4 + EQ_HZ] = 1800.0
-    out[8 * 4 + EQ_DB] = (treble - 5.0) * 2.0
-    for i in 0..out.len() {
-        if i % 4 == EQ_DB { out[i] = std.num.clamp<f32>(out[i], 0.0 - EQ_DB_MAX, EQ_DB_MAX) }
-    }
+    out[eq_ix(1, EQ_HZ)] = 150.0
+    out[eq_ix(1, EQ_DB)] = std.num.clamp<f32>((bass - 5.0) * 4.0, 0.0 - EQ_DB_MAX, EQ_DB_MAX)
+    out[eq_ix(3, EQ_HZ)] = 425.0
+    out[eq_ix(3, EQ_DB)] = std.num.clamp<f32>((mid - 5.0) * 3.0, 0.0 - EQ_DB_MAX, EQ_DB_MAX)
+    out[eq_ix(3, EQ_Q)] = if mid >= 5.0 { 0.7 } else { 1.5 }
+    out[eq_ix(8, EQ_HZ)] = 1800.0
+    out[eq_ix(8, EQ_DB)] = std.num.clamp<f32>((treble - 5.0) * 2.0, 0.0 - EQ_DB_MAX, EQ_DB_MAX)
     out
 }
 
@@ -144,7 +242,7 @@ pub fn eq_with(tweaks: Vec<f32>) -> Vec<f32> {
     for i in 0..n {
         let b = tweaks[i * 5].to_u64()
         if b < EQ_BANDS {
-            for f in 0..4 { out[b * 4 + f] = tweaks[i * 5 + 1 + f] }
+            for f in 0..4 { out[eq_ix(b, f)] = tweaks[i * 5 + 1 + f] }
         }
     }
     out
@@ -180,7 +278,20 @@ pub fn parse_eq_presets(text: str) -> Vec<EqPreset> {
             let r = try std.num.parse_f64(item)
             if r is .Ok(x) { values.push(x.to_f32()) }
         }
-        if values.len() == EQ_BANDS * 4 { out.push(EqPreset { name: parts[0].clone(), values, user: true }) }
+        let full = eq_from_saved(values)
+        if full.len() == EQ_BANDS * EQ_FIELDS { out.push(EqPreset { name: parts[0].clone(), values: full, user: true }) }
+    }
+    out
+}
+
+/// Saved values as a full EQ. Presets saved before bands had types hold ten bands of four
+/// values: they get the first ten slots' types.
+pub fn eq_from_saved(values: Vec<f32>) -> Vec<f32> {
+    if values.len() == EQ_BANDS * EQ_FIELDS { return values.clone() }
+    if values.len() != EQ_START_BANDS * 4 { return [] }
+    let out = eq_defaults()
+    for b in 0..EQ_START_BANDS {
+        for f in 0..4 { out[eq_ix(b, f)] = values[b * 4 + f] }
     }
     out
 }
@@ -188,8 +299,8 @@ pub fn parse_eq_presets(text: str) -> Vec<EqPreset> {
 /// The values as the engine stores them.
 pub fn eq_values_text(eq: Vec<f32>) -> str {
     let out = ""
-    for i in 0..(EQ_BANDS * 4) {
-        let x = eq_get(eq, i / 4, i % 4)
+    for i in 0..(EQ_BANDS * EQ_FIELDS) {
+        let x = eq_get(eq, i / EQ_FIELDS, i % EQ_FIELDS)
         out = if i == 0 { "${x}" } else { "${out},${x}" }
     }
     out
@@ -197,8 +308,15 @@ pub fn eq_values_text(eq: Vec<f32>) -> str {
 
 /// Whether two EQs sound the same (each value within a hair).
 pub fn eq_same(a: Vec<f32>, b: Vec<f32>) -> bool {
-    for i in 0..(EQ_BANDS * 4) {
-        if std.f32.abs(eq_get(a, i / 4, i % 4) - eq_get(b, i / 4, i % 4)) > 0.001 { return false }
+    // Unused slots compare equal whatever they hold.
+    for band in 0..EQ_BANDS {
+        let used = eq_used(a, band)
+        if used != eq_used(b, band) { return false }
+        if used {
+            for f in 0..EQ_FIELDS {
+                if std.f32.abs(eq_get(a, band, f) - eq_get(b, band, f)) > 0.001 { return false }
+            }
+        }
     }
     true
 }
@@ -229,10 +347,15 @@ pub fn eq_band_filter(eq: Vec<f32>, band: u64) -> Bq {
     let hz = std.num.clamp<f64>(eq_get(eq, band, EQ_HZ).to_f64(), 20.0, 20000.0)
     let db = std.num.clamp<f64>(eq_get(eq, band, EQ_DB).to_f64(), -18.0, 18.0)
     let q = std.num.clamp<f64>(eq_get(eq, band, EQ_Q).to_f64(), 0.1, 18.0)
-    let k = eq_kind(band)
+    let k = eq_kind(eq, band)
     let w = 2.0 * PI * hz / EQ_FS
     let cw = std.f64.cos(w)
     let sw = std.f64.sin(w)
+    if k == EQ_NOTCH {
+        let alpha = sw / (2.0 * q)
+        let a0 = 1.0 + alpha
+        return Bq { b0: 1.0 / a0, b1: -2.0 * cw / a0, b2: 1.0 / a0, a1: -2.0 * cw / a0, a2: (1.0 - alpha) / a0 }
+    }
     if k == EQ_LOW_CUT || k == EQ_HIGH_CUT {
         let alpha = sw / (2.0 * q)
         let a0 = 1.0 + alpha
@@ -337,7 +460,8 @@ pub fn eq_dragged(hz: f32, db: f32, dx: f32, dy: f32, w: f32, h: f32) -> (f32, f
 
 /// A point's height on the graph: a cut sits where its corner is, -3 dB.
 pub fn eq_point_db(eq: Vec<f32>, band: u64) -> f32 {
-    if eq_is_cut(band) { return 0.0 - 3.0 }
+    if eq_kind(eq, band) == EQ_NOTCH { return 0.0 - 9.0 }
+    if !eq_has_gain(eq, band) { return 0.0 - 3.0 }
     eq_get(eq, band, EQ_DB)
 }
 
@@ -469,6 +593,11 @@ pub fn draw_eq_window(s: App, mut v: ui.View<Msg>) {
                 // Escape closes the innermost thing: the preset list, the name field, then the editor.
                 v.key(.Escape, ui.Mods {}, if s.dd.is_some() { Msg.CloseDropdown } else if s.eq_naming { Msg.EqNaming { open: false } } else { Msg.EqCancel })
                 v.key(.Enter, ui.Mods { cmd: true }, Msg.EqWindow { open: false })
+                // Delete removes the picked band (not while a value or a name is being typed).
+                if s.eq_sel < EQ_BANDS && s.kedit.id == NO_KNOB && !s.eq_naming {
+                    v.key(.Backspace, ui.Mods {}, Msg.EqRemove { band: s.eq_sel })
+                    v.key(.Delete, ui.Mods {}, Msg.EqRemove { band: s.eq_sel })
+                }
                 v.row("head", ui.Box { align: .Center, gap: 14.0, h: .Fixed { pt: 60.0 }, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
                     v.col("title", ui.Box { gap: 2.0, w: .Hug }) { mut v =>
                         txt(mut v, "t", "Parametric EQ", 17.0, ui.FACE_SEMIBOLD, c_text())
@@ -560,7 +689,17 @@ priv fn draw_eq_graph(s: App, mut v: ui.View<Msg>) {
                 let curve = eq_curve(eq, 160)
                 let lit = s.rig.tone_on
                 v.canvas("curve", ui.Size { w: gw, h: gh }) { mut g, _ => paint_eq_curve(mut g, curve, if lit { c_blood() } else { c_soft() }, 2.25, 0.14) }
-                for b in 0..EQ_BANDS { eq_point(s, mut v, b, gw, gh) }
+                for b in 0..EQ_BANDS { if eq_used(eq, b) { eq_point(s, mut v, b, gw, gh) } }
+            }
+            // A double-click on empty space adds a band there. (`on_input` belongs to the element
+            // declared before it; a point's own double-click turns that point off instead.)
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Down { button, clicks } => if clicks == 2u32 && ev.rect.w > 0.0 && ev.rect.h > 0.0 {
+                        .Send(Msg.EqAdd { hz: eq_x_hz(ev.x / ev.rect.w), db: eq_y_db(ev.y / ev.rect.h) })
+                    } else { .Pass }
+                    _ => .Pass
+                }
             }
             // Frequency labels along the bottom.
             v.stack("hzs", ui.Box { w: .Fixed { pt: gw }, h: .Fixed { pt: 14.0 } }) { mut v =>
@@ -607,7 +746,7 @@ priv fn eq_point(s: App, mut v: ui.View<Msg>, band: u64, gw: f32, gh: f32) {
             transition: .Snap
         })
         v.col("dot", ui.Box { w: .Fixed { pt: EQ_DOT }, h: .Fixed { pt: EQ_DOT }, align: .Center, justify: .Center, style: st }) { mut v =>
-            v.describe_click_label("${eq_kind_name(band)} ${band + 1}: ${eq_hz_label(eq_get(eq, band, EQ_HZ))}")
+            v.describe_click_label("${eq_kind_name(eq, band)} ${eq_band_number(eq, band)}: ${eq_hz_label(eq_get(eq, band, EQ_HZ))}")
             v.on_click(Msg.EqSelect { band })
             v.on_drag { ev =>
                 let dx = ev.dx
@@ -618,7 +757,7 @@ priv fn eq_point(s: App, mut v: ui.View<Msg>, band: u64, gw: f32, gh: f32) {
                     _ => .Some(Msg.EqDrag { band, phase: 2u8, dx, dy, w: gw, h: gh })
                 }
             }
-            txt(mut v, "n", "${band + 1}", 9.0, ui.FACE_BOLD, if on { ui.Color.from_rgb(0x101114u32, 1.0) } else { c_muted() })
+            txt(mut v, "n", "${eq_band_number(eq, band)}", 9.0, ui.FACE_BOLD, if on { ui.Color.from_rgb(0x101114u32, 1.0) } else { c_muted() })
         }
         // Scrolling widens or narrows it; a double-click turns it on or off. (`on_input` belongs
         // to the element declared before it.)
@@ -632,53 +771,91 @@ priv fn eq_point(s: App, mut v: ui.View<Msg>, band: u64, gw: f32, gh: f32) {
     }
 }
 
-/// The band chips, then the picked band's switch and knobs.
+priv const EQ_CHIP_W: f32 = 76.6
+priv const EQ_CHIPS_A_ROW: u64 = 10
+
+/// The band chips (ten a row, with one to add a band), then the picked band's type, switch and
+/// knobs.
 priv fn draw_eq_bands(s: App, mut v: ui.View<Msg>) {
     let eq = s.eq.clone()
-    v.row("chips", ui.Box { gap: 6.0, pad: ui.Insets { left: 34.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        for b in 0..EQ_BANDS {
-            let picked = s.eq_sel == b
-            let on = eq_on(eq, b)
-            let st = v.style(ui.Style {
-                bg: .Some(if picked { c_raised() } else { ui.Color.clear() })
-                border_w: 1.0
-                border: .Some(if picked { c_line_strong() } else { c_line() })
-                hover_bg: .Some(c_raised())
-                radius: 7.0
-                corners: .Rounded
-                pad: ui.Insets.xy(9.0, 0.0)
-            })
-            v.row_ix(b, ui.Box { w: .Fixed { pt: 76.6 }, h: .Fixed { pt: 40.0 }, align: .Center, style: st }) { mut v =>
-                v.on_click(Msg.EqSelect { band: b })
-                v.describe_click_label("${eq_kind_name(b)} ${b + 1}")
-                // The frequency takes the band's color, matching its point.
-                v.col("t", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
-                    txt(mut v, "k", eq_kind_name(b), 10.0, ui.FACE_SEMIBOLD, if on { c_text() } else { c_muted() })
-                    txt(mut v, "f", if on { eq_hz_label(eq_get(eq, b, EQ_HZ)) } else { "Off" }, 10.0, ui.FACE_TABULAR_MONO, if on { eq_band_ink(b) } else { c_faint() })
+    let used = eq_bands_used(eq)
+    let can_add = used.len() < EQ_BANDS
+    let count = used.len() + if can_add { 1 } else { 0 }
+    let rows = (count + EQ_CHIPS_A_ROW - 1) / EQ_CHIPS_A_ROW
+    v.col("chips", ui.Box { gap: 6.0, pad: ui.Insets { left: 34.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        for r in 0..rows {
+            v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
+                for k in (r * EQ_CHIPS_A_ROW)..std.num.min<u64>((r + 1) * EQ_CHIPS_A_ROW, count) {
+                    if k < used.len() { eq_chip(s, mut v, used[k]) } else { eq_add_chip(mut v) }
                 }
             }
         }
     }
     let sel = s.eq_sel
     v.row("edit", ui.Box { gap: 22.0, align: .Center, h: .Fixed { pt: 104.0 }, pad: ui.Insets { left: 34.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        if sel >= EQ_BANDS {
-            txt(mut v, "hint", "Pick a point or a band to set it exactly.", 12.0, ui.FACE_REGULAR, c_muted())
+        if sel >= EQ_BANDS || !eq_used(eq, sel) {
+            txt(mut v, "hint", "Pick a point or a band to set it exactly. Double-click the graph to add a band.", 12.0, ui.FACE_REGULAR, c_muted())
             return
         }
         let on = eq_on(eq, sel)
-        v.col("who", ui.Box { w: .Fixed { pt: 150.0 }, gap: 8.0 }) { mut v =>
+        let ink = eq_band_ink(sel)
+        v.col("who", ui.Box { w: .Fixed { pt: 170.0 }, gap: 8.0 }) { mut v =>
             v.row("name", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                let dot = v.style(ui.Style { bg: .Some(eq_band_ink(sel)), corners: .Capsule })
+                let dot = v.style(ui.Style { bg: .Some(ink), corners: .Capsule })
                 v.rect("dot", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: dot })
-                txt(mut v, "t", "${eq_kind_name(sel)} ${sel + 1}", 14.0, ui.FACE_SEMIBOLD, c_text())
+                txt(mut v, "t", "Band ${eq_band_number(eq, sel)}", 14.0, ui.FACE_SEMIBOLD, c_text())
+                v.space()
+                link(mut v, "remove", "Remove", c_muted(), Msg.EqRemove { band: sel })
             }
+            dropdown(s, mut v, DD_EQ_TYPE, 170.0)
             ui.kit.switch_compact(mut v, "on", if on { "On" } else { "Off" }, on, Msg.EqToggle { band: sel }, .Dark)
         }
-        let base = K_EQ + sel * 4
-        knob_with(mut v, s.kedit, "hz", "Frequency", eq_hz_label(eq_get(eq, sel, EQ_HZ)), knob_pos(base + EQ_HZ, eq_get(eq, sel, EQ_HZ)), base + EQ_HZ, on, eq_band_ink(sel), KNOB)
-        if !eq_is_cut(sel) {
-            knob_with(mut v, s.kedit, "db", "Gain", eq_db_label(eq_get(eq, sel, EQ_DB)), knob_pos(base + EQ_DB, eq_get(eq, sel, EQ_DB)), base + EQ_DB, on, eq_band_ink(sel), KNOB)
+        let base = K_EQ + eq_ix(sel, 0)
+        knob_with(mut v, s.kedit, "hz", "Frequency", eq_hz_label(eq_get(eq, sel, EQ_HZ)), knob_pos(base + EQ_HZ, eq_get(eq, sel, EQ_HZ)), base + EQ_HZ, on, ink, KNOB)
+        if eq_has_gain(eq, sel) {
+            knob_with(mut v, s.kedit, "db", "Gain", eq_db_label(eq_get(eq, sel, EQ_DB)), knob_pos(base + EQ_DB, eq_get(eq, sel, EQ_DB)), base + EQ_DB, on, ink, KNOB)
         }
-        knob_with(mut v, s.kedit, "q", if eq_is_cut(sel) { "Resonance" } else { "Width (Q)" }, eq_q_label(eq_get(eq, sel, EQ_Q)), knob_pos(base + EQ_Q, eq_get(eq, sel, EQ_Q)), base + EQ_Q, on, eq_band_ink(sel), KNOB)
+        let cut = eq_kind(eq, sel) == EQ_LOW_CUT || eq_kind(eq, sel) == EQ_HIGH_CUT
+        knob_with(mut v, s.kedit, "q", if cut { "Resonance" } else { "Width (Q)" }, eq_q_label(eq_get(eq, sel, EQ_Q)), knob_pos(base + EQ_Q, eq_get(eq, sel, EQ_Q)), base + EQ_Q, on, ink, KNOB)
+    }
+}
+
+priv fn eq_chip(s: App, mut v: ui.View<Msg>, b: u64) {
+    let eq = s.eq.clone()
+    let picked = s.eq_sel == b
+    let on = eq_on(eq, b)
+    let st = v.style(ui.Style {
+        bg: .Some(if picked { c_raised() } else { ui.Color.clear() })
+        border_w: 1.0
+        border: .Some(if picked { c_line_strong() } else { c_line() })
+        hover_bg: .Some(c_raised())
+        radius: 7.0
+        corners: .Rounded
+        pad: ui.Insets.xy(9.0, 0.0)
+    })
+    v.row_ix(b, ui.Box { w: .Fixed { pt: EQ_CHIP_W }, h: .Fixed { pt: 40.0 }, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.EqSelect { band: b })
+        v.describe_click_label("${eq_kind_name(eq, b)} ${eq_band_number(eq, b)}")
+        // The frequency takes the band's color, matching its point.
+        v.col("t", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+            txt(mut v, "k", eq_kind_name(eq, b), 10.0, ui.FACE_SEMIBOLD, if on { c_text() } else { c_muted() })
+            txt(mut v, "f", if on { eq_hz_label(eq_get(eq, b, EQ_HZ)) } else { "Off" }, 10.0, ui.FACE_TABULAR_MONO, if on { eq_band_ink(b) } else { c_faint() })
+        }
+    }
+}
+
+priv fn eq_add_chip(mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(c_line())
+        hover_bg: .Some(c_raised())
+        hover_border: .Some(c_line_strong())
+        radius: 7.0
+        corners: .Rounded
+    })
+    v.row("add", ui.Box { w: .Fixed { pt: EQ_CHIP_W }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center, gap: 5.0, style: st }) { mut v =>
+        v.on_click(Msg.EqAdd { hz: 0.0, db: 0.0 })
+        v.describe_click_label("Add a band")
+        txt(mut v, "t", "+ Add band", 10.0, ui.FACE_SEMIBOLD, c_soft())
     }
 }

@@ -39,20 +39,25 @@ enum {
   NAMB_P_METRO = 20,           // 1 plays the metronome (at NAMB_P_DRUM_TEMPO, or a DAW's tempo)
   NAMB_P_METRO_DB = 21,        // the metronome's level, dB (-40..+6)
   // The output EQ's two modes (NAMB_P_TONE_ON switches whichever is in use).
-  NAMB_P_EQ_MODE = 22,         // 0 bass, middle and treble; 1 the ten-band parametric EQ
+  NAMB_P_EQ_MODE = 22,         // 0 bass, middle and treble; 1 the parametric EQ
   NAMB_P_EQ_BAND = 23,         // the parametric bands: NAMB_EQ_PARAM(band, field)
-  NAMB_P_COUNT = 23 + 10 * 4
+  NAMB_P_COUNT = 23 + 20 * 5
 };
 
-/* The parametric EQ's bands, in a fixed order: 0 low cut, 1 low shelf, 2..7 bells, 8 high shelf,
-   9 high cut. Each has four parameters: on (0/1), frequency (Hz, 20..20000), gain (dB, -18..18;
-   the cuts ignore it) and Q (0.1..18). */
-#define NAMB_EQ_BANDS 10
+/* The parametric EQ: up to NAMB_EQ_BANDS bands, each with five parameters: on (0/1), frequency
+   (Hz, 20..20000), gain (dB, -18..18; cuts and notches ignore it), Q (0.1..18) and its type
+   (NAMB_EQ_T_*; NONE is an unused slot). The first ten start as a low cut, a low shelf, six bells,
+   a high shelf and a high cut; the rest start unused. */
+#define NAMB_EQ_BANDS 20
+#define NAMB_EQ_FIELDS 5
 #define NAMB_EQ_ON 0
 #define NAMB_EQ_HZ 1
 #define NAMB_EQ_DB 2
 #define NAMB_EQ_Q 3
-#define NAMB_EQ_PARAM(band, field) (NAMB_P_EQ_BAND + (band) * 4 + (field))
+#define NAMB_EQ_TYPE 4
+#define NAMB_EQ_PARAM(band, field) (NAMB_P_EQ_BAND + (band) * NAMB_EQ_FIELDS + (field))
+enum { NAMB_EQ_T_NONE = 0, NAMB_EQ_T_LOW_CUT = 1, NAMB_EQ_T_LOW_SHELF = 2, NAMB_EQ_T_BELL = 3,
+       NAMB_EQ_T_HIGH_SHELF = 4, NAMB_EQ_T_HIGH_CUT = 5, NAMB_EQ_T_NOTCH = 6 };
 
 // Meter ids for namb_meter.
 enum {
@@ -164,6 +169,9 @@ void namb_block_label(int32_t index, const uint8_t* title, size_t title_len, con
 // gear_make, gear_model, gear_type, modeled_by, tone_type, loudness_db, sample_rate.
 // The TONE3000 photo shown for a block (an https URL; anything else clears it).
 void namb_block_image(int32_t index, const uint8_t* url, size_t url_len);
+// The TONE3000 tone a block came from and its uploader's username (0 and "" when unknown);
+// shown by namb_block_info as tone_id and creator, and kept in presets.
+void namb_block_source(int32_t index, int64_t tone_id, const uint8_t* creator, size_t creator_len);
 uint64_t namb_block_info(int32_t index, uint8_t* buf, size_t cap);
 
 // Presets. A NAM Blood preset (.nbpreset) is JSON listing the global settings and each block's

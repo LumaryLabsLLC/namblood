@@ -61,7 +61,7 @@ const clap_plugin_descriptor_t kDescriptor = {
     "org.namblood.plugin",
     "NAM Blood",
     "NAM Blood",
-    "https://github.com/adibhanna/namblood",
+    "https://github.com/LumaryLabsLLC/namblood",
     "",
     "",
     "0.1.0",

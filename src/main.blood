@@ -42,6 +42,9 @@ pub struct BlockView {
     pub uid: u64 = 0
     /// The TONE3000 tone's photo, when the block came from there.
     pub image: str = ""
+    /// That tone's id, and who uploaded it (a TONE3000 username), when known.
+    pub tone_id: i64 = 0
+    pub creator: str = ""
     /// Its slot in the grid, and whether the signal reaches it.
     pub row: u64 = 0
     pub col: u64 = 0
@@ -192,6 +195,7 @@ pub const DD_FRAMES: u64 = 3
 pub const DD_CHANNEL: u64 = 4
 pub const DD_ZOOM: u64 = 5
 pub const DD_EQ_PRESET: u64 = 6
+pub const DD_EQ_TYPE: u64 = 7
 
 pub const MENU_TOGGLE: u64 = 0
 pub const MENU_REPLACE: u64 = 1
@@ -229,6 +233,10 @@ pub struct Library {
     pub pending_title: str = ""
     pub pending_gear: str = ""
     pub pending_image: str = ""
+    pub pending_tone: i64 = 0
+    pub pending_creator: str = ""
+    /// Only this TONE3000 user's tones (a username), when the list is narrowed to one creator.
+    pub creator: str = ""
     /// The block the download replaces; `.None` adds a new block.
     pub pending_replace: Option<u64> = .None
 }
@@ -419,6 +427,9 @@ pub enum Msg {
     EqDrag { band: u64, phase: u8, dx: f32, dy: f32, w: f32, h: f32 }
     EqWheel { band: u64, dy: f32, precise: bool }
     EqNaming { open: bool }
+    /// A new band, a bell at `hz` and `db` (`hz` 0: wherever there is room).
+    EqAdd { hz: f32, db: f32 }
+    EqRemove { band: u64 }
     EqNameDraft { text: str }
     EqSave
     EqDelete
@@ -436,6 +447,11 @@ pub enum Msg {
     /// An entry of the block menu (`MENU_*`).
     MenuPick { id: u64 }
     OpenTone { ix: u64 }
+    /// From a block's editor: its tone in the browser, or everything its creator uploaded.
+    BlockTone { ix: u64 }
+    BlockCreator { ix: u64 }
+    /// Narrows the browser to one creator's tones ("" shows every creator again).
+    LibCreator { name: str }
     CloseTone
     LoadCapture { ix: u64, replace: bool }
     Browse
@@ -537,7 +553,7 @@ priv const TRAFFIC_LIGHTS_W: f32 = 86.0
 pub const T3K_HOME: str = "https://www.tone3000.com"
 pub const T3K_API_DOCS: str = "https://www.tone3000.com/api"
 pub const APP_VERSION: str = "0.1.0"
-pub const SOURCE_URL: str = "https://github.com/adibhanna/namblood"
+pub const SOURCE_URL: str = "https://github.com/LumaryLabsLLC/namblood"
 
 // ---------------------------------------------------------------------------
 // Pure helpers (tested in main_tests.blood)
@@ -566,6 +582,8 @@ pub fn parse_block_info(text: str) -> BlockView {
             "uid" => b.uid = std.num.parse_u64(value) ?? 0
             "long" => b.long = value == "1"
             "image" => b.image = value
+            "tone_id" => b.tone_id = std.num.parse_i64(value) ?? 0
+            "creator" => b.creator = value
             "row" => b.row = std.num.parse_u64(value) ?? 0
             "col" => b.col = std.num.parse_u64(value) ?? 0
             "live" => b.live = value != "0"
@@ -838,20 +856,21 @@ pub fn clamp_route(split: i64, merge: i64, moved_split: bool) -> (u64, u64) {
     if moved_split { (sp.to_u64(), (sp + 1).to_u64()) } else { ((m - 1).to_u64(), m.to_u64()) }
 }
 
-/// A line under a block's name: the modeled gear, the architecture and who captured it.
+/// Who uploaded a block's tone: its TONE3000 username, else the capture's own "modeled by".
+pub fn block_creator(b: BlockView) -> str { if !b.creator.is_empty() { b.creator.clone() } else { trimmed(b.modeled_by) } }
+
+/// A short line under a block's name: the gear it models, when the name doesn't say it already,
+/// and who captured it. (The model's architecture and file name are left to the block's info.)
 pub fn block_detail(b: BlockView) -> str {
+    if b.kind == "ir" { return "Impulse response" }
     let parts: Vec<str> = []
-    if b.kind == "ir" {
-        parts.push("Impulse response")
-    } else {
-        let gear: Vec<str> = []
-        if !b.gear_make.is_empty() { gear.push(b.gear_make.clone()) }
-        if !b.gear_model.is_empty() { gear.push(b.gear_model.clone()) }
-        if !gear.is_empty() { parts.push(std.text.join(gear, " ")) }
-        if !b.architecture.is_empty() { parts.push(b.architecture.clone()) }
-        if !b.modeled_by.is_empty() { parts.push("captured by ${b.modeled_by}") }
-    }
-    if !b.title.is_empty() && b.title != b.name { parts.push(b.name.clone()) }
+    // The model often repeats the make ("Marshall" + "Marshall JCM800").
+    let make = b.gear_make.trim()
+    let model = b.gear_model.trim()
+    let gear = if make.is_empty() { model } else if model.is_empty() { make } else if model.lower().starts_with(make.lower()) { model } else { "${make} ${model}" }
+    let title = block_label(b).lower()
+    if !gear.is_empty() && !title.contains(gear.lower()) { parts.push(shorten(gear, 40)) }
+    if !b.modeled_by.is_empty() { parts.push("by ${b.modeled_by}") }
     std.text.join(parts, "  ·  ")
 }
 
@@ -956,7 +975,7 @@ pub fn knob_range(id: u64) -> Range {
     if id == P_DRUM_LEVEL { return Range { min: -40.0, max: 6.0 } }
     if id == P_DRUM_SWING { return Range { min: 50.0, max: 75.0 } }
     if is_eq_knob(id) {
-        let f = (id - K_EQ) % 4
+        let f = (id - K_EQ) % EQ_FIELDS
         if f == EQ_HZ { return Range { min: 20.0, max: 20000.0 } }
         if f == EQ_DB { return Range { min: 0.0 - EQ_DB_MAX, max: EQ_DB_MAX } }
         if f == EQ_Q { return Range { min: EQ_Q_MIN, max: EQ_Q_MAX } }
@@ -1018,11 +1037,11 @@ priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
 
 /// Frequency knobs turn on a log scale.
 pub fn is_freq(id: u64) -> bool {
-    id == K_BLOCK_LOW_CUT || id == K_BLOCK_HIGH_CUT || id == K_XOVER || id == K_XOVER + 1 || (is_eq_knob(id) && (id - K_EQ) % 4 == EQ_HZ)
+    id == K_BLOCK_LOW_CUT || id == K_BLOCK_HIGH_CUT || id == K_XOVER || id == K_XOVER + 1 || (is_eq_knob(id) && (id - K_EQ) % EQ_FIELDS == EQ_HZ)
 }
 
-/// One of the parametric EQ's knobs (`K_EQ + band * 4 + field`).
-pub fn is_eq_knob(id: u64) -> bool { id >= K_EQ && id < K_EQ + EQ_BANDS * 4 }
+/// One of the parametric EQ's knobs (`K_EQ + eq_ix(band, field)`).
+pub fn is_eq_knob(id: u64) -> bool { id >= K_EQ && id < K_EQ + EQ_BANDS * EQ_FIELDS }
 
 /// Where `value` sits on knob `id`, 0..1.
 pub fn knob_pos(id: u64, value: f32) -> f32 {
@@ -1794,32 +1813,51 @@ priv fn draw_drums_editor(s: App, mut v: ui.View<Msg>) {
 priv fn draw_block_editor(s: App, ix: u64, b: BlockView, mut v: ui.View<Msg>) {
     let gear = block_gear(b)
     let role = block_role(b)
-    v.row("ident", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-        photo_tile(s, mut v, "tile", gear, b.image, 52.0)
-        v.col("name", ui.Box { gap: 4.0 }) { mut v =>
-            v.row("t", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                txt(mut v, "title", block_label(b), 18.0, ui.FACE_BOLD, c_cream())
-                chip(mut v, "role", role_title(role), c_cream(), c_blood_dim())
-                if !b.tone_type.is_empty() { chip(mut v, "tone", b.tone_type, c_cream(), c_blood_dim()) }
+    // Who the block is and what to do with it on the left; its knobs across the rest.
+    v.row("editor", ui.Box { gap: 24.0, align: .Center }) { mut v =>
+        v.col("info", ui.Box { w: .Fixed { pt: 380.0 }, gap: 16.0 }) { mut v =>
+            // The card on the grid already shows its picture and kind: here, its name and who
+            // captured it.
+            // Double-click the name for its tone in the browser, the creator for all their tones.
+            v.col("name", ui.Box { gap: 2.0 }) { mut v =>
+                let hit = v.style(ui.Style { radius: 6.0, corners: .Rounded, pad: ui.Insets.xy(4.0, 1.0), hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.05)) })
+                v.row("title", ui.Box { w: .Hug, style: hit }) { mut v =>
+                    txt(mut v, "t", shorten(block_label(b), 40), 17.0, ui.FACE_BOLD, c_cream())
+                }
+                v.describe_click_label("${block_label(b)}: double-click to open it in the browser")
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { button, clicks } => if clicks == 2u32 { .Send(Msg.BlockTone { ix }) } else { .Pass }
+                        _ => .Pass
+                    }
+                }
+                let who = block_creator(b)
+                if !who.is_empty() {
+                    v.row("by", ui.Box { w: .Hug, style: hit }) { mut v =>
+                        txt(mut v, "t", "by ${who}", 12.0, ui.FACE_REGULAR, c_muted())
+                    }
+                    v.describe_click_label("By ${who}: double-click for all their tones")
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { button, clicks } => if clicks == 2u32 { .Send(Msg.BlockCreator { ix }) } else { .Pass }
+                            _ => .Pass
+                        }
+                    }
+                }
             }
-            let detail = block_detail(b)
-            if !detail.is_empty() { txt(mut v, "detail", detail, 12.0, ui.FACE_REGULAR, c_soft()) }
+            v.row("acts", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                label_switch(mut v, "on", "On", b.enabled, Msg.ToggleBlock { ix })
+                if b.kind == "nam" { label_switch(mut v, "norm", "Normalize", b.normalize, Msg.BlockNormalize) }
+                v.space()
+                link(mut v, "remove", "Remove", c_soft(), Msg.RemoveBlock)
+                button(mut v, "replace", "Replace…", .Secondary, Msg.OpenPicker { replace: true })
+            }
         }
-        v.row("file", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-            link(mut v, "remove", "Remove", c_soft(), Msg.RemoveBlock)
-            button(mut v, "replace", "Replace…", .Secondary, Msg.OpenPicker { replace: true })
-        }
-    }
-    let controls = role_controls(role)
-    v.row("controls", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-        for c in controls {
-            knob_with(mut v, s.kedit, "k${c.id}", c.label, block_text(b, c.id), block_ratio(b, c.id), c.id, b.enabled, gear_color(gear), KNOB)
-        }
-        v.space()
-        v.col("switches", ui.Box { w: .Hug, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-            v.row("s1", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v => ui.kit.switch_compact(mut v, "on", "On", b.enabled, Msg.ToggleBlock { ix }, .Dark) }
-            if b.kind == "nam" {
-                v.row("s2", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v => ui.kit.switch_compact(mut v, "norm", "Normalize", b.normalize, Msg.BlockNormalize, .Dark) }
+        let rule = v.style(ui.Style { bg: .Some(c_plate_edge()) })
+        v.rect("sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: KNOB + 24.0 }, style: rule })
+        v.row("controls", ui.Box { w: .Fill, gap: 4.0, align: .Center, justify: .SpaceEvenly }) { mut v =>
+            for c in role_controls(role) {
+                knob_with(mut v, s.kedit, "k${c.id}", c.label, block_text(b, c.id), block_ratio(b, c.id), c.id, b.enabled, gear_color(gear), KNOB)
             }
         }
     }
@@ -2080,6 +2118,21 @@ priv fn strip_group(mut v: ui.View<Msg>, key: str, title: str, body: |mut ui.Vie
     }
 }
 
+/// A label and its switch, side by side; the whole of it can be clicked.
+priv fn label_switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let hit = v.style(ui.Style { radius: 6.0, corners: .Rounded, pad: ui.Insets.xy(4.0, 2.0), hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.04)) })
+    v.row(key, ui.Box { w: .Hug, gap: 10.0, align: .Center, style: hit }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label("${label}: ${if on { "on" } else { "off" }}")
+        txt(mut v, "t", label, 13.0, ui.FACE_MEDIUM, c_soft())
+        let track = v.style(ui.Style { bg: .Some(if on { c_blood() } else { c_line_strong() }), corners: .Capsule, pad: ui.Insets.all(2.0), animate: true })
+        v.row("track", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+            let knob = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xf4f4f5u32, 1.0)), corners: .Capsule, animate: true })
+            v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
+        }
+    }
+}
+
 /// A small switch for a group heading: a 26 x 14 track, lit when on.
 priv fn mini_switch(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg) {
     let track = v.style(ui.Style {
@@ -2099,6 +2152,11 @@ priv fn mini_switch(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg) {
 
 
 /// The master strip: what acts on the whole rig, always in reach under the chain.
+/// The EQ group's body in the strip: three knobs (each `KNOB` + 12 wide, 10 apart) with their
+/// values and labels, 100 points tall; the parametric curve takes exactly this box.
+pub const EQ_STRIP_W: f32 = 3.0 * (KNOB + 12.0) + 20.0
+pub const EQ_STRIP_H: f32 = KNOB + 36.0
+
 /// The EQ's two modes, as a small two-part switch in its heading.
 priv fn eq_mode_pills(s: App, mut v: ui.View<Msg>) {
     let wrap = v.style(ui.Style { bg: .Some(c_bg()), border_w: 1.0, border: .Some(c_line()), corners: .Capsule, pad: ui.Insets.all(2.0) })
@@ -2141,20 +2199,23 @@ priv fn draw_master(s: App, mut v: ui.View<Msg>) {
         strip_rule(mut v, "r1")
         v.col("eq", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
             // The heading carries the EQ's on switch, like the other groups' headings.
-            v.row("hd", ui.Box { w: .Fixed { pt: 3.0 * (KNOB + 12.0) + 20.0 }, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.row("hd", ui.Box { w: .Fixed { pt: EQ_STRIP_W }, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
                 txt(mut v, "h", "EQ", 10.0, ui.FACE_SEMIBOLD, if r.tone_on { c_muted() } else { c_faint() })
                 mini_switch(mut v, "tone", r.tone_on, Msg.Flip { id: P_TONE_ON })
                 v.space()
                 eq_mode_pills(s, mut v)
             }
-            if s.eq_mode {
-                // The curve takes the knobs' place: their width, and their height with labels.
-                draw_eq_mini(s, mut v, 3.0 * (KNOB + 12.0) + 20.0, KNOB + 40.0)
-            } else {
-                v.row("k", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                    knob_with(mut v, s.kedit, "bass", "Bass", fixed1(r.bass), knob_ratio(r, P_BASS), P_BASS, r.tone_on, c_soft(), KNOB)
-                    knob_with(mut v, s.kedit, "mid", "Middle", fixed1(r.mid), knob_ratio(r, P_MID), P_MID, r.tone_on, c_soft(), KNOB)
-                    knob_with(mut v, s.kedit, "treble", "Treble", fixed1(r.treble), knob_ratio(r, P_TREBLE), P_TREBLE, r.tone_on, c_soft(), KNOB)
+            // Both modes fill the same box, so switching never moves the strip: the curve takes the
+            // knobs' place, their width and their height with values and labels.
+            v.col("body", ui.Box { w: .Fixed { pt: EQ_STRIP_W }, h: .Fixed { pt: EQ_STRIP_H } }) { mut v =>
+                if s.eq_mode {
+                    draw_eq_mini(s, mut v, EQ_STRIP_W, EQ_STRIP_H)
+                } else {
+                    v.row("k", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                        knob_with(mut v, s.kedit, "bass", "Bass", fixed1(r.bass), knob_ratio(r, P_BASS), P_BASS, r.tone_on, c_soft(), KNOB)
+                        knob_with(mut v, s.kedit, "mid", "Middle", fixed1(r.mid), knob_ratio(r, P_MID), P_MID, r.tone_on, c_soft(), KNOB)
+                        knob_with(mut v, s.kedit, "treble", "Treble", fixed1(r.treble), knob_ratio(r, P_TREBLE), P_TREBLE, r.tone_on, c_soft(), KNOB)
+                    }
                 }
             }
         }
@@ -2352,6 +2413,13 @@ pub fn dropdown_options(s: App, which: u64) -> (Vec<str>, Option<u64>) {
             names.push(if p.user { "${p.name}  ·  yours" } else { p.name.clone() })
         }
         at = eq_find_preset(s.eq_presets.clone(), s.eq_preset.clone())
+    } else if which == DD_EQ_TYPE {
+        let kinds = eq_type_order()
+        let k = eq_kind(s.eq.clone(), s.eq_sel)
+        for i in 0..kinds.len() {
+            names.push(eq_type_name(kinds[i]))
+            if kinds[i] == k { at = .Some(i) }
+        }
     } else if which == DD_ZOOM {
         let levels = zoom_levels()
         for i in 0..levels.len() {
@@ -2590,9 +2658,13 @@ priv fn draw_picker(s: App, mut v: ui.View<Msg>) {
                             v.space()
                             ui.kit.segments(mut v, "inst", instrument_labels(), s.lib.instrument, 210.0, .Dark) { ix => Msg.InstrumentFilter { ix } }
                         }
-                        v.row("chips", ui.Box { gap: 4.0 }) { mut v =>
+                        v.row("chips", ui.Box { gap: 4.0, align: .Center }) { mut v =>
                             let labels = gear_filter_labels()
                             for i in 0..labels.len() { gear_chip(s, mut v, i, labels[i].clone()) }
+                            if !s.lib.creator.is_empty() {
+                                v.space()
+                                creator_chip(s, mut v)
+                            }
                         }
                     }
                     picker_list(s, mut v)
@@ -2601,6 +2673,15 @@ priv fn draw_picker(s: App, mut v: ui.View<Msg>) {
                 picker_footer(s, mut v)
             }
         }
+    }
+}
+
+/// "By <name>" while the list shows one creator's tones; its ✕ shows everyone's again.
+priv fn creator_chip(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(c_blood_dim()), border_w: 1.0, border: .Some(c_blood()), corners: .Capsule, pad: ui.Insets { left: 10.0, top: 3.0, right: 4.0, bottom: 3.0 } })
+    v.row("creator", ui.Box { w: .Hug, gap: 4.0, align: .Center, style: st }) { mut v =>
+        txt(mut v, "t", "By ${s.lib.creator}", 11.0, ui.FACE_SEMIBOLD, c_text())
+        link(mut v, "x", "✕", c_soft(), Msg.LibCreator { name: "" })
     }
 }
 
@@ -3097,10 +3178,16 @@ priv fn read_eq_presets(mut s: App) needs { Namb } {
     s.eq_presets = all
 }
 
+/// Sets the whole EQ, here and in the engine.
+priv fn eq_set_all(mut s: App, values: Vec<f32>) needs { Namb } {
+    if values.len() != EQ_BANDS * EQ_FIELDS { return }
+    for i in 0..values.len() { eq_set(mut s, i / EQ_FIELDS, i % EQ_FIELDS, values[i]) }
+}
+
 /// Sets one value of one EQ band, here and in the engine.
 priv fn eq_set(mut s: App, band: u64, field: u64, value: f32) needs { Namb } {
-    if s.eq.len() != EQ_BANDS * 4 { s.eq = eq_defaults() }
-    let i = band * 4 + field
+    if s.eq.len() != EQ_BANDS * EQ_FIELDS { s.eq = eq_defaults() }
+    let i = eq_ix(band, field)
     if i >= s.eq.len() { return }
     s.eq[i] = value
     set_param(P_EQ_BAND + i, value)
@@ -3109,7 +3196,7 @@ priv fn eq_set(mut s: App, band: u64, field: u64, value: f32) needs { Namb } {
 priv fn refresh_rig(mut s: App) needs { Namb } {
     s.eq_mode = Namb.get_param(P_EQ_MODE.to_i32()) > 0.5
     let eq: Vec<f32> = []
-    for i in 0..(EQ_BANDS * 4) { eq.push(Namb.get_param((P_EQ_BAND + i).to_i32()).to_f32()) }
+    for i in 0..(EQ_BANDS * EQ_FIELDS) { eq.push(Namb.get_param((P_EQ_BAND + i).to_i32()).to_f32()) }
     s.eq = eq
     s.rig.input_db = Namb.get_param(P_INPUT.to_i32()).to_f32()
     s.rig.output_db = Namb.get_param(P_OUTPUT.to_i32()).to_f32()
@@ -3122,7 +3209,7 @@ priv fn refresh_rig(mut s: App) needs { Namb } {
 }
 
 /// Loads a file into a new block after the selection (or at the end) and selects it.
-priv fn add_block(mut s: App, path: str, title: str, gear: str, image: str) -> bool needs { Namb } {
+priv fn add_block(mut s: App, path: str, title: str, gear: str, image: str, tone_id: i64, creator: str) -> bool needs { Namb } {
     let got = if s.slot is .Some(sl) {
         Namb.slot_insert(sl.row.to_i32(), sl.col.to_i32(), std.bytes.of_str(path))
     } else if s.sel is .Some(i) && s.chain.get_cloned(i) is .Some(b) && b.col + 1 < COLS {
@@ -3136,6 +3223,7 @@ priv fn add_block(mut s: App, path: str, title: str, gear: str, image: str) -> b
     }
     if !title.is_empty() || !gear.is_empty() { Namb.block_label(got, std.bytes.of_str(title), std.bytes.of_str(gear)) }
     Namb.block_image(got, std.bytes.of_str(image))
+    Namb.block_source(got, tone_id, std.bytes.of_str(creator))
     refresh_chain(mut s)
     let ix = got.to_u64()
     s.sel = .Some(ix)
@@ -3145,13 +3233,14 @@ priv fn add_block(mut s: App, path: str, title: str, gear: str, image: str) -> b
 }
 
 /// Loads a file into block `ix`, keeping its settings.
-priv fn replace_block(mut s: App, ix: u64, path: str, title: str, gear: str, image: str) -> bool needs { Namb } {
+priv fn replace_block(mut s: App, ix: u64, path: str, title: str, gear: str, image: str, tone_id: i64, creator: str) -> bool needs { Namb } {
     if Namb.chain_replace(ix.to_i32(), std.bytes.of_str(path)) != 0i32 {
         complain(mut s, engine_error())
         return false
     }
     Namb.block_label(ix.to_i32(), std.bytes.of_str(title), std.bytes.of_str(gear))
     Namb.block_image(ix.to_i32(), std.bytes.of_str(image))
+    Namb.block_source(ix.to_i32(), tone_id, std.bytes.of_str(creator))
     refresh_chain(mut s)
     s.sel = .Some(ix)
     if s.chain.get_cloned(ix) is .Some(b) { say(mut s, "Block ${ix + 1} is now ${block_label(b)}.") }
@@ -3190,7 +3279,7 @@ priv fn begin(mut s: App, job: Job, started: i32, mut cmds: ui.Cmds<Msg>) {
 priv fn fetch_list(mut s: App, mut cmds: ui.Cmds<Msg>) needs { T3k } {
     s.lib.tones = []
     s.lib.note = ""
-    if list_needs_sign_in(s.lib.tab, s.lib.query) && !s.lib.signed_in { return }
+    if (list_needs_sign_in(s.lib.tab, s.lib.query) || !s.lib.creator.is_empty()) && !s.lib.signed_in { return }
     if s.lib.job != Job.Idle {
         s.lib.stale = true
         ensure_tick(mut s, mut cmds)
@@ -3199,7 +3288,8 @@ priv fn fetch_list(mut s: App, mut cmds: ui.Cmds<Msg>) needs { T3k } {
     let q = std.bytes.of_str(s.lib.query)
     let g = std.bytes.of_str(gear_filter_id(s.lib.gear))
     let t = std.bytes.of_str(instrument_tag(s.lib.instrument))
-    begin(mut s, .List, T3k.begin_search(s.lib.tab.to_i32(), s.lib.page.to_i32(), q, g, t), mut cmds)
+    let c = std.bytes.of_str(s.lib.creator)
+    begin(mut s, .List, T3k.begin_search(s.lib.tab.to_i32(), s.lib.page.to_i32(), q, g, t, c), mut cmds)
 }
 
 /// Runs the typed search now, from page 1, unless it is already on screen.
@@ -3280,10 +3370,12 @@ priv fn finish_one(mut s: App, job: Job, state: i32, mut cmds: ui.Cmds<Msg>) nee
             let title = s.lib.pending_title.clone()
             let gear = s.lib.pending_gear.clone()
             let image = s.lib.pending_image.clone()
+            let tone = s.lib.pending_tone
+            let creator = s.lib.pending_creator.clone()
             if s.lib.pending_replace is .Some(ix) && ix < s.chain.len() {
-                let _ = replace_block(mut s, ix, path, title, gear, image)
+                let _ = replace_block(mut s, ix, path, title, gear, image, tone, creator)
             } else {
-                let _ = add_block(mut s, path, title, gear, image)
+                let _ = add_block(mut s, path, title, gear, image, tone, creator)
             }
             if s.picker {
                 s.picker = false
@@ -3302,7 +3394,7 @@ priv fn knob_value(s: App, id: u64) -> f32 {
     if id >= K_ROW_LEVEL && id < K_ROW_LEVEL + ROWS { return s.route.level[id - K_ROW_LEVEL] }
     if id == K_BALANCE || id == K_BALANCE + 1 { return s.route.balance[id - K_BALANCE] }
     if id == K_XOVER || id == K_XOVER + 1 { return s.route.xover_hz[id - K_XOVER] }
-    if is_eq_knob(id) { return eq_get(s.eq.clone(), (id - K_EQ) / 4, (id - K_EQ) % 4) }
+    if is_eq_knob(id) { return eq_get(s.eq.clone(), (id - K_EQ) / EQ_FIELDS, (id - K_EQ) % EQ_FIELDS) }
     if id >= K_BLOCK_IN {
         if s.sel is .Some(i) && i < s.chain.len() { return block_value(s.chain[i].clone(), id) }
         return 0.0
@@ -3334,7 +3426,7 @@ priv fn knob_set(mut s: App, id: u64, value: f32) needs { Namb } {
         return
     }
     if is_eq_knob(id) {
-        eq_set(mut s, (id - K_EQ) / 4, (id - K_EQ) % 4, value)
+        eq_set(mut s, (id - K_EQ) / EQ_FIELDS, (id - K_EQ) % EQ_FIELDS, value)
         return
     }
     if id >= K_BLOCK_IN {
@@ -3390,13 +3482,13 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
                 return
             }
             if pick_file("Add a NAM capture or an impulse response", ["nam", "wav"]) is .Some(path) {
-                let _ = add_block(mut s, path, "", "", "")
+                let _ = add_block(mut s, path, "", "", "", 0, "")
             }
         }
         Msg.ReplaceFile => {
             let .Some(ix) = s.sel else { return }
             if pick_file("Replace with a NAM capture or an impulse response", ["nam", "wav"]) is .Some(path) {
-                let _ = replace_block(mut s, ix, path, "", "", "")
+                let _ = replace_block(mut s, ix, path, "", "", "", 0, "")
             }
         }
         Msg.BlockDrag { ix, phase, dx, dy, w, h } => {
@@ -3471,6 +3563,11 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
         Msg.ClosePicker => {
             s.picker = false
             s.pick_auto = false
+            if !s.lib.creator.is_empty() {
+                s.lib.creator = ""
+                s.lib.page = 1
+                fetch_list(mut s, mut cmds)
+            }
             if s.lib.loading_capture is .None { s.slot = .None }
             if s.lib.loading_capture is .None {
                 s.lib.open = .None
@@ -3687,6 +3784,9 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             if Namb.drum_groove_load(ix.to_i32()) == 0i32 {
                 read_drums(mut s)
                 s.drums.naming = false
+                // Playing, it starts over from step 1 right away (the engine restarts it too), so
+                // the step lights jump back to the start with the first hit, not a tick later.
+                if s.drums.play && !s.drums.host { s.drums.pos = 0 }
                 say(mut s, "Groove: ${s.drums.name}, ${tempo_label(s.drums.tempo)}.")
             }
         }
@@ -3960,7 +4060,7 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             // sounds the same.
             if on && eq_is_default(s.eq.clone()) {
                 let seed = eq_from_simple(s.rig.bass, s.rig.mid, s.rig.treble)
-                for i in 0..seed.len() { eq_set(mut s, i / 4, i % 4, seed[i]) }
+                eq_set_all(mut s, seed)
             }
             s.eq_mode = on
             set_param(P_EQ_MODE, bool_param(on))
@@ -3973,7 +4073,7 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
         Msg.EqWindow { open } => {
             commit_knob(mut s)
             if open {
-                s.eq_saved = if s.eq.len() == EQ_BANDS * 4 { s.eq.clone() } else { eq_defaults() }
+                s.eq_saved = if s.eq.len() == EQ_BANDS * EQ_FIELDS { s.eq.clone() } else { eq_defaults() }
                 s.eq_saved_mode = s.eq_mode
                 s.eq_naming = false
                 read_eq_presets(mut s)
@@ -3988,14 +4088,33 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
         Msg.EqCancel => {
             commit_knob(mut s)
             let back = s.eq_saved.clone()
-            if back.len() == EQ_BANDS * 4 {
-                for i in 0..back.len() { eq_set(mut s, i / 4, i % 4, back[i]) }
-            }
+            if back.len() == EQ_BANDS * EQ_FIELDS { eq_set_all(mut s, back) }
             s.eq_mode = s.eq_saved_mode
             set_param(P_EQ_MODE, bool_param(s.eq_mode))
             s.eq_open = false
             s.dd = .None
             say(mut s, "EQ left as it was.")
+        }
+        Msg.EqAdd { hz, db } => {
+            commit_knob(mut s)
+            let eq = if s.eq.len() == EQ_BANDS * EQ_FIELDS { s.eq.clone() } else { eq_defaults() }
+            let at = if hz > 0.0 { hz } else { eq_roomiest_hz(eq.clone()) }
+            let next = eq.clone()
+            let .Some(b) = eq_add_band(mut next, at, db) else {
+                complain(mut s, "The EQ has ${EQ_BANDS} bands already: remove one to add another.")
+                return
+            }
+            eq_set_all(mut s, next)
+            s.eq_sel = b
+        }
+        Msg.EqRemove { band } => {
+            commit_knob(mut s)
+            if band >= EQ_BANDS || !eq_used(s.eq.clone(), band) { return }
+            let n = eq_band_number(s.eq.clone(), band)
+            eq_set_all(mut s, eq_remove_band(s.eq.clone(), band))
+            s.eq_sel = EQ_BANDS
+            s.dd = .None
+            say(mut s, "Removed band ${n}.")
         }
         Msg.EqNaming { open } => {
             commit_knob(mut s)
@@ -4041,7 +4160,7 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             commit_knob(mut s)
             s.eq_preset = "Flat"
             let d = eq_defaults()
-            for i in 0..d.len() { eq_set(mut s, i / 4, i % 4, d[i]) }
+            eq_set_all(mut s, d)
         }
         Msg.EqSelect { band } => {
             commit_knob(mut s)
@@ -4066,7 +4185,7 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             }
             let (hz, db) = eq_dragged(s.eq_grab_hz, s.eq_grab_db, dx, dy, w, h)
             eq_set(mut s, band, EQ_HZ, hz)
-            if !eq_is_cut(band) { eq_set(mut s, band, EQ_DB, db) }
+            if eq_has_gain(s.eq.clone(), band) { eq_set(mut s, band, EQ_DB, db) }
         }
         Msg.EqWheel { band, dy, precise } => {
             if band >= EQ_BANDS { return }
@@ -4097,9 +4216,17 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
                 handle(mut s, Msg.Channel { ix }, mut cmds)
             } else if which == DD_EQ_PRESET {
                 if s.eq_presets.get_cloned(ix) is .Some(p) {
-                    for i in 0..p.values.len() { eq_set(mut s, i / 4, i % 4, p.values[i]) }
+                    eq_set_all(mut s, p.values.clone())
                     s.eq_preset = p.name.clone()
                     say(mut s, "EQ preset ${p.name}.")
+                }
+            } else if which == DD_EQ_TYPE {
+                if eq_type_order().get_cloned(ix) is .Some(k) && s.eq_sel < EQ_BANDS {
+                    eq_set(mut s, s.eq_sel, EQ_TYPE, k.to_f32())
+                    // A shelf keeps its Q gentle; a cut starts flat (Q 0.71) when it was a narrow bell.
+                    if (k == EQ_LOW_SHELF || k == EQ_HIGH_SHELF || k == EQ_LOW_CUT || k == EQ_HIGH_CUT) && eq_get(s.eq.clone(), s.eq_sel, EQ_Q) > 2.0 {
+                        eq_set(mut s, s.eq_sel, EQ_Q, 0.71)
+                    }
                 }
             } else if which == DD_ZOOM {
                 if zoom_levels().get_cloned(ix) is .Some(pct) { set_zoom(mut s, pct) }
@@ -4201,6 +4328,49 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
                 if s.lib.signed_in && s.lib.job == Job.Idle { begin(mut s, .Tone, T3k.begin_tone(id), mut cmds) }
             }
         }
+        Msg.BlockTone { ix } => {
+            let .Some(b) = s.chain.get_cloned(ix) else { return }
+            s.sel = .Some(ix)
+            s.io = 0
+            open_picker(mut s, mut cmds)
+            s.pick_replace = true
+            if b.tone_id > 0 {
+                // The tone itself, with its captures, to swap this block for another of them.
+                s.lib.captures = []
+                s.lib.open = .Some(Tone { id: b.tone_id, title: block_label(b), creator: b.creator.clone(), gear: b.gear.clone(), image: b.image.clone() })
+                if !s.lib.signed_in {
+                    complain(mut s, "Sign in to TONE3000 to see this tone's captures.")
+                } else if s.lib.job == Job.Idle {
+                    begin(mut s, .Tone, T3k.begin_tone(b.tone_id), mut cmds)
+                }
+            } else {
+                // Not from TONE3000 (or from before blocks kept their tone): search its name.
+                s.lib.creator = ""
+                s.lib.query_draft = block_label(b)
+                run_search(mut s, mut cmds)
+            }
+        }
+        Msg.BlockCreator { ix } => {
+            let .Some(b) = s.chain.get_cloned(ix) else { return }
+            let name = block_creator(b)
+            if name.is_empty() { return }
+            s.sel = .Some(ix)
+            s.io = 0
+            open_picker(mut s, mut cmds)
+            s.pick_replace = true
+            handle(mut s, Msg.LibCreator { name }, mut cmds)
+        }
+        Msg.LibCreator { name } => {
+            s.lib.creator = trimmed(name)
+            s.lib.open = .None
+            s.lib.captures = []
+            s.lib.query_draft = ""
+            s.lib.query = ""
+            s.lib.page = 1
+            s.lib.pages = 1
+            fetch_list(mut s, mut cmds)
+            if !s.lib.creator.is_empty() && !s.lib.signed_in { complain(mut s, "Sign in to TONE3000 to see ${s.lib.creator}'s tones.") }
+        }
         Msg.CloseTone => {
             s.lib.open = .None
             s.lib.captures = []
@@ -4215,6 +4385,8 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             }
             s.lib.pending_title = t.title.clone()
             s.lib.pending_image = t.image.clone()
+            s.lib.pending_tone = t.id
+            s.lib.pending_creator = t.creator.clone()
             s.lib.pending_gear = if t.format == "ir" && t.gear.is_empty() { "cab" } else { t.gear.clone() }
             s.lib.pending_replace = if replace { s.sel } else { .None }
             s.lib.loading_capture = .Some(ix)

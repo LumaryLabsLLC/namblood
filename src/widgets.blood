@@ -155,41 +155,62 @@ pub const NO_KNOB: u64 = 999999
 
 pub fn knob_with(mut v: ui.View<Msg>, edit: KnobEdit, key: str, label: str, shown: str, ratio: f32, id: u64, lit: bool, ink: ui.Color, size: f32) {
     v.col(key, ui.Box { w: .Fixed { pt: size + 12.0 }, gap: 2.0, align: .Center }) { mut v =>
-        v.stack("dial", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
-            v.canvas("paint", ui.Size { w: size, h: size }) { mut c, _ => paint_knob(ratio, lit, ink, mut c) }
-            let grab = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
-            v.button_box("grab", "", .Fill, .Fill, grab, Msg.KnobStep { id })
-            v.on_drag { ev =>
-                match ev.kind {
-                    .Start => .Some(Msg.Knob { id, dy: 0.0, phase: 0 })
-                    .Move => .Some(Msg.Knob { id, dy: ev.dy, phase: 1 })
-                    _ => .Some(Msg.Knob { id, dy: ev.dy, phase: 2 })
-                }
-            }
-        }
-        // The value is the data, and it can be typed: click it, type, press Return.
-        let editing = edit.id == id
-        let fst = v.style(ui.Style {
-            bg: .Some(if editing { c_bg() } else { ui.Color.clear() })
-            hover_bg: .Some(c_raised())
-            border_w: 1.0
-            border: .Some(if editing { c_line_strong() } else { ui.Color.clear() })
-            radius: 5.0
-            corners: .Rounded
-            color: .Some(if lit || editing { c_text() } else { c_muted() })
-            caret_ink: .Some(c_blood())
-            font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
-            text_align: .Some(.Center)
-            pad: ui.Insets.xy(2.0, 0.0)
-        })
-        v.row("val", ui.Box { w: .Fixed { pt: size + 12.0 }, h: .Fixed { pt: 20.0 } }) { mut v =>
-            v.on_key(.Enter, ui.Mods {}, Msg.CommitKnob)
-            v.on_key(.Escape, ui.Mods {}, Msg.CancelKnob)
-            let f = if editing { edit.field.clone() } else { ui.TextField { value: shown.clone() } }
-            v.text_field("value", shown, f, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: fst }) { move change => Msg.KnobField { id, change: FieldEdit { change: move change } } }
-        }
+        knob_dial(mut v, id, ratio, lit, ink, size)
+        knob_field(mut v, edit, id, shown, lit, size + 12.0, .Center)
         let name = v.style(text_style(10.0, ui.FACE_SEMIBOLD, c_muted()))
         v.text("label", label.upper(), name)
+    }
+}
+
+/// A knob laid out sideways, for a toolbar: the dial, with its value and label beside it.
+pub fn knob_inline(mut v: ui.View<Msg>, edit: KnobEdit, key: str, label: str, shown: str, ratio: f32, id: u64, lit: bool, ink: ui.Color, size: f32) {
+    v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        knob_dial(mut v, id, ratio, lit, ink, size)
+        v.col("txt", ui.Box { w: .Fixed { pt: 74.0 }, gap: 1.0 }) { mut v =>
+            knob_field(mut v, edit, id, shown, lit, 74.0, .Left)
+            let name = v.style(text_style(10.0, ui.FACE_SEMIBOLD, c_muted()))
+            v.row("lb", ui.Box { pad: ui.Insets.xy(2.0, 0.0) }) { mut v => v.text("label", label.upper(), name) }
+        }
+    }
+}
+
+/// A knob's dial: drag up and down to turn it, click to step it.
+priv fn knob_dial(mut v: ui.View<Msg>, id: u64, ratio: f32, lit: bool, ink: ui.Color, size: f32) {
+    v.stack("dial", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        v.canvas("paint", ui.Size { w: size, h: size }) { mut c, _ => paint_knob(ratio, lit, ink, mut c) }
+        let grab = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.button_box("grab", "", .Fill, .Fill, grab, Msg.KnobStep { id })
+        v.on_drag { ev =>
+            match ev.kind {
+                .Start => .Some(Msg.Knob { id, dy: 0.0, phase: 0 })
+                .Move => .Some(Msg.Knob { id, dy: ev.dy, phase: 1 })
+                _ => .Some(Msg.Knob { id, dy: ev.dy, phase: 2 })
+            }
+        }
+    }
+}
+
+/// A knob's value. It is the data, and it can be typed: click it, type, press Return.
+priv fn knob_field(mut v: ui.View<Msg>, edit: KnobEdit, id: u64, shown: str, lit: bool, w: f32, align: ui.TextAlign) {
+    let editing = edit.id == id
+    let fst = v.style(ui.Style {
+        bg: .Some(if editing { c_bg() } else { ui.Color.clear() })
+        hover_bg: .Some(c_raised())
+        border_w: 1.0
+        border: .Some(if editing { c_line_strong() } else { ui.Color.clear() })
+        radius: 5.0
+        corners: .Rounded
+        color: .Some(if lit || editing { c_text() } else { c_muted() })
+        caret_ink: .Some(c_blood())
+        font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+        text_align: .Some(align)
+        pad: ui.Insets.xy(2.0, 0.0)
+    })
+    v.row("val", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 } }) { mut v =>
+        v.on_key(.Enter, ui.Mods {}, Msg.CommitKnob)
+        v.on_key(.Escape, ui.Mods {}, Msg.CancelKnob)
+        let f = if editing { edit.field.clone() } else { ui.TextField { value: shown.clone() } }
+        v.text_field("value", shown, f, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: fst }) { move change => Msg.KnobField { id, change: FieldEdit { change: move change } } }
     }
 }
 

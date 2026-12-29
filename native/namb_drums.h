@@ -672,6 +672,8 @@ struct Machine
   std::atomic<float> loose{2.5f};
   std::atomic<int> steps{16};
   std::atomic<bool> fill_req{false};
+  // A new groove was picked while playing: start it from the top of bar 1 at once.
+  std::atomic<bool> restart_req{false};
   std::atomic<int> audition{-1};    // lane * 128 + velocity, played once
   std::atomic<int> pos_meter{-1};   // step + 32 in the fill + 64 if a fill waits + 128 in bar 2; -1 stopped
   std::atomic<double> tempo_meter{0};
@@ -899,6 +901,13 @@ struct Machine
     tempo_meter.store(bpm, std::memory_order_relaxed);
     const int spb = steps.load(std::memory_order_relaxed) == 12 ? 12 : 16;
     const double sb = 4.0 / spb;
+    // Restarting only when the drums keep their own time: under a DAW they follow its transport.
+    if (restart_req.exchange(false) && want && was_playing && host_state < 0)
+    {
+      beat = 0;
+      have_last = false;
+      fill_bar = LLONG_MIN;
+    }
     if (want && !was_playing)
     {
       if (host_state < 0)

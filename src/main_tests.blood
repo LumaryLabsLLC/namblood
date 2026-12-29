@@ -7,7 +7,10 @@ test "block info lines become fields" {
     assert b.title == "1968 Plexi"
     assert b.loudness == "-20.0"
     assert block_label(b) == "1968 Plexi"
-    assert block_detail(b) == "Marshall 1959SLP  ·  WaveNet  ·  captured by Someone  ·  Plexi Crunch"
+    assert block_detail(b) == "Marshall 1959SLP  ·  by Someone"
+    // Gear the name already says is left out, and a model that repeats the make says it once.
+    assert block_detail(BlockView { title: "Marshall Silver Jubilee 2555 - Drive", gear_make: "Marshall", gear_model: "Marshall SIlver Jubilee 2555", architecture: "SlimmableContainer", modeled_by: "amalgamaudio", name: "MRSH SJUB LD" }) == "by amalgamaudio"
+    assert block_detail(BlockView { title: "Crunch", gear_make: "Marshall", gear_model: "Marshall JCM800" }) == "Marshall JCM800"
     assert parse_block_info("name=a=b\n").name == "a=b"
 }
 
@@ -828,18 +831,18 @@ test "the EQ curve matches the engine's filters" {
     let flat = eq_defaults()
     assert std.f64.abs(eq_db_at(flat, 1000.0)) < 0.001
     let e = eq_defaults()
-    e[4 * 4 + EQ_DB] = 12.0
+    e[eq_ix(4, EQ_DB)] = 12.0
     // The engine measured +11.7 dB through a 800 Hz bell at +12 (the sine's RMS over a block).
     assert std.f64.abs(eq_db_at(e, 800.0) - 12.0) < 0.05
     assert std.f64.abs(eq_db_at(e, 100.0)) < 0.5
     // A high cut at 2 kHz takes 8 kHz down by about 24 dB, and leaves 300 Hz alone.
     let c = eq_defaults()
-    c[9 * 4 + EQ_ON] = 1.0
-    c[9 * 4 + EQ_HZ] = 2000.0
+    c[eq_ix(9, EQ_ON)] = 1.0
+    c[eq_ix(9, EQ_HZ)] = 2000.0
     assert eq_db_at(c, 8000.0) < -22.0
     assert std.f64.abs(eq_db_at(c, 300.0)) < 0.2
     // A band switched off does nothing, and a cut ignores its gain.
-    e[4 * 4 + EQ_ON] = 0.0
+    e[eq_ix(4, EQ_ON)] = 0.0
     assert std.f64.abs(eq_db_at(e, 800.0)) < 0.001
     assert eq_curve(flat, 50).len() == 50
 }
@@ -861,15 +864,15 @@ test "the EQ graph's scales round-trip" {
 
 test "switching to parametric starts from the three knobs' sound" {
     let e = eq_from_simple(7.0, 5.0, 2.0)
-    assert e[1 * 4 + EQ_DB] == 8.0
-    assert e[3 * 4 + EQ_DB] == 0.0
-    assert e[8 * 4 + EQ_DB] == -6.0
+    assert e[eq_ix(1, EQ_DB)] == 8.0
+    assert e[eq_ix(3, EQ_DB)] == 0.0
+    assert e[eq_ix(8, EQ_DB)] == -6.0
     assert eq_is_default(eq_defaults())
     assert !eq_is_default(e)
     // The EQ knobs: a log frequency, gain in dB, and Q.
-    let hz = K_EQ + 4 * 4 + EQ_HZ
+    let hz = K_EQ + eq_ix(4, EQ_HZ)
     assert is_freq(hz)
-    assert knob_range(K_EQ + 4 * 4 + EQ_DB).max == EQ_DB_MAX
+    assert knob_range(K_EQ + eq_ix(4, EQ_DB)).max == EQ_DB_MAX
     assert parse_knob(hz, "2.5k") == .Some(2500.0)
 }
 
@@ -880,7 +883,7 @@ test "dragging a point in the EQ editor moves its band" {
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     // Band 5 (800 Hz, 0 dB): drag it right and up.
     let x0: f32 = 682.0
-    let y0: f32 = 356.0
+    let y0: f32 = 333.0
     let path: Vec<ui.Input> = [ui.Input.Move { x: x0, y: y0 }, ui.Input.Down { x: x0, y: y0 }, ui.Input.Move { x: x0 + 10.0, y: y0 - 15.0 }, ui.Input.Move { x: x0 + 40.0, y: y0 - 60.0 }, ui.Input.Up { x: x0 + 40.0, y: y0 - 60.0 }]
     for ev in path {
         w.input_with(mut s, ev, draw) { mut a, move m, move c =>
@@ -892,8 +895,8 @@ test "dragging a point in the EQ editor moves its band" {
                         a.eq_grab_db = eq_get(a.eq.clone(), band, EQ_DB)
                     } else {
                         let (hz, db) = eq_dragged(a.eq_grab_hz, a.eq_grab_db, dx, dy, w, h)
-                        a.eq[band * 4 + EQ_HZ] = hz
-                        a.eq[band * 4 + EQ_DB] = db
+                        a.eq[eq_ix(band, EQ_HZ)] = hz
+                        a.eq[eq_ix(band, EQ_DB)] = db
                     }
                 }
                 _ => {}
@@ -916,7 +919,7 @@ test "EQ presets: the built-in ones are sound, and yours read back" {
     assert ps.len() == 12
     assert ps[0].name == "Flat" && eq_is_default(ps[0].values.clone())
     for p in ps {
-        assert p.values.len() == EQ_BANDS * 4
+        assert p.values.len() == EQ_BANDS * EQ_FIELDS
         for b in 0..EQ_BANDS {
             let hz = eq_get(p.values.clone(), b, EQ_HZ)
             assert hz >= 20.0 && hz <= 20000.0
@@ -932,4 +935,82 @@ test "EQ presets: the built-in ones are sound, and yours read back" {
     assert mine[0].name == "Twin clean" && mine[0].user
     assert eq_same(mine[0].values.clone(), mix)
     assert !eq_same(mix, eq_defaults())
+}
+
+test "the EQ takes up to twenty bands of any type" {
+    let e = eq_defaults()
+    assert eq_bands_used(e).len() == 10
+    assert eq_kind(e, 0) == EQ_LOW_CUT && eq_kind(e, 4) == EQ_BELL && eq_kind(e, 9) == EQ_HIGH_CUT
+    // Add bells until it is full.
+    for i in 0..10 {
+        let got = eq_add_band(mut e, 500.0 + i.to_f32() * 100.0, 3.0)
+        assert got == .Some(10 + i)
+    }
+    assert eq_bands_used(e).len() == EQ_BANDS
+    assert eq_add_band(mut e, 1000.0, 0.0) == .None
+    // A new band sounds: a +3 dB bell at 500 Hz.
+    assert eq_db_at(e, 500.0) > 2.5
+    // Removing band 3 moves the rest up and frees the last slot.
+    let hz4 = eq_get(e, 3, EQ_HZ)
+    let r = eq_remove_band(e, 2)
+    assert eq_bands_used(r).len() == EQ_BANDS - 1
+    assert eq_get(r, 2, EQ_HZ) == hz4
+    assert !eq_used(r, EQ_BANDS - 1)
+    assert eq_band_number(r, 5) == 6
+    // A notch takes out its frequency and leaves the rest; it has no gain to set.
+    let n = eq_defaults()
+    n[eq_ix(4, EQ_TYPE)] = EQ_NOTCH.to_f32()
+    n[eq_ix(4, EQ_Q)] = 8.0
+    assert eq_db_at(n, 800.0) < -30.0
+    assert std.f64.abs(eq_db_at(n, 400.0)) < 0.5
+    assert !eq_has_gain(n, 4)
+    // Unused slots don't count when comparing.
+    let a = eq_defaults()
+    a[eq_ix(15, EQ_HZ)] = 333.0
+    assert eq_same(a, eq_defaults())
+    // A new band with no place given goes in the widest gap.
+    let hz = eq_roomiest_hz(eq_defaults())
+    assert hz > 40.0 && hz < 12000.0
+}
+
+test "EQ presets saved before bands had types still load" {
+    let old: Vec<f32> = []
+    for b in 0..10 {
+        old.push(1.0)
+        old.push(100.0 * (b + 1).to_f32())
+        old.push(1.0)
+        old.push(1.0)
+    }
+    let full = eq_from_saved(old)
+    assert full.len() == EQ_BANDS * EQ_FIELDS
+    assert eq_get(full, 3, EQ_HZ) == 400.0
+    assert eq_kind(full, 0) == EQ_LOW_CUT && eq_kind(full, 8) == EQ_HIGH_SHELF
+    assert eq_bands_used(full).len() == 10
+    let text = "Old one\t${old.len()}\n"
+    assert parse_eq_presets(text).len() == 0
+}
+
+test "the drum playhead follows the beat whichever part plays" {
+    let d = Drums {}
+    d.part = PART_BAR1
+    d.pos = -1
+    assert drum_step_playing(d) is .None
+    // Bar 2, step 6, while bar 1 is on screen: the step still lights, and bar 2 is the one playing.
+    d.pos = 128 + 6
+    assert drum_step_playing(d) == .Some(6)
+    assert drum_part_playing(d) == .Some(PART_BAR2)
+    // The fill, step 11.
+    d.pos = 32 + 11
+    assert drum_step_playing(d) == .Some(11)
+    assert drum_part_playing(d) == .Some(PART_FILL)
+}
+
+test "a block knows its TONE3000 tone and who uploaded it" {
+    let b = parse_block_info("kind=nam\nname=JTM\ntitle=Marshall JTM-100\ntone_id=4242\ncreator=amalgamaudio\nmodeled_by=Amalgam Audio\n")
+    assert b.tone_id == 4242
+    assert b.creator == "amalgamaudio"
+    // The username wins over the capture's own credit, which is the fallback.
+    assert block_creator(b) == "amalgamaudio"
+    assert block_creator(BlockView { modeled_by: " someone " }) == "someone"
+    assert block_creator(BlockView {}) == ""
 }

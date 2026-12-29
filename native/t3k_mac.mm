@@ -628,11 +628,24 @@ std::string trim(const std::string& in)
 //  - Hot with text, and New: the catalog search, /tones/search (best match or newest).
 //  - Liked, Saved, Mine: the user's own stream, filtered by title text and gear.
 std::string list_path(int which, int page, const std::string& query, const std::string& gear,
-                      const std::string& tags)
+                      const std::string& tags, const std::string& creator)
 {
   static const char* own[] = {"", "", "/tones/favorited", "/tones/downloaded", "/tones/created"};
   if (which < 0 || which > 4)
     throw Fail("unknown list");
+  // One creator's tones: the search with its `creators` filter, newest first on "New".
+  if (!creator.empty())
+  {
+    std::string qs = "?page=" + std::to_string(std::max(1, page)) + "&page_size=25&creators=" + url_encode(creator);
+    if (!query.empty())
+      qs += "&query=" + url_encode(query);
+    if (!tags.empty())
+      qs += "&tags=" + url_encode(tags);
+    if (!gear.empty())
+      qs += "&gears=" + url_encode(gear);
+    qs += which == T3K_LIST_LATEST ? "&sort=newest" : "&sort=trending";
+    return "/tones/search" + qs;
+  }
   // A tag (the instrument) needs the search, which can also sort by trending.
   if (which == T3K_LIST_TRENDING && query.empty() && tags.empty())
     return gear.empty() ? "/tones/trending" : "/tones/trending?gear=" + url_encode(gear);
@@ -653,10 +666,10 @@ std::string list_path(int which, int page, const std::string& query, const std::
 }
 
 std::string list_tones(int which, int page, const std::string& raw_query, const std::string& gear,
-                       const std::string& tags)
+                       const std::string& tags, const std::string& creator)
 {
   const std::string query = trim(raw_query);
-  const std::string path = list_path(which, page, query, gear, tags);
+  const std::string path = list_path(which, page, query, gear, tags, creator);
   bool signed_in;
   {
     std::lock_guard<std::mutex> lock(st().mu);
@@ -1074,14 +1087,16 @@ int64_t t3k_app_icon(uint8_t* buf, size_t cap)
 
 int32_t t3k_begin_list(int32_t list, int32_t page)
 {
-  return start([list, page]() { return list_tones(list, page, "", "", ""); });
+  return start([list, page]() { return list_tones(list, page, "", "", "", ""); });
 }
 
 int32_t t3k_begin_search(int32_t list, int32_t page, const uint8_t* query, size_t query_len, const uint8_t* gear,
-                         size_t gear_len, const uint8_t* tags, size_t tags_len)
+                         size_t gear_len, const uint8_t* tags, size_t tags_len, const uint8_t* creator,
+                         size_t creator_len)
 {
-  std::string q = str(query, query_len), g = str(gear, gear_len), t = str(tags, tags_len);
-  return start([list, page, q, g, t]() { return list_tones(list, page, q, g, t); });
+  std::string q = str(query, query_len), g = str(gear, gear_len), t = str(tags, tags_len),
+              c = trim(str(creator, creator_len));
+  return start([list, page, q, g, t, c]() { return list_tones(list, page, q, g, t, c); });
 }
 
 int32_t t3k_begin_tone(int64_t tone_id)

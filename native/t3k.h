@@ -57,8 +57,11 @@ int32_t t3k_begin_list(int32_t list, int32_t page);
 // One page of a list, narrowed by search text and a gear type ("amp-cab", "amp", "cab", "pedal",
 // "outboard", "space", "experimental") and by tags ("bass"); any may be empty. Hot with no text
 // or tags is public; search text, tags and every other list need a session.
+// `creator`, when given, narrows any list to the tones of that TONE3000 username (the search's
+// `creators` filter; it needs a session).
 int32_t t3k_begin_search(int32_t list, int32_t page, const uint8_t* query, size_t query_len, const uint8_t* gear,
-                         size_t gear_len, const uint8_t* tags, size_t tags_len);
+                         size_t gear_len, const uint8_t* tags, size_t tags_len, const uint8_t* creator,
+                         size_t creator_len);
 int32_t t3k_begin_tone(int64_t tone_id);  // T + M lines for one tone
 // Downloads model_url into ~/Music/NAM Blood/TONE3000/<folder>/<name>.<ext>.
 int32_t t3k_begin_download(const uint8_t* url, size_t url_len, const uint8_t* folder, size_t folder_len,

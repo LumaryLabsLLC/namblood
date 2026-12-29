@@ -42,6 +42,7 @@ pub extern service Namb {
     fn preset_name(mut buf: [u8]) -> u64 = "namb_preset_name"
     fn presets(mut buf: [u8]) -> u64 = "namb_presets"
     fn block_image(index: i32, url: [u8]) = "namb_block_image"
+    fn block_source(index: i32, tone_id: i64, creator: [u8]) = "namb_block_source"
     fn presets_dir(mut buf: [u8]) -> u64 = "namb_presets_dir"
     fn get_param(id: i32) -> f64 = "namb_get_param"
     fn load_di(path: [u8]) -> i32 = "namb_load_di"

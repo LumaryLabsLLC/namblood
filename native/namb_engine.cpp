@@ -130,6 +130,16 @@ struct Biquad
     a1 = -2 * cw / a0;
     a2 = (1 - alpha) / a0;
   }
+  void set_notch(double fs, double f0, double q)
+  {
+    const double w = 2.0 * M_PI * f0 / fs;
+    const double cw = std::cos(w), alpha = std::sin(w) / (2.0 * q), a0 = 1 + alpha;
+    b0 = 1 / a0;
+    b1 = -2 * cw / a0;
+    b2 = 1 / a0;
+    a1 = -2 * cw / a0;
+    a2 = (1 - alpha) / a0;
+  }
   inline double tick(double x)
   {
     const double y = b0 * x + z1;
@@ -169,28 +179,23 @@ struct ToneStack
   }
 };
 
-// The parametric EQ: ten bands in a fixed order (see NAMB_EQ_BANDS). A band at 0 dB, or one
-// switched off, costs nothing.
-enum EqKind
-{
-  EqLowCut,
-  EqLowShelf,
-  EqBell,
-  EqHighShelf,
-  EqHighCut
-};
-constexpr EqKind kEqKind[NAMB_EQ_BANDS] = {EqLowCut, EqLowShelf, EqBell, EqBell, EqBell, EqBell, EqBell, EqBell, EqHighShelf, EqHighCut};
-// Each band's starting point: on, Hz, dB, Q.
-constexpr double kEqDefault[NAMB_EQ_BANDS][4] = {
-  {0, 40, 0, 0.71},  {1, 80, 0, 0.71},   {1, 200, 0, 1.0},    {1, 400, 0, 1.0},     {1, 800, 0, 1.0},
-  {1, 1600, 0, 1.0}, {1, 3200, 0, 1.0},  {1, 6400, 0, 1.0},   {1, 10000, 0, 0.71},  {0, 16000, 0, 0.71},
+// The parametric EQ: up to NAMB_EQ_BANDS bands, each of any type. A band at 0 dB, one switched
+// off, or an unused slot costs nothing.
+// Each slot's starting point: on, Hz, dB, Q, type.
+constexpr double kEqDefault[NAMB_EQ_BANDS][NAMB_EQ_FIELDS] = {
+  {0, 40, 0, 0.71, NAMB_EQ_T_LOW_CUT},   {1, 80, 0, 0.71, NAMB_EQ_T_LOW_SHELF},  {1, 200, 0, 1.0, NAMB_EQ_T_BELL},
+  {1, 400, 0, 1.0, NAMB_EQ_T_BELL},      {1, 800, 0, 1.0, NAMB_EQ_T_BELL},       {1, 1600, 0, 1.0, NAMB_EQ_T_BELL},
+  {1, 3200, 0, 1.0, NAMB_EQ_T_BELL},     {1, 6400, 0, 1.0, NAMB_EQ_T_BELL},      {1, 10000, 0, 0.71, NAMB_EQ_T_HIGH_SHELF},
+  {0, 16000, 0, 0.71, NAMB_EQ_T_HIGH_CUT}, {1, 1000, 0, 1.0, 0}, {1, 1000, 0, 1.0, 0}, {1, 1000, 0, 1.0, 0},
+  {1, 1000, 0, 1.0, 0}, {1, 1000, 0, 1.0, 0}, {1, 1000, 0, 1.0, 0}, {1, 1000, 0, 1.0, 0}, {1, 1000, 0, 1.0, 0},
+  {1, 1000, 0, 1.0, 0}, {1, 1000, 0, 1.0, 0},
 };
 
 struct ParamEq
 {
   Biquad f[NAMB_EQ_BANDS];
   bool active[NAMB_EQ_BANDS] = {};
-  double last[NAMB_EQ_BANDS][4];
+  double last[NAMB_EQ_BANDS][NAMB_EQ_FIELDS];
 
   ParamEq()
   {
@@ -199,34 +204,36 @@ struct ParamEq
         x = -1e9;
   }
 
-  // `v` holds the bands' parameters, four per band.
+  // `v` holds the bands' parameters, NAMB_EQ_FIELDS per band.
   void update(double fs, const double* v)
   {
     for (int b = 0; b < NAMB_EQ_BANDS; ++b)
     {
-      const double* p = v + b * 4;
+      const double* p = v + b * NAMB_EQ_FIELDS;
       const bool on = p[NAMB_EQ_ON] > 0.5;
       const double hz = std::clamp(p[NAMB_EQ_HZ], 20.0, std::min(20000.0, fs * 0.45));
       const double db = std::clamp(p[NAMB_EQ_DB], -18.0, 18.0);
       const double q = std::clamp(p[NAMB_EQ_Q], 0.1, 18.0);
-      const EqKind k = kEqKind[b];
-      const bool cut = k == EqLowCut || k == EqHighCut;
-      const bool want = on && (cut || std::fabs(db) > 0.01);
+      const int k = int(std::lround(p[NAMB_EQ_TYPE]));
+      const bool gainless = k == NAMB_EQ_T_LOW_CUT || k == NAMB_EQ_T_HIGH_CUT || k == NAMB_EQ_T_NOTCH;
+      const bool want = on && k > NAMB_EQ_T_NONE && k <= NAMB_EQ_T_NOTCH && (gainless || std::fabs(db) > 0.01);
       double* l = last[b];
-      if (want && (l[0] != (on ? 1 : 0) || l[1] != hz || l[2] != db || l[3] != q))
+      if (want && (l[0] != (on ? 1 : 0) || l[1] != hz || l[2] != db || l[3] != q || l[4] != k))
       {
         switch (k)
         {
-          case EqLowCut: f[b].set_highpass(fs, hz, q); break;
-          case EqLowShelf: f[b].set_low_shelf(fs, hz, db, std::min(q, 2.0)); break;
-          case EqBell: f[b].set_peak(fs, hz, db, q); break;
-          case EqHighShelf: f[b].set_high_shelf(fs, hz, db, std::min(q, 2.0)); break;
-          case EqHighCut: f[b].set_lowpass(fs, hz, q); break;
+          case NAMB_EQ_T_LOW_CUT: f[b].set_highpass(fs, hz, q); break;
+          case NAMB_EQ_T_LOW_SHELF: f[b].set_low_shelf(fs, hz, db, std::min(q, 2.0)); break;
+          case NAMB_EQ_T_HIGH_SHELF: f[b].set_high_shelf(fs, hz, db, std::min(q, 2.0)); break;
+          case NAMB_EQ_T_HIGH_CUT: f[b].set_lowpass(fs, hz, q); break;
+          case NAMB_EQ_T_NOTCH: f[b].set_notch(fs, hz, q); break;
+          default: f[b].set_peak(fs, hz, db, q); break;
         }
         l[0] = on ? 1 : 0;
         l[1] = hz;
         l[2] = db;
         l[3] = q;
+        l[4] = k;
       }
       if (want && !active[b])
         f[b].reset();
@@ -361,6 +368,8 @@ struct Block
   std::shared_ptr<nam::DSP> dsp;
   std::string file, name, title, gear;
   std::string image; // the TONE3000 tone's photo (https URL), when known
+  long long tone_id = 0; // the TONE3000 tone it came from, when known
+  std::string creator;   // that tone's uploader (a TONE3000 username)
   std::string meta;  // "key=value\n" lines from the file
   bool has_loudness = false;
   double loudness_db = 0.0;
@@ -643,7 +652,7 @@ struct Engine
     params[NAMB_P_GATE_DB] = -100.0;
     params[NAMB_P_TONE_ON] = 1.0;
     for (int b = 0; b < NAMB_EQ_BANDS; ++b)
-      for (int f = 0; f < 4; ++f)
+      for (int f = 0; f < NAMB_EQ_FIELDS; ++f)
         params[NAMB_EQ_PARAM(b, f)] = kEqDefault[b][f];
     params[NAMB_P_DRUM_LEVEL] = 0.0;
     params[NAMB_P_TUNER_MUTE] = 1.0;
@@ -1050,8 +1059,8 @@ struct Engine
     // EQ (a second set of filters runs the right side of a stereo IR).
     if (tone_on && p(NAMB_P_EQ_MODE) > 0.5)
     {
-      double v[NAMB_EQ_BANDS * 4];
-      for (int i = 0; i < NAMB_EQ_BANDS * 4; ++i)
+      double v[NAMB_EQ_BANDS * NAMB_EQ_FIELDS];
+      for (int i = 0; i < NAMB_EQ_BANDS * NAMB_EQ_FIELDS; ++i)
         v[i] = p(NAMB_P_EQ_BAND + i);
       peq.update(fs, v);
       double* first = stereo ? buf_l.data() : cur;
@@ -1671,6 +1680,10 @@ std::string block_info(const Block& b)
   s += std::string("live=") + (b.live ? "1" : "0") + "\n";
   if (!b.image.empty())
     s += "image=" + clean(b.image) + "\n";
+  if (b.tone_id > 0)
+    s += "tone_id=" + std::to_string(b.tone_id) + "\n";
+  if (!b.creator.empty())
+    s += "creator=" + clean(b.creator) + "\n";
   if (b.kind == Block::Ir)
     s += std::string("long=") + (b.ir_long ? "1" : "0") + "\n";
   return s + b.meta;
@@ -1849,7 +1862,8 @@ std::string safe_name(std::string s)
 
 struct PresetBlock
 {
-  std::string file, title, gear, image;
+  std::string file, title, gear, image, creator;
+  long long tone_id = 0;
   int row = -1, col = -1; // grid slot; -1 places it after the previous block
   double enabled = 1, in_db = 0, out_db = 0, mix = 1, normalize = 1;
   std::vector<std::pair<int, double>> voice; // voicing settings, from a NAM Blood preset
@@ -1930,6 +1944,10 @@ Preset parse_t3k_preset(const std::string& path)
         pb.gear = json_str(j, "gear");
         if (j.contains("images") && j["images"].is_array() && !j["images"].empty() && j["images"][0].is_string())
           pb.image = j["images"][0].get<std::string>();
+        if (j.contains("id") && j["id"].is_number_integer())
+          pb.tone_id = j["id"].get<long long>();
+        if (j.contains("user") && j["user"].is_object())
+          pb.creator = json_str(j["user"], "username");
       }
       catch (...)
       {
@@ -2011,9 +2029,9 @@ const std::vector<PresetParam>& preset_params()
       {"bass", NAMB_P_BASS, NAN},         {"mid", NAMB_P_MID, NAN},             {"treble", NAMB_P_TREBLE, NAN},
       {"tone_on", NAMB_P_TONE_ON, NAN},   {"bypass", NAMB_P_BYPASS, NAN},       {"eq_mode", NAMB_P_EQ_MODE, 0.0},
     };
-    const char* fields[4] = {"on", "hz", "db", "q"};
+    const char* fields[NAMB_EQ_FIELDS] = {"on", "hz", "db", "q", "type"};
     for (int b = 0; b < NAMB_EQ_BANDS; ++b)
-      for (int f = 0; f < 4; ++f)
+      for (int f = 0; f < NAMB_EQ_FIELDS; ++f)
         v.push_back({"eq" + std::to_string(b + 1) + "_" + fields[f], NAMB_EQ_PARAM(b, f), kEqDefault[b][f]});
     return v;
   }();
@@ -2078,6 +2096,8 @@ Preset parse_json_text(const std::string& text, const std::string& fallback_name
       pb.file = jb.value("file", "");
       pb.title = jb.value("title", "");
       pb.image = jb.value("image", "");
+      pb.tone_id = jb.value("tone_id", 0LL);
+      pb.creator = jb.value("creator", "");
       pb.gear = jb.value("gear", "");
       pb.enabled = jb.value("enabled", 1.0);
       pb.in_db = jb.value("input_db", 0.0);
@@ -2352,6 +2372,15 @@ void namb_block_image(int32_t index, const uint8_t* url, size_t url_len)
   g->blocks[size_t(index)]->image = u.rfind("https://", 0) == 0 ? u : "";
 }
 
+void namb_block_source(int32_t index, int64_t tone_id, const uint8_t* creator, size_t creator_len)
+{
+  if (!g || index < 0 || size_t(index) >= g->blocks.size())
+    return;
+  Block& b = *g->blocks[size_t(index)];
+  b.tone_id = tone_id > 0 ? tone_id : 0;
+  b.creator = to_string(creator, creator_len);
+}
+
 uint64_t namb_block_info(int32_t index, uint8_t* buf, size_t cap)
 {
   if (!g || index < 0 || size_t(index) >= g->blocks.size())
@@ -2408,6 +2437,10 @@ std::string state_json(const std::string& name, bool rig_only)
       jb["gear"] = b->gear;
       if (!b->image.empty())
         jb["image"] = b->image;
+      if (b->tone_id > 0)
+        jb["tone_id"] = b->tone_id;
+      if (!b->creator.empty())
+        jb["creator"] = b->creator;
       for (const auto& kp : kBlockParams)
         jb[kp.key] = b->p(kp.id);
       jb["row"] = b->row;
@@ -2491,6 +2524,8 @@ void apply_preset(const Preset& pr_in, bool keep_drums)
       }
       b->title = pb.title;
       b->image = pb.image.rfind("https://", 0) == 0 ? pb.image : "";
+      b->tone_id = pb.tone_id;
+      b->creator = pb.creator;
       b->gear = pb.gear;
       set_ir_length(*b);
       b->params[NAMB_B_ENABLED] = pb.enabled;
@@ -3030,7 +3065,7 @@ uint64_t namb_eq_presets(uint8_t* buf, size_t cap)
   std::string out;
   for (const auto& p : eq_presets_read())
   {
-    if (!p.is_object() || !p.contains("values") || !p["values"].is_array() || p["values"].size() != NAMB_EQ_BANDS * 4)
+    if (!p.is_object() || !p.contains("values") || !p["values"].is_array() || (p["values"].size() != NAMB_EQ_BANDS * NAMB_EQ_FIELDS && p["values"].size() != 10 * 4))
       continue;
     std::string name = p.value("name", "");
     name.erase(std::remove_if(name.begin(), name.end(), [](char c) { return c == '\t' || c == '\n' || c == '\r'; }), name.end());
@@ -3056,9 +3091,9 @@ int32_t namb_eq_preset_save(const uint8_t* name, size_t name_len, const uint8_t*
   std::string item;
   while (std::getline(ss, item, ','))
     v.push_back(std::atof(item.c_str()));
-  if (n.empty() || v.size() != NAMB_EQ_BANDS * 4)
+  if (n.empty() || v.size() != NAMB_EQ_BANDS * NAMB_EQ_FIELDS)
   {
-    set_error("That EQ preset needs a name and all ten bands.");
+    set_error("That EQ preset needs a name and all its bands.");
     return -1;
   }
   nlohmann::json list = nlohmann::json::array();
@@ -3707,6 +3742,7 @@ int32_t namb_drum_groove_load(int32_t index)
     return -1;
   const auto& gr = gl[size_t(index)];
   g->drums.load(gr);
+  g->drums.restart_req.store(true);
   g->drums.edited = false;
   g->drums.dirty = true;
   g->params[NAMB_P_DRUM_TEMPO] = gr.tempo;

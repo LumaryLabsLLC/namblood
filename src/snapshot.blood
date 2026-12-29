@@ -62,7 +62,7 @@ pub fn main() -> u8 {
         if mode == "split" { s.io = namblood.IO_MARK; s.sel = .None; s.route.split_type = [1.0, 0.0] }
         if mode == "join" { s.io = namblood.IO_MARK + 1; s.sel = .None }
         if mode == "picker" { s.picker = true; s.sel = .None; s.slot = .Some(namblood.Slot { row: 0, col: 3 }); s.lib.query_draft = "marshall"; s.lib.signed_in = true }
-        if mode == "drums" { s.drums.open = true }
+        if mode == "drums" || mode == "drumzoom" { s.drums.open = true }
         if mode == "in" { s.io = namblood.IO_IN; s.sel = .None }
         if mode == "out" { s.io = namblood.IO_OUT; s.sel = .None }
         if mode == "four" { s.rows = 4; s.sel = .None }
@@ -81,17 +81,22 @@ pub fn main() -> u8 {
             let e = namblood.eq_defaults()
             e[0] = 1.0
             e[1] = 70.0
-            e[1 * 4 + 1] = 110.0
-            e[1 * 4 + 2] = 3.5
-            e[3 * 4 + 1] = 500.0
-            e[3 * 4 + 2] = -4.5
-            e[3 * 4 + 3] = 1.4
-            e[6 * 4 + 1] = 2600.0
-            e[6 * 4 + 2] = 5.0
-            e[6 * 4 + 3] = 2.0
-            e[8 * 4 + 2] = -3.0
-            e[9 * 4] = 1.0
-            e[9 * 4 + 1] = 9000.0
+            e[namblood.eq_ix(1, 1)] = 110.0
+            e[namblood.eq_ix(1, 2)] = 3.5
+            e[namblood.eq_ix(3, 1)] = 500.0
+            e[namblood.eq_ix(3, 2)] = -4.5
+            e[namblood.eq_ix(3, 3)] = 1.4
+            e[namblood.eq_ix(6, 1)] = 2600.0
+            e[namblood.eq_ix(6, 2)] = 5.0
+            e[namblood.eq_ix(6, 3)] = 2.0
+            e[namblood.eq_ix(8, 2)] = -3.0
+            e[namblood.eq_ix(9, 0)] = 1.0
+            e[namblood.eq_ix(9, 1)] = 9000.0
+            // Two more bands than the ten it starts with: a notch and a bell.
+            let _ = namblood.eq_add_band(mut e, 4500.0, 0.0)
+            e[namblood.eq_ix(10, 4)] = namblood.EQ_NOTCH.to_f32()
+            e[namblood.eq_ix(10, 3)] = 6.0
+            let _ = namblood.eq_add_band(mut e, 140.0, 2.5)
             s.eq = e
             s.eq_sel = 6
             s.eq_open = mode == "eqwin" || mode == "eqpresets"
@@ -147,7 +152,7 @@ pub fn main() -> u8 {
         if mode == "drumfill" { s.drums.open = true; s.drums.part = namblood.PART_FILL; s.drums.pos = 37; s.drums.naming = true; s.drums.name_draft = "Verse groove" }
         if mode == "drag" { s.drag = .Some(namblood.ChainDrag { from: 0, row: 0, col: 0, to_row: 2, to_col: 3, cell_w: 87.0, cell_h: 82.0 }) }
         // "zoom": an empty one-row chain at 125%, where pixel rounding shows.
-        let k: f32 = if mode == "zoom" { 1.25 } else { 1.0 }
+        let k: f32 = if mode == "zoom" || mode == "drumzoom" { 1.25 } else { 1.0 }
         if mode == "zoom" { s.chain = []; s.rows = 1; s.sel = .None }
         let sh = ui.Window.open(W * k, H * k, "NAM Blood", .Dark, ui.SurfaceMode.Standard { start_hidden: true })
         if !sh.is_open() { return 2u8 }
