@@ -1,12 +1,15 @@
 // t3k_plat_linux.cpp: the TONE3000 client's Linux side. HTTPS with libcurl, the session in the
 // Secret Service (GNOME Keyring, KWallet) through libsecret, or a private file when no keyring
-// runs, xdg-open for the browser, and libjpeg and libpng for photos.
+// runs, xdg-open for the browser, libjpeg and libpng for photos, and OpenSSL for the updater's
+// signature check.
 
 #include "t3k_plat.h"
 #include "namb_paths.h"
 
 #include <curl/curl.h>
 #include <libsecret/secret.h>
+#include <openssl/evp.h>
+#include <openssl/x509.h>
 #include <png.h>
 
 #include <csetjmp>
@@ -303,5 +306,22 @@ std::string app_icon_path()
     if (std::filesystem::exists(p, ec))
       return p.string();
   return "";
+}
+
+bool verify_p256(const unsigned char digest[32], const std::string& der_sig, const unsigned char* spki, size_t spki_len)
+{
+  const unsigned char* p = spki;
+  EVP_PKEY* key = d2i_PUBKEY(nullptr, &p, long(spki_len));
+  if (key == nullptr)
+    return false;
+  bool ok = false;
+  if (EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new(key, nullptr))
+  {
+    ok = EVP_PKEY_verify_init(ctx) == 1 &&
+         EVP_PKEY_verify(ctx, reinterpret_cast<const unsigned char*>(der_sig.data()), der_sig.size(), digest, 32) == 1;
+    EVP_PKEY_CTX_free(ctx);
+  }
+  EVP_PKEY_free(key);
+  return ok;
 }
 } // namespace t3k_plat

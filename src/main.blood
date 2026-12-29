@@ -306,8 +306,13 @@ pub struct App {
     /// The app icon, once uploaded to the window.
     pub icon: ui.ImageId = ui.ImageId.none()
     pub icon_tried: bool = false
+    /// The Lumary Labs wordmark in About, built into the program.
+    pub logo: ui.ImageId = ui.ImageId.none()
+    pub logo_tried: bool = false
     /// The settings page is showing in place of the rig.
     pub settings: bool = false
+    /// Which page of Settings is showing (ST_AUDIO ... ST_ABOUT).
+    pub settings_tab: u64 = 0
     /// The app's folders (see `T3k.folder`) and the photo cache size, read when settings open.
     pub folders: Vec<str> = []
     pub cache_bytes: i64 = 0
@@ -339,6 +344,9 @@ pub struct App {
     pub drums: Drums = Drums {}
     pub status: str = ""
     pub status_bad: bool = false
+    /// The updater: what the last check found, and whether it checks by itself.
+    pub upd: UpdateInfo = UpdateInfo {}
+    pub upd_auto: bool = true
 }
 
 @derive(Eq, Show)
@@ -462,6 +470,11 @@ pub enum Msg {
     KeyDraft { text: str }
     SaveKey
     OpenWeb { url: str }
+    // Updates
+    UpdateCheck
+    UpdateInstall
+    UpdateRestart
+    UpdateAuto { on: bool }
     // Drums
     DrumPlay
     DrumFill
@@ -501,6 +514,7 @@ pub enum Msg {
     DrumDelete
     // Settings
     ShowSettings { open: bool }
+    SettingsTab { tab: u64 }
     RevealFolder { which: u64 }
     ClearPhotoCache
 }
@@ -552,7 +566,8 @@ priv const ROW_PAD: f32 = 12.0
 priv const TRAFFIC_LIGHTS_W: f32 = 86.0
 pub const T3K_HOME: str = "https://www.tone3000.com"
 pub const T3K_API_DOCS: str = "https://www.tone3000.com/api"
-pub const APP_VERSION: str = "0.1.0"
+pub const APP_VERSION: str = "0.1.1"
+pub const LUMARY_URL: str = "https://lumarylabs.com"
 pub const SOURCE_URL: str = "https://github.com/LumaryLabsLLC/namblood"
 
 // ---------------------------------------------------------------------------
@@ -1144,6 +1159,7 @@ priv fn draw_topbar(s: App, mut v: ui.View<Msg>) {
             let info = "${fixed1(m.rate / 1000.0)} kHz  ·  ${m.block.to_u64()} frames  ·  DSP ${fixed1(m.cpu)}%"
             txt(mut v, "info", info, 12.0, ui.FACE_TABULAR_MONO, c_muted())
         }
+        if s.upd.state == UPDATE_AVAILABLE || s.upd.state == UPDATE_DOWNLOADING { update_chip(s, mut v) }
         account_chip(s, mut v)
         zoom_control(s, mut v)
         settings_button(s, mut v)
@@ -1757,7 +1773,7 @@ priv fn draw_in_editor(s: App, mut v: ui.View<Msg>) {
         v.space()
         v.col("m", ui.Box { w: .Hug, gap: 8.0, align: .End }) { mut v =>
             led_meter(mut v, "in", "IN", if s.running { s.meters.in_db } else { -100.0 }, 140.0)
-            if !s.linked { link(mut v, "dev", "Audio devices…", c_muted(), Msg.ShowSettings { open: true }) }
+            if !s.linked { link(mut v, "dev", "Audio devices…", c_muted(), Msg.SettingsTab { tab: ST_AUDIO }) }
         }
     }
 }
@@ -2085,6 +2101,22 @@ priv fn zoom_control(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// A new version in the top bar; it opens Settings, where it is installed.
+priv fn update_chip(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { corners: .Capsule, pad: ui.Insets.xy(10.0, 5.0), bg: .Some(c_blood_dim()), hover_bg: .Some(c_raised()) })
+    v.row("upd", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.SettingsTab { tab: ST_UPDATES })
+        if s.upd.state == UPDATE_DOWNLOADING {
+            ui.kit.spinner(mut v, "spin", 11.0, c_soft())
+            txt(mut v, "t", "Updating to ${s.upd.version}…", 12.0, ui.FACE_MEDIUM, c_text())
+        } else {
+            let dot = v.style(ui.Style { bg: .Some(c_blood()), corners: .Capsule })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+            txt(mut v, "t", "Update to ${s.upd.version}", 12.0, ui.FACE_MEDIUM, c_text())
+        }
+    }
+}
+
 /// TONE3000 in the top bar: who is signed in (opens Settings), or a way to sign in.
 priv fn account_chip(s: App, mut v: ui.View<Msg>) {
     if s.lib.job == Job.SignIn {
@@ -2096,13 +2128,13 @@ priv fn account_chip(s: App, mut v: ui.View<Msg>) {
     } else if s.lib.signed_in {
         let st = v.style(ui.Style { corners: .Capsule, pad: ui.Insets.xy(10.0, 5.0), hover_bg: .Some(c_raised()) })
         v.row("acct", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: st }) { mut v =>
-            v.on_click(Msg.ShowSettings { open: true })
+            v.on_click(Msg.SettingsTab { tab: ST_TONE3000 })
             let dot = v.style(ui.Style { bg: .Some(c_ok()), corners: .Capsule })
             v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
             txt(mut v, "t", if s.lib.user.is_empty() { "TONE3000" } else { "@${s.lib.user}" }, 12.0, ui.FACE_MEDIUM, c_soft())
         }
     } else {
-        link(mut v, "acct", "Sign in to TONE3000", c_soft(), if s.lib.key.is_empty() { Msg.ShowSettings { open: true } } else { Msg.SignIn })
+        link(mut v, "acct", "Sign in to TONE3000", c_soft(), if s.lib.key.is_empty() { Msg.SettingsTab { tab: ST_TONE3000 } } else { Msg.SignIn })
     }
 }
 
@@ -2275,8 +2307,17 @@ priv fn settings_button(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// The pages of Settings, in the order the sidebar lists them.
+pub const ST_AUDIO: u64 = 0
+pub const ST_INTERFACE: u64 = 1
+pub const ST_TONE3000: u64 = 2
+pub const ST_FOLDERS: u64 = 3
+pub const ST_UPDATES: u64 = 4
+pub const ST_ABOUT: u64 = 5
+
+/// One setting: its name and a line about it on the left, its control on the right.
 priv fn settings_row(mut v: ui.View<Msg>, key: str, label: str, detail: str, body: |mut ui.View<Msg>| -> ()) {
-    v.row(key, ui.Box { gap: 14.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+    v.row(key, ui.Box { gap: 16.0, align: .Center, min_h: 48.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
         v.col("l", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
             txt(mut v, "t", label, 13.0, ui.FACE_MEDIUM, c_text())
             if !detail.is_empty() { txt(mut v, "d", detail, 12.0, ui.FACE_REGULAR, c_muted()) }
@@ -2285,12 +2326,58 @@ priv fn settings_row(mut v: ui.View<Msg>, key: str, label: str, detail: str, bod
     }
 }
 
+/// The hairline between two rows of a card.
+priv fn settings_rule(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(c_line()) })
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: st })
+}
+
+/// The small heading over a card.
+priv fn settings_label(mut v: ui.View<Msg>, key: str, title: str) {
+    v.row(key, ui.Box { pad: ui.Insets { left: 2.0, top: 0.0, right: 2.0, bottom: 0.0 } }) { mut v => eyebrow(mut v, "t", title, c_muted()) }
+}
+
+/// A card of rows, under a small heading.
 priv fn settings_section(mut v: ui.View<Msg>, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
-    let st = v.style(panel(c_panel(), c_line(), 18.0))
-    v.col(key, ui.Box { gap: 12.0, style: st }) { mut v =>
-        eyebrow(mut v, "h", title, c_muted())
-        body(mut v)
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        if !title.is_empty() { settings_label(mut v, "h", title) }
+        settings_card(mut v, "card", body)
     }
+}
+
+priv fn settings_card(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(c_panel()), border_w: 1.0, border: .Some(c_line()), radius: 12.0, corners: .Rounded, pad: ui.Insets.xy(18.0, 4.0) })
+    v.col(key, ui.Box { style: st }) { mut v => body(mut v) }
+}
+
+/// A switch the size of the other controls in Settings: 36 x 20, lit when on.
+priv fn settings_switch(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg) {
+    let track = v.style(ui.Style {
+        bg: .Some(if on { c_blood() } else { c_line_strong() })
+        corners: .Capsule
+        pad: ui.Insets.xy(2.0, 2.0)
+        hover_bg: .Some(if on { c_blood().with_alpha(0.85) } else { c_faint() })
+        animate: true
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(on)
+        let thumb = v.style(ui.Style { bg: .Some(c_text()), corners: .Capsule })
+        v.rect("thumb", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: thumb })
+    }
+}
+
+/// Where this system keeps the TONE3000 key and session.
+priv fn secret_store() -> str {
+    if std.os.macos() { return "your Keychain" }
+    if std.os.windows() { return "Credential Manager" }
+    "your keyring"
+}
+
+priv fn file_manager() -> str {
+    if std.os.macos() { return "Finder" }
+    if std.os.windows() { return "Explorer" }
+    "Files"
 }
 
 priv fn folder_path(s: App, which: u64) -> str {
@@ -2305,77 +2392,277 @@ priv fn folder_path(s: App, which: u64) -> str {
     full
 }
 
-priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
-    v.scroll("settings", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.all(18.0) }) { mut v =>
-        v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            txt(mut v, "t", "Settings", 20.0, ui.FACE_BOLD, c_text())
-            v.space()
-            button(mut v, "done", "Done", .Secondary, Msg.ShowSettings { open: false })
+/// One page in the sidebar: an icon tile and a name; the page showing is lit.
+priv fn settings_nav(s: App, mut v: ui.View<Msg>, tab: u64, icon: str, label: str) {
+    let on = s.settings_tab == tab
+    let st = v.style(ui.Style {
+        bg: .Some(if on { c_raised() } else { ui.Color.clear() })
+        hover_bg: .Some(if on { c_raised() } else { c_panel() })
+        radius: 8.0
+        corners: .Rounded
+        pad: ui.Insets.xy(8.0, 0.0)
+        animate: true
+    })
+    v.row_ix(tab, ui.Box { h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.SettingsTab { tab })
+        v.describe_click_label(label)
+        let tile = v.style(ui.Style { bg: .Some(if on { c_blood() } else { c_raised() }), radius: 6.0, corners: .Rounded })
+        v.row("tile", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: tile }) { mut v =>
+            sf_icon(mut v, "i", icon, 22.0, 11.0, 6u8, .Color { color: if on { c_text() } else { c_soft() } })
         }
-        v.row("cols", ui.Box { gap: 14.0, align: .Start }) { mut v =>
-            v.col("a", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
-                if !s.linked { draw_io(s, mut v) }
-                if s.linked {
-                    settings_section(mut v, "audio", "Audio") { mut v =>
-                        settings_row(mut v, "power", "Audio", "From the plugin in ${if s.link_host.is_empty() { "your DAW" } else { s.link_host.clone() }}") { mut v => {} }
-                    }
-                }
-                settings_section(mut v, "ui", "Interface") { mut v =>
-                    settings_row(mut v, "zoom", "Size", "${shortcut("+")} and ${shortcut("−")} change it, ${shortcut("0")} resets") { mut v => dropdown(s, mut v, DD_ZOOM, 110.0) }
+        txt(mut v, "t", label, 13.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if on { c_text() } else { c_soft() })
+        if tab == ST_UPDATES && s.upd.state == UPDATE_AVAILABLE {
+            v.space()
+            let dot = v.style(ui.Style { bg: .Some(c_blood()), corners: .Capsule })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot })
+        }
+    }
+}
+
+priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
+    v.row("settings", ui.Box { h: .Fill }) { mut v =>
+        let side = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets { left: 12.0, top: 20.0, right: 12.0, bottom: 16.0 } })
+        v.col("side", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, gap: 2.0, style: side }) { mut v =>
+            v.row("title", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 14.0 } }) { mut v =>
+                txt(mut v, "t", "Settings", 20.0, ui.FACE_BOLD, c_text())
+            }
+            settings_nav(s, mut v, ST_AUDIO, "speaker.wave.2.fill", "Audio")
+            settings_nav(s, mut v, ST_INTERFACE, "textformat.size", "Interface")
+            settings_nav(s, mut v, ST_TONE3000, "person.crop.circle.fill", "TONE3000")
+            settings_nav(s, mut v, ST_FOLDERS, "folder.fill", "Folders")
+            settings_nav(s, mut v, ST_UPDATES, "arrow.down.circle.fill", "Updates")
+            settings_nav(s, mut v, ST_ABOUT, "info.circle.fill", "About")
+            v.space()
+            v.row("ver", ui.Box { pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                txt(mut v, "t", "NAM Blood ${APP_VERSION}", 11.0, ui.FACE_REGULAR, c_faint())
+            }
+        }
+        let edge = v.style(ui.Style { bg: .Some(c_line()) })
+        v.rect("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: edge })
+        v.scroll("pane", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 40.0, top: 26.0, right: 40.0, bottom: 40.0 } }) { mut v =>
+            // The page keeps to a readable width, in the middle of what is left of the window.
+            v.row("mid", ui.Box { justify: .Center }) { mut v =>
+                v.col("page", ui.Box { w: .Fill, max_w: 680.0, gap: 24.0 }) { mut v =>
+                    let t = s.settings_tab
+                    if t == ST_AUDIO { settings_audio(s, mut v) }
+                    else if t == ST_INTERFACE { settings_interface(s, mut v) }
+                    else if t == ST_TONE3000 { settings_tone3000(s, mut v) }
+                    else if t == ST_FOLDERS { settings_folders(s, mut v) }
+                    else if t == ST_UPDATES { settings_updates(s, mut v) }
+                    else { settings_about(s, mut v) }
                 }
             }
-            v.col("b", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
-                settings_section(mut v, "t3k", "TONE3000") { mut v =>
-                    let who = if !s.lib.signed_in { "Not signed in" } else if s.lib.user.is_empty() { "Signed in" } else { "Signed in as @${s.lib.user}" }
-                    settings_row(mut v, "account", "Account", who) { mut v =>
-                        if s.lib.job == Job.SignIn {
-                            link(mut v, "cancel", "Cancel", c_muted(), Msg.CancelJob)
-                        } else if s.lib.signed_in {
-                            button(mut v, "out", "Sign out", .Secondary, Msg.SignOut)
-                        } else {
-                            button(mut v, "in", "Sign in", .Primary, Msg.SignIn)
-                        }
-                    }
-                    let key_note = if s.lib.key.is_empty() { "Needed to sign in. Starts with t3k_pub_." } else { "${s.lib.key[0..std.num.min<u64>(12, s.lib.key.len())]}…  ·  stored in your Keychain" }
-                    settings_row(mut v, "key", "Publishable key", key_note) { mut v =>
-                        link(mut v, "get", "Get a key ↗", c_muted(), Msg.OpenWeb { url: T3K_API_DOCS })
-                        if !s.lib.editing_key { button(mut v, "edit", if s.lib.key.is_empty() { "Add" } else { "Change" }, .Secondary, Msg.EditKey) }
-                    }
-                    if s.lib.editing_key {
-                        v.row("keyedit", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                            v.field("keyfield", "t3k_pub_…", s.lib.key_draft, ui.FieldSpec { h: .Fixed { pt: 30.0 } }) { move text => Msg.KeyDraft { text: move text } }
-                            button(mut v, "save", "Save", .Primary, Msg.SaveKey)
-                        }
-                    }
+        }
+    }
+}
+
+/// A page's title and what it is for, with the way back to the rig.
+priv fn settings_head(mut v: ui.View<Msg>, title: str, about: str) {
+    v.row("head", ui.Box { gap: 12.0, align: .Start }) { mut v =>
+        v.col("t", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            txt(mut v, "t", title, 22.0, ui.FACE_BOLD, c_text())
+            if !about.is_empty() { txt(mut v, "a", about, 13.0, ui.FACE_REGULAR, c_soft()) }
+        }
+        button(mut v, "done", "Done", .Secondary, Msg.ShowSettings { open: false })
+    }
+}
+
+priv fn settings_audio(s: App, mut v: ui.View<Msg>) {
+    settings_head(mut v, "Audio", "Where your guitar comes in and the sound goes out.")
+    if s.linked {
+        settings_section(mut v, "plugin", "Engine") { mut v =>
+            settings_row(mut v, "power", "Audio", "From the plugin in ${if s.link_host.is_empty() { "your DAW" } else { s.link_host.clone() }}") { mut v => {} }
+        }
+        return
+    }
+    let cw: f32 = 250.0
+    v.col("devices", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("h", ui.Box { align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+            eyebrow(mut v, "t", "Devices", c_muted())
+            v.space()
+            link(mut v, "refresh", "Rescan", c_muted(), Msg.RefreshDevices)
+        }
+        settings_card(mut v, "card") { mut v =>
+            settings_row(mut v, "src", "Source", "Play live, or loop a recorded DI") { mut v =>
+                ui.kit.segments(mut v, "source", ["Guitar in", "DI loop"], s.rig.source, cw, .Dark) { ix => Msg.Source { ix } }
+            }
+            settings_rule(mut v, "r1")
+            if s.rig.source == 0 {
+                settings_row(mut v, "in", "Input", "") { mut v => dropdown(s, mut v, DD_INPUT, cw) }
+                settings_rule(mut v, "r2")
+                settings_row(mut v, "ch", "Guitar on", "") { mut v => dropdown(s, mut v, DD_CHANNEL, cw) }
+            } else {
+                settings_row(mut v, "di", "DI file", if s.di_name.is_empty() { "None loaded" } else { s.di_name.clone() }) { mut v =>
+                    link(mut v, "render", "Render…", c_muted(), Msg.Render)
+                    button(mut v, "load", "Open DI…", .Secondary, Msg.LoadDi)
                 }
-                settings_section(mut v, "files", "Folders") { mut v =>
-                    let names = ["Presets", "TONE3000 downloads", "Imported presets"]
-                    for i in 0..names.len() {
-                        v.col_ix(i, ui.Box {}) { mut v =>
-                            settings_row(mut v, "f", names[i], folder_path(s, i)) { mut v =>
-                                link(mut v, "show", "Show in Finder", c_soft(), Msg.RevealFolder { which: i })
-                            }
-                        }
-                    }
-                    settings_row(mut v, "cache", "Tone photos", "${size_label(s.cache_bytes)} cached  ·  ${folder_path(s, 3)}") { mut v =>
-                        link(mut v, "show", "Show", c_soft(), Msg.RevealFolder { which: 3 })
-                        button(mut v, "clear", "Clear", .Secondary, Msg.ClearPhotoCache)
-                    }
-                }
-                settings_section(mut v, "about", "About") { mut v =>
-                    v.row("id", ui.Box { gap: 14.0, align: .Center }) { mut v =>
-                        if !s.icon.is_none() { v.image("icon", ui.Size { w: 64.0, h: 64.0 }, s.icon) }
-                        v.col("t", ui.Box { gap: 4.0 }) { mut v =>
-                            txt(mut v, "name", "NAM Blood ${APP_VERSION}", 15.0, ui.FACE_BOLD, c_text())
-                            txt(mut v, "what", "Plays Neural Amp Modeler captures and IRs. Written in Blood.", 12.0, ui.FACE_REGULAR, c_soft())
-                            v.row("links", ui.Box { gap: 14.0, align: .Center }) { mut v =>
-                                link(mut v, "t3k", "tone3000.com ↗", c_muted(), Msg.OpenWeb { url: T3K_HOME })
-                                link(mut v, "src", "Source code ↗", c_muted(), Msg.OpenWeb { url: SOURCE_URL })
-                            }
-                        }
-                    }
+                if s.running && !s.di_name.is_empty() {
+                    v.row("pos", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v => ui.kit.progress_bar(mut v, "bar", s.meters.di_pos, 0.0, .Dark) }
                 }
             }
+            settings_rule(mut v, "r3")
+            settings_row(mut v, "out", "Output", "") { mut v => dropdown(s, mut v, DD_OUTPUT, cw) }
+        }
+        if s.output_only {
+            v.row("warn", ui.Box { pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+                txt(mut v, "t", "No input (or microphone access denied): playing the DI loop.", 12.0, ui.FACE_REGULAR, c_warn())
+            }
+        }
+    }
+    settings_section(mut v, "perf", "Performance") { mut v =>
+        settings_row(mut v, "rate", "Sample rate", "The models run at 48 kHz") { mut v => dropdown(s, mut v, DD_RATE, cw) }
+        settings_rule(mut v, "r1")
+        settings_row(mut v, "frames", "Buffer size", "Smaller is quicker, and works harder") { mut v => dropdown(s, mut v, DD_FRAMES, cw) }
+        settings_rule(mut v, "r2")
+        let info = if s.running {
+            "${fixed1(s.meters.rate / 1000.0)} kHz  ·  ${s.meters.block.to_u64()} samples  ·  DSP ${fixed1(s.meters.cpu)}%"
+        } else { "Stopped" }
+        settings_row(mut v, "power", "Engine", info) { mut v =>
+            button(mut v, "toggle", if s.running { "Stop audio" } else { "Start audio" }, .Secondary, Msg.ToggleAudio)
+        }
+    }
+}
+
+priv fn settings_interface(s: App, mut v: ui.View<Msg>) {
+    settings_head(mut v, "Interface", "How big NAM Blood draws itself.")
+    settings_section(mut v, "display", "Display") { mut v =>
+        settings_row(mut v, "zoom", "Size", "${shortcut("+")} and ${shortcut("−")} change it, ${shortcut("0")} resets") { mut v => dropdown(s, mut v, DD_ZOOM, 130.0) }
+    }
+}
+
+priv fn settings_tone3000(s: App, mut v: ui.View<Msg>) {
+    settings_head(mut v, "TONE3000", "Search, preview and download tones from tone3000.com.")
+    settings_section(mut v, "acct", "Account") { mut v =>
+        let who = if !s.lib.signed_in { "Not signed in" } else if s.lib.user.is_empty() { "Signed in" } else { "Signed in as @${s.lib.user}" }
+        settings_row(mut v, "account", "Account", who) { mut v =>
+            if s.lib.job == Job.SignIn {
+                link(mut v, "cancel", "Cancel", c_muted(), Msg.CancelJob)
+            } else if s.lib.signed_in {
+                button(mut v, "out", "Sign out", .Secondary, Msg.SignOut)
+            } else {
+                button(mut v, "in", "Sign in", .Primary, Msg.SignIn)
+            }
+        }
+        settings_rule(mut v, "r1")
+        let key_note = if s.lib.key.is_empty() { "Needed to sign in. Starts with t3k_pub_." } else { "${s.lib.key[0..std.num.min<u64>(12, s.lib.key.len())]}…  ·  stored in ${secret_store()}" }
+        settings_row(mut v, "key", "Publishable key", key_note) { mut v =>
+            link(mut v, "get", "Get a key ↗", c_muted(), Msg.OpenWeb { url: T3K_API_DOCS })
+            if !s.lib.editing_key { button(mut v, "edit", if s.lib.key.is_empty() { "Add" } else { "Change" }, .Secondary, Msg.EditKey) }
+        }
+        if s.lib.editing_key {
+            v.row("keyedit", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0 } }) { mut v =>
+                v.field("keyfield", "t3k_pub_…", s.lib.key_draft, ui.FieldSpec { h: .Fixed { pt: 30.0 } }) { move text => Msg.KeyDraft { text: move text } }
+                button(mut v, "save", "Save", .Primary, Msg.SaveKey)
+            }
+        }
+    }
+}
+
+priv fn settings_folders(s: App, mut v: ui.View<Msg>) {
+    settings_head(mut v, "Folders", "Where NAM Blood keeps your presets and downloads.")
+    settings_section(mut v, "files", "Your files") { mut v =>
+        let names = ["Presets", "TONE3000 downloads", "Imported presets"]
+        for i in 0..names.len() {
+            v.col_ix(i, ui.Box {}) { mut v =>
+                if i > 0 { settings_rule(mut v, "r") }
+                settings_row(mut v, "f", names[i], folder_path(s, i)) { mut v =>
+                    button(mut v, "show", "Show in ${file_manager()}", .Secondary, Msg.RevealFolder { which: i })
+                }
+            }
+        }
+    }
+    settings_section(mut v, "cache", "Cache") { mut v =>
+        settings_row(mut v, "photos", "Tone photos", "${size_label(s.cache_bytes)}  ·  ${folder_path(s, 3)}") { mut v =>
+            link(mut v, "show", "Show", c_muted(), Msg.RevealFolder { which: 3 })
+            button(mut v, "clear", "Clear", .Secondary, Msg.ClearPhotoCache)
+        }
+    }
+}
+
+priv fn settings_updates(s: App, mut v: ui.View<Msg>) {
+    settings_head(mut v, "Updates", "New versions of NAM Blood come from its releases on GitHub.")
+    let u = s.upd
+    settings_card(mut v, "now") { mut v =>
+        v.row("r", ui.Box { gap: 16.0, align: .Center, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+            if !s.icon.is_none() { v.image("icon", ui.Size { w: 52.0, h: 52.0 }, s.icon) }
+            v.col("t", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                txt(mut v, "name", "NAM Blood ${APP_VERSION}", 15.0, ui.FACE_SEMIBOLD, c_text())
+                let tone = if u.state == UPDATE_AVAILABLE { c_text() } else if u.state == UPDATE_FAILED { c_warn() } else if u.state == UPDATE_CURRENT { c_ok() } else { c_muted() }
+                txt(mut v, "note", update_note(s), 12.0, ui.FACE_REGULAR, tone)
+            }
+            if u.state == UPDATE_AVAILABLE {
+                link(mut v, "notes", "What's new ↗", c_muted(), Msg.OpenWeb { url: u.page.clone() })
+                if u.can_install && !s.linked {
+                    button(mut v, "install", "Install and restart", .Primary, Msg.UpdateInstall)
+                } else {
+                    button(mut v, "get", "Download", .Primary, Msg.OpenWeb { url: u.page.clone() })
+                }
+            } else if u.state == UPDATE_READY {
+                button(mut v, "restart", "Restart now", .Primary, Msg.UpdateRestart)
+            } else if u.state == UPDATE_CHECKING || u.state == UPDATE_DOWNLOADING {
+                ui.kit.spinner(mut v, "spin", 16.0, c_muted())
+            } else {
+                button(mut v, "check", "Check now", .Secondary, Msg.UpdateCheck)
+            }
+        }
+    }
+    settings_section(mut v, "opts", "Options") { mut v =>
+        settings_row(mut v, "auto", "Check automatically", "Once a day, when NAM Blood opens") { mut v =>
+            settings_switch(mut v, "sw", s.upd_auto, Msg.UpdateAuto { on: !s.upd_auto })
+        }
+    }
+}
+
+priv fn settings_about(s: App, mut v: ui.View<Msg>) {
+    settings_head(mut v, "About", "")
+    settings_card(mut v, "who") { mut v =>
+        v.col("c", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(0.0, 28.0) }) { mut v =>
+            if !s.icon.is_none() { v.image("icon", ui.Size { w: 88.0, h: 88.0 }, s.icon) }
+            v.rect("gap", ui.Box { h: .Fixed { pt: 6.0 } })
+            txt(mut v, "name", "NAM Blood", 20.0, ui.FACE_BOLD, c_text())
+            txt(mut v, "ver", "Version ${APP_VERSION}", 12.0, ui.FACE_REGULAR, c_muted())
+            v.rect("gap2", ui.Box { h: .Fixed { pt: 4.0 } })
+            txt(mut v, "what", "Plays Neural Amp Modeler captures and IRs. Written in Blood.", 13.0, ui.FACE_REGULAR, c_soft())
+            v.rect("gap3", ui.Box { h: .Fixed { pt: 8.0 } })
+            v.row("links", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                button(mut v, "t3k", "tone3000.com ↗", .Secondary, Msg.OpenWeb { url: T3K_HOME })
+                button(mut v, "src", "Source code ↗", .Secondary, Msg.OpenWeb { url: SOURCE_URL })
+            }
+        }
+    }
+    built_by(s, mut v)
+}
+
+/// Capitals spread apart, `spacing` points between letters (and three times that between words).
+/// Each letter is laid out on its own, since text runs are drawn without extra tracking.
+priv fn tracked(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, spacing: f32, color: ui.Color) {
+    v.row(key, ui.Box { w: .Hug, gap: spacing, align: .Center }) { mut v =>
+        for i in 0..text.len() {
+            let ch = text[i..i + 1]
+            if ch == " " {
+                v.col_ix(i, ui.Box { w: .Fixed { pt: spacing * 2.0 }, h: .Fixed { pt: 1.0 } }) { mut v => {} }
+            } else {
+                v.col_ix(i, ui.Box { w: .Hug }) { mut v => txt(mut v, "c", ch, size, face, color) }
+            }
+        }
+    }
+}
+
+/// "Built by Lumary Labs", as in every Lumary app: it opens lumarylabs.com.
+priv fn built_by(s: App, mut v: ui.View<Msg>) {
+    v.col("lumary", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+        tracked(mut v, "by", "BUILT BY", 11.0, ui.FACE_SEMIBOLD, 3.0, c_muted())
+        let st = v.style(ui.Style { radius: 8.0, corners: .Rounded, pad: ui.Insets.xy(10.0, 6.0), hover_bg: .Some(c_panel()) })
+        v.col("mark", ui.Box { w: .Hug, gap: 4.0, align: .Center, style: st }) { mut v =>
+            v.on_click(Msg.OpenWeb { url: LUMARY_URL })
+            v.describe_click_label("Lumary Labs")
+            if !s.logo.is_none() {
+                // The wordmark is 640 x 161: drawn at a quarter, it stays sharp up to 200% and on Retina.
+                v.image("logo", ui.Size { w: 160.0, h: 40.25 }, s.logo)
+            } else {
+                txt(mut v, "name", "LUMARY", 30.0, ui.FACE_REGULAR, c_text())
+            }
+            tracked(mut v, "llc", "LABS LLC", 11.0, ui.FACE_REGULAR, 1.0, c_soft())
         }
     }
 }
@@ -2526,43 +2813,6 @@ priv fn draw_dropdown(s: App, d: Dropdown, mut v: ui.View<Msg>) {
 }
 
 /// Audio: where the guitar comes from, the devices, their rate and buffer, and whether it runs.
-priv fn draw_io(s: App, mut v: ui.View<Msg>) {
-    let st = v.style(panel(c_panel(), c_line(), 18.0))
-    let cw: f32 = 250.0
-    v.col("io", ui.Box { gap: 4.0, style: st }) { mut v =>
-        v.row("top", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0 } }) { mut v =>
-            eyebrow(mut v, "h", "Audio", c_muted())
-            v.space()
-            link(mut v, "refresh", "Rescan", c_muted(), Msg.RefreshDevices)
-        }
-        settings_row(mut v, "src", "Source", "") { mut v =>
-            ui.kit.segments(mut v, "source", ["Guitar in", "DI loop"], s.rig.source, cw, .Dark) { ix => Msg.Source { ix } }
-        }
-        if s.rig.source == 0 {
-            settings_row(mut v, "in", "Input", "") { mut v => dropdown(s, mut v, DD_INPUT, cw) }
-            settings_row(mut v, "ch", "Guitar on", "") { mut v => dropdown(s, mut v, DD_CHANNEL, cw) }
-        } else {
-            settings_row(mut v, "di", "DI file", if s.di_name.is_empty() { "None loaded" } else { s.di_name.clone() }) { mut v =>
-                link(mut v, "render", "Render…", c_muted(), Msg.Render)
-                button(mut v, "load", "Open DI…", .Secondary, Msg.LoadDi)
-            }
-            if s.running && !s.di_name.is_empty() { ui.kit.progress_bar(mut v, "pos", s.meters.di_pos, 0.0, .Dark) }
-        }
-        settings_row(mut v, "out", "Output", "") { mut v => dropdown(s, mut v, DD_OUTPUT, cw) }
-        settings_row(mut v, "rate", "Sample rate", "The models run at 48 kHz") { mut v => dropdown(s, mut v, DD_RATE, cw) }
-        settings_row(mut v, "frames", "Buffer size", "Smaller is quicker, and works harder") { mut v => dropdown(s, mut v, DD_FRAMES, cw) }
-        let info = if s.running {
-            "${fixed1(s.meters.rate / 1000.0)} kHz  ·  ${s.meters.block.to_u64()} samples  ·  DSP ${fixed1(s.meters.cpu)}%"
-        } else { "Stopped" }
-        settings_row(mut v, "power", "Engine", info) { mut v =>
-            button(mut v, "toggle", if s.running { "Stop audio" } else { "Start audio" }, .Secondary, Msg.ToggleAudio)
-        }
-        if s.output_only {
-            txt(mut v, "warn", "No input (or microphone access denied): playing the DI loop.", 12.0, ui.FACE_REGULAR, c_warn())
-        }
-    }
-}
-
 pub fn draw(s: App, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(c_bg()) })
     // A stack, so the quick picker can float over the window.
@@ -3088,6 +3338,11 @@ priv fn set_zoom(mut s: App, pct: u64) needs { Namb } {
 priv fn records_step(m: Msg) -> bool {
     match m {
         Msg.Heartbeat => false
+        Msg.UpdateCheck => false
+        Msg.UpdateInstall => false
+        Msg.UpdateRestart => false
+        Msg.UpdateAuto { on } => false
+        Msg.SettingsTab { tab } => false
         Msg.DrumSounds { open } => false
         Msg.DrumSoundPick { lane } => false
         Msg.DrumSoundReset { lane } => false
@@ -4031,11 +4286,20 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             if rev == s.lib.query_rev { run_search(mut s, mut cmds) }
         }
         Msg.SearchNow => { run_search(mut s, mut cmds) }
-        Msg.Heartbeat => {}
+        Msg.Heartbeat => { poll_update(mut s, mut cmds) }
         Msg.ShowSettings { open } => {
             s.settings = open
             s.dd = .None
             if open {
+                read_folders(mut s)
+                if !s.linked { read_audio_options(mut s) }
+            }
+        }
+        Msg.SettingsTab { tab } => {
+            s.settings_tab = tab
+            s.dd = .None
+            if !s.settings {
+                s.settings = true
                 read_folders(mut s)
                 if !s.linked { read_audio_options(mut s) }
             }
@@ -4460,12 +4724,71 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             T3k.set_client_id(std.bytes.of_str(key))
             refresh_account(mut s)
             s.lib.editing_key = false
-            say(mut s, "Key saved to your Keychain. Now sign in.")
+            say(mut s, "Key saved in ${secret_store()}. Now sign in.")
         }
         Msg.OpenWeb { url } => {
             if T3k.open_url(std.bytes.of_str(url)) != 0i32 { complain(mut s, "Could not open the browser.") }
         }
+        Msg.UpdateCheck => {
+            if Namb.update_check(std.bytes.of_str(APP_VERSION), 1) == 0i32 { s.upd = read_update() }
+        }
+        Msg.UpdateInstall => {
+            if Namb.update_install() == 0i32 {
+                s.upd = read_update()
+                say(mut s, "Downloading NAM Blood ${s.upd.version}…")
+            }
+        }
+        Msg.UpdateRestart => { restart_for_update(mut s, mut cmds) }
+        Msg.UpdateAuto { on } => {
+            Namb.update_set_auto(if on { 1i32 } else { 0i32 })
+            s.upd_auto = on
+        }
     }
+}
+
+/// Follows the updater: a finished check shows in the top bar and in Settings, and a verified
+/// update restarts the app into the new version.
+priv fn poll_update(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
+    let st = Namb.update_state()
+    if st == s.upd.state { return }
+    s.upd = read_update()
+    if st == UPDATE_FAILED && !s.upd.error.is_empty() { complain(mut s, s.upd.error.clone()) }
+    if st == UPDATE_READY { restart_for_update(mut s, mut cmds) }
+}
+
+/// Keeps the rig for the next launch, starts the helper that puts the update in place, and quits.
+priv fn restart_for_update(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
+    if Namb.resume_save() != 0i32 {
+        complain(mut s, "Could not keep the rig for the restart. Save it as a preset, then press Restart now.")
+        return
+    }
+    if Namb.update_apply() != 0i32 {
+        complain(mut s, "Could not start the update.")
+        return
+    }
+    if s.running {
+        Namb.audio_stop()
+        s.running = false
+    }
+    cmds.quit()
+}
+
+/// What Settings says about updates.
+priv fn update_note(s: App) -> str {
+    let u = s.upd
+    if u.state == UPDATE_CHECKING { return "Checking for updates…" }
+    if u.state == UPDATE_CURRENT { return "This is the latest version." }
+    if u.state == UPDATE_DOWNLOADING { return "Downloading and checking ${u.version}…" }
+    if u.state == UPDATE_READY { return "${u.version} is ready. Restarting…" }
+    if u.state == UPDATE_FAILED { return u.error.clone() }
+    if u.state == UPDATE_AVAILABLE {
+        let size = if u.bytes > 0i64 { "  ·  ${size_label(u.bytes)}" } else { "" }
+        let plugins = if std.os.macos() { " The plugins update separately, from the release page." } else { "" }
+        if u.can_install && !s.linked { return "Version ${u.version} is available${size}.${plugins}" }
+        let why = if s.linked { "Update from the NAM Blood app." } else if std.os.macos() { "Move NAM Blood to Applications to update it from here, or download it." } else { "This folder can't be written to: download the new version." }
+        return "Version ${u.version} is available. ${why}"
+    }
+    "Updates come from NAM Blood's releases on GitHub."
 }
 
 /// The first state: devices, the saved TONE3000 session, and the public Trending list.
@@ -4488,6 +4811,13 @@ pub fn initial_state() -> App needs { Namb, T3k } {
     }
     sync_rig(s.rig)
     read_drums(mut s)
+    // Back from an update's restart: the rig as it was.
+    if !s.linked && Namb.resume_load() == 1i32 { after_history(mut s, "Updated to NAM Blood ${APP_VERSION}.") }
+    s.upd_auto = Namb.update_auto() != 0i32
+    if !s.linked {
+        let _ = Namb.update_check(std.bytes.of_str(APP_VERSION), 0)
+        s.upd = read_update()
+    }
     // MIDI: the app listens to every device; a plugin's editor gets the DAW's through the plugin.
     if !s.linked && Namb.midi_open() == 0i32 { s.midi.sources = midi_source_list() }
     read_midi(mut s.midi)
@@ -4532,8 +4862,20 @@ pub fn thumb(s: App, url: str) -> Option<ui.ImageId> {
 }
 
 /// Uploads photos that finished downloading. Returns whether any arrived.
-priv fn load_thumbs(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { T3k, ui.WindowHost } {
+priv fn load_thumbs(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App) -> bool needs { T3k, Namb, ui.WindowHost } {
     let changed = false
+    if !s.logo_tried {
+        let lw = Namb.logo_w().to_u64()
+        let lh = Namb.logo_h().to_u64()
+        let logo_px = Vec.filled<u8>(lw * lh * 4, 0u8)
+        if Namb.logo(mut logo_px) > 0u64 {
+            let opened = r.with_window(ui.app.MAIN, |mut sh| { s.logo = sh.upload_image(logo_px, lw, lh) })
+            s.logo_tried = opened
+            changed = opened
+        } else {
+            s.logo_tried = true
+        }
+    }
     if !s.icon_tried {
         let icon_px = Vec.filled<u8>(THUMB_PX * THUMB_PX * 4, 0u8)
         if T3k.app_icon(mut icon_px) > 0i64 {

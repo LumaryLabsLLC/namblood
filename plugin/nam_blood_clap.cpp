@@ -64,7 +64,7 @@ const clap_plugin_descriptor_t kDescriptor = {
     "https://github.com/LumaryLabsLLC/namblood",
     "",
     "",
-    "0.1.0",
+    "0.1.1",
     "Neural Amp Modeler captures in a Quad Cortex-style grid",
     kFeatures,
 };

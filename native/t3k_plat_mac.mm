@@ -166,4 +166,36 @@ std::string app_icon_path()
     return p != nil ? std::string(p.UTF8String) : std::string();
   }
 }
+
+bool verify_p256(const unsigned char digest[32], const std::string& der_sig, const unsigned char* spki, size_t spki_len)
+{
+  // The Security framework takes the bare point (04 || X || Y), the last 65 bytes of the SPKI.
+  if (spki_len < 65 || der_sig.empty())
+    return false;
+  @autoreleasepool
+  {
+    NSData* point = [NSData dataWithBytes:spki + spki_len - 65 length:65];
+    NSDictionary* attrs = @{
+      (__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+      (__bridge id)kSecAttrKeyClass : (__bridge id)kSecAttrKeyClassPublic,
+      (__bridge id)kSecAttrKeySizeInBits : @256,
+    };
+    CFErrorRef err = nullptr;
+    SecKeyRef key = SecKeyCreateWithData((__bridge CFDataRef)point, (__bridge CFDictionaryRef)attrs, &err);
+    if (key == nullptr)
+    {
+      if (err)
+        CFRelease(err);
+      return false;
+    }
+    NSData* d = [NSData dataWithBytes:digest length:32];
+    NSData* sig = [NSData dataWithBytes:der_sig.data() length:der_sig.size()];
+    const bool ok = SecKeyVerifySignature(key, kSecKeyAlgorithmECDSASignatureDigestX962SHA256, (__bridge CFDataRef)d,
+                                          (__bridge CFDataRef)sig, &err);
+    if (err)
+      CFRelease(err);
+    CFRelease(key);
+    return ok;
+  }
+}
 } // namespace t3k_plat

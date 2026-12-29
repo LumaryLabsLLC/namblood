@@ -11,6 +11,7 @@
 #include <winhttp.h>
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 
 namespace
@@ -243,5 +244,57 @@ std::string app_icon_path()
   const std::filesystem::path p = std::filesystem::path(exe).parent_path() / "NAMBlood-icon.png";
   std::error_code ec;
   return std::filesystem::exists(p, ec) ? narrow(p.wstring()) : "";
+}
+
+bool verify_p256(const unsigned char digest[32], const std::string& der_sig, const unsigned char* spki, size_t spki_len)
+{
+  if (spki_len < 65 || spki[spki_len - 65] != 0x04)
+    return false;
+  // CNG wants the signature as r || s, 32 bytes each; OpenSSL writes DER: 30 len 02 len r 02 len s.
+  const auto* p = reinterpret_cast<const unsigned char*>(der_sig.data());
+  const size_t n = der_sig.size();
+  unsigned char rs[64] = {};
+  size_t i = 0;
+  if (n < 8 || p[i++] != 0x30)
+    return false;
+  if (p[i] & 0x80)
+    i += 1 + (p[i] & 0x7f);
+  else
+    ++i;
+  for (int part = 0; part < 2; ++part)
+  {
+    if (i + 2 > n || p[i++] != 0x02)
+      return false;
+    size_t len = p[i++];
+    if (i + len > n)
+      return false;
+    const unsigned char* v = p + i;
+    i += len;
+    while (len > 0 && *v == 0)
+    {
+      ++v;
+      --len;
+    }
+    if (len > 32)
+      return false;
+    memcpy(rs + part * 32 + (32 - len), v, len);
+  }
+  // BCRYPT_ECCKEY_BLOB, then X and Y.
+  unsigned char blob[sizeof(BCRYPT_ECCKEY_BLOB) + 64];
+  auto* hdr = reinterpret_cast<BCRYPT_ECCKEY_BLOB*>(blob);
+  hdr->dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
+  hdr->cbKey = 32;
+  memcpy(blob + sizeof(BCRYPT_ECCKEY_BLOB), spki + spki_len - 64, 64);
+  BCRYPT_ALG_HANDLE alg = nullptr;
+  BCRYPT_KEY_HANDLE key = nullptr;
+  bool ok = false;
+  if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) == 0 &&
+      BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &key, blob, sizeof(blob), 0) == 0)
+    ok = BCryptVerifySignature(key, nullptr, const_cast<PUCHAR>(digest), 32, rs, 64, 0) == 0;
+  if (key)
+    BCryptDestroyKey(key);
+  if (alg)
+    BCryptCloseAlgorithmProvider(alg, 0);
+  return ok;
 }
 } // namespace t3k_plat

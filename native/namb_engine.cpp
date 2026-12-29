@@ -36,6 +36,7 @@
 
 #include "../third_party/miniaudio/miniaudio.h"
 #include "namb_drums.h"
+#include "namb_logo.h"
 #include "namb_metro.h"
 #include "namb_midi.h"
 #include "namb_paths.h"
@@ -3684,6 +3685,88 @@ void namb_history_reset(void)
   g->h_saved_rig = state_json(g->preset_name, true);
   g->h_dirty = false;
   g->h_started = true;
+}
+
+int32_t namb_resume_save(void)
+{
+  if (!g)
+    return -1;
+  try
+  {
+    nlohmann::json st = nlohmann::json::parse(state_json(g->preset_name));
+    st["drums"] = drum_json(true);
+    nlohmann::json j;
+    j["state"] = st;
+    j["saved_rig"] = g->h_saved_rig;
+    std::error_code ec;
+    std::filesystem::create_directories(namb_paths::config(), ec);
+    std::ofstream f(namb_paths::config() + "/resume.json", std::ios::trunc);
+    f << j.dump() << "\n";
+    return f ? 0 : -1;
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not keep the rig: ") + ex.what());
+    return -1;
+  }
+}
+
+int32_t namb_resume_load(void)
+{
+  if (!g)
+    return 0;
+  const std::string path = namb_paths::config() + "/resume.json";
+  std::ifstream f(path);
+  if (!f)
+    return 0;
+  std::string text((std::istreambuf_iterator<char>(f)), {});
+  f.close();
+  // Once only, even if it can't be read.
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  try
+  {
+    const nlohmann::json j = nlohmann::json::parse(text);
+    const std::string st = j.at("state").dump();
+    if (namb_state_apply(reinterpret_cast<const uint8_t*>(st.data()), st.size()) != 0)
+      return 0;
+    namb_history_reset();
+    // It was edited before the restart if it differed from what was last saved or loaded.
+    if (j.contains("saved_rig") && j["saved_rig"].is_string())
+    {
+      g->h_saved_rig = j["saved_rig"].get<std::string>();
+      g->h_dirty = state_json(g->preset_name, true) != g->h_saved_rig;
+    }
+    return 1;
+  }
+  catch (const std::exception&)
+  {
+    return 0;
+  }
+}
+
+int32_t namb_logo_w(void) { return kLogoW; }
+int32_t namb_logo_h(void) { return kLogoH; }
+
+uint64_t namb_logo(uint8_t* buf, size_t cap)
+{
+  const size_t need = size_t(kLogoW) * size_t(kLogoH) * 4;
+  if (buf == nullptr || cap < need)
+    return 0;
+  size_t px = 0;
+  for (size_t i = 0; i + 1 < sizeof(kLogoRle) && px < size_t(kLogoW) * size_t(kLogoH); i += 2)
+  {
+    const unsigned char a = kLogoRle[i + 1];
+    for (unsigned n = 0; n < kLogoRle[i] && px < size_t(kLogoW) * size_t(kLogoH); ++n, ++px)
+    {
+      // White, premultiplied: every channel is the coverage.
+      buf[px * 4 + 0] = a;
+      buf[px * 4 + 1] = a;
+      buf[px * 4 + 2] = a;
+      buf[px * 4 + 3] = a;
+    }
+  }
+  return px == size_t(kLogoW) * size_t(kLogoH) ? uint64_t(need) : 0;
 }
 
 } // extern "C"

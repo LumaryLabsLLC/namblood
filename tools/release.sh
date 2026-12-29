@@ -15,6 +15,9 @@
 #       xcrun notarytool store-credentials <name> --apple-id <id> --team-id <team> --password <app password>
 #   - gh, signed in, with push access to the repository.
 # Optional: T3K_CLIENT_ID=t3k_pub_... bakes in a TONE3000 publishable key (never a t3k_cs_ key).
+# The updater installs only what a signed checksum list names: SHA256SUMS.txt is signed with the
+# ECDSA key in UPDATE_KEY (default ~/.namblood-release/update-signing-key.pem), whose public half
+# is native/namb_update_key.h. Keep that key safe: without it, no release can update the app.
 # Linux and Windows builds are made on those systems (tools/build_linux.sh, tools/build_windows.ps1);
 # put their NAM-Blood-X.Y.Z-Linux-x64.tar.gz and NAM-Blood-X.Y.Z-Windows-x64.zip in build/cross/
 # and they are checked, summed and published with the macOS files.
@@ -22,8 +25,14 @@ set -eu
 cd "$(dirname "$0")/.."
 
 VERSION=$(plutil -extract CFBundleShortVersionString raw assets/Info.plist)
+# The updater compares the version compiled into the app, so it must be the bundle's version too.
+APPV=$(sed -n 's/^pub const APP_VERSION: str = "\(.*\)"$/\1/p' src/main.blood)
+[ "$APPV" = "$VERSION" ] || { echo "APP_VERSION in src/main.blood ($APPV) is not the Info.plist version ($VERSION)" >&2; exit 1; }
+PKGV=$(sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood | head -1)
+[ "$PKGV" = "$VERSION" ] || { echo "package.blood's version ($PKGV) is not the Info.plist version ($VERSION)" >&2; exit 1; }
 TAG="v$VERSION"
 REPO=${REPO:-LumaryLabsLLC/namblood}
+UPDATE_KEY=${UPDATE_KEY:-$HOME/.namblood-release/update-signing-key.pem}
 NOTARY_PROFILE=${NOTARY_PROFILE:-lumary}
 SIGN_ID=${SIGN_ID:-$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID Application/ {print $2; exit}')}
 NOTES="docs/releases/$TAG.md"
@@ -43,6 +52,7 @@ if [ -z "${DRY_RUN:-}" ]; then
   [ -z "$(git status --porcelain)" ] || fail "commit your changes first"
   gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 && fail "$TAG is already released"
 fi
+[ -f "$UPDATE_KEY" ] || fail "no update signing key at $UPDATE_KEY (set UPDATE_KEY)"
 xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1 ||
   fail "no notarytool profile \"$NOTARY_PROFILE\" (set NOTARY_PROFILE, or store credentials)"
 
@@ -124,6 +134,18 @@ for f in "build/cross/NAM-Blood-$VERSION-Linux-x64.tar.gz" "build/cross/NAM-Bloo
   fi
 done
 (cd "$OUT" && shasum -a 256 "$(basename "$DMG")" "$(basename "$PLUGZIP")" $(for f in $CROSS; do basename "$f"; done) >SHA256SUMS.txt)
+
+say "Signing the checksums for the updater"
+/usr/bin/openssl dgst -sha256 -sign "$UPDATE_KEY" -out "$OUT/SHA256SUMS.txt.sig" "$OUT/SHA256SUMS.txt"
+# The signature must check against the key the app has built in.
+PUB=$(mktemp)
+/usr/bin/openssl ec -in "$UPDATE_KEY" -pubout -outform DER 2>/dev/null >"$PUB.der"
+want=$(grep -o '0x[0-9a-f][0-9a-f]' native/namb_update_key.h | sed 's/^0x//' | tr -d '\n')
+have=$(xxd -p "$PUB.der" | tr -d '\n')
+[ "$want" = "$have" ] || { echo "UPDATE_KEY is not the key in native/namb_update_key.h" >&2; exit 1; }
+/usr/bin/openssl ec -in "$UPDATE_KEY" -pubout 2>/dev/null >"$PUB.pem"
+/usr/bin/openssl dgst -sha256 -verify "$PUB.pem" -signature "$OUT/SHA256SUMS.txt.sig" "$OUT/SHA256SUMS.txt"
+rm -f "$PUB" "$PUB.der" "$PUB.pem"
 ls -lh "$OUT"
 
 if [ -n "${DRY_RUN:-}" ]; then
@@ -135,5 +157,5 @@ say "Publishing $TAG on $REPO"
 git tag -a "$TAG" -m "NAM Blood $VERSION"
 git push origin "$TAG"
 gh release create "$TAG" -R "$REPO" --title "NAM Blood $VERSION" --notes-file "$NOTES" \
-  "$DMG" "$PLUGZIP" $CROSS "$OUT/SHA256SUMS.txt"
+  "$DMG" "$PLUGZIP" $CROSS "$OUT/SHA256SUMS.txt" "$OUT/SHA256SUMS.txt.sig"
 say "Released: https://github.com/$REPO/releases/tag/$TAG"

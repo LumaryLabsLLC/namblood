@@ -39,7 +39,7 @@ CFLAGS   := -std=c11 $(OPT) -Inative
 
 NAM_SRC  := $(wildcard $(NAM)/NAM/*.cpp) $(wildcard $(NAM)/NAM/*/*.cpp) $(wildcard $(NAM)/NAM/*/*/*.cpp)
 NAM_OBJ  := $(patsubst $(NAM)/NAM/%.cpp,$(OBJDIR)/nam/%.o,$(NAM_SRC))
-ENG_OBJ  := $(OBJDIR)/namb_engine.o $(OBJDIR)/namb_dialog.o $(OBJDIR)/namb_link.o $(OBJDIR)/miniaudio_impl.o $(OBJDIR)/t3k.o $(T3K_PLAT)
+ENG_OBJ  := $(OBJDIR)/namb_engine.o $(OBJDIR)/namb_dialog.o $(OBJDIR)/namb_update.o $(OBJDIR)/namb_link.o $(OBJDIR)/miniaudio_impl.o $(OBJDIR)/t3k.o $(T3K_PLAT)
 # Signing: an Apple Development identity when this Mac has one, so every build keeps the same
 # code identity and the Keychain remembers "Always Allow". Ad hoc (-) otherwise, which the
 # Keychain treats as a new app on each build. Override with make SIGN_ID=...
@@ -50,7 +50,7 @@ ifeq ($(UNAME),Darwin)
   FRAMEWORKS := -framework AppKit -framework Foundation -framework Security -framework CoreAudio -framework AudioToolbox -framework AudioUnit -framework CoreFoundation -framework CoreMIDI
 else
   # What a C program linking libnamb.a needs on Linux (the CLI).
-  FRAMEWORKS := $(IMG_LIBS) $(shell pkg-config --libs libsecret-1 libcurl 2>/dev/null) -lasound -lz -lm -ldl -pthread
+  FRAMEWORKS := $(IMG_LIBS) $(shell pkg-config --libs libsecret-1 libcurl 2>/dev/null) -lcrypto -lasound -lz -lm -ldl -pthread
 endif
 
 BLOOD_SRC := $(wildcard src/*.blood) package.blood
@@ -96,11 +96,15 @@ $(OBJDIR)/nam/%.o: $(NAM)/NAM/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(OBJDIR)/namb_engine.o: native/namb_engine.cpp native/namb.h native/namb_drums.h native/namb_paths.h
+$(OBJDIR)/namb_engine.o: native/namb_engine.cpp native/namb.h native/namb_drums.h native/namb_paths.h native/namb_logo.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(OBJDIR)/namb_dialog.o: native/namb_dialog.cpp native/namb.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJDIR)/namb_update.o: native/namb_update.cpp native/namb.h native/namb_paths.h native/namb_sha256.h native/namb_update_key.h native/t3k_plat.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

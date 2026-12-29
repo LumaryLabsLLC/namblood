@@ -32,6 +32,19 @@ pub extern service Namb {
     fn window_size(w: f64, h: f64) -> i32 = "namb_window_size"
     fn file_dialog(mode: i32, title: [u8], exts: [u8], dir: [u8], name: [u8], mut buf: [u8]) -> i64 = "namb_file_dialog"
     fn ui_zoom() -> i32 = "namb_ui_zoom"
+    fn update_auto() -> i32 = "namb_update_auto"
+    fn update_set_auto(on: i32) = "namb_update_set_auto"
+    fn update_check(version: [u8], force: i32) -> i32 = "namb_update_check"
+    fn update_state() -> i32 = "namb_update_state"
+    fn update_info(mut buf: [u8]) -> u64 = "namb_update_info"
+    fn update_error(mut buf: [u8]) -> u64 = "namb_update_error"
+    fn update_install() -> i32 = "namb_update_install"
+    fn update_apply() -> i32 = "namb_update_apply"
+    fn resume_save() -> i32 = "namb_resume_save"
+    fn resume_load() -> i32 = "namb_resume_load"
+    fn logo_w() -> i32 = "namb_logo_w"
+    fn logo_h() -> i32 = "namb_logo_h"
+    fn logo(mut buf: [u8]) -> u64 = "namb_logo"
     fn set_ui_zoom(pct: i32) = "namb_set_ui_zoom"
     fn chain_clear() = "namb_chain_clear"
     fn block_set(index: i32, param: i32, value: f64) = "namb_block_set"
@@ -248,6 +261,38 @@ pub fn audio_rate_list(in_index: i32, out_index: i32) -> Vec<u64> needs { Namb }
 /// The buffer sizes the chosen output allows.
 pub fn audio_frame_list(out_index: i32) -> Vec<u64> needs { Namb } {
     number_lines(read_text { mut b => Namb.audio_buffer_sizes(out_index, mut b) })
+}
+
+/// The updater's state, as in `namb.h`.
+pub const UPDATE_IDLE: i32 = 0
+pub const UPDATE_CHECKING: i32 = 1
+pub const UPDATE_CURRENT: i32 = 2
+pub const UPDATE_AVAILABLE: i32 = 3
+pub const UPDATE_DOWNLOADING: i32 = 4
+pub const UPDATE_READY: i32 = 5
+pub const UPDATE_FAILED: i32 = 6
+
+/// What the last check found.
+pub struct UpdateInfo {
+    pub state: i32 = 0
+    pub version: str = ""
+    pub page: str = ""
+    pub can_install: bool = false
+    pub bytes: i64 = 0
+    pub error: str = ""
+}
+
+pub fn read_update() -> UpdateInfo needs { Namb } {
+    let u = UpdateInfo { state: Namb.update_state() }
+    let parts = read_text { mut b => Namb.update_info(mut b) }.split("\t")
+    if parts.len() >= 4 {
+        u.version = parts[0].clone()
+        u.page = parts[1].clone()
+        u.can_install = parts[2] == "1"
+        u.bytes = parts[3].parse_i64() ?? 0
+    }
+    u.error = read_text { mut b => Namb.update_error(mut b) }
+    u
 }
 
 pub fn drum_sounds_text() -> str needs { Namb } { read_text { mut b => Namb.drum_sounds(mut b) } }

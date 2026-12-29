@@ -6,7 +6,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
       clang-19 lld-19 make pkg-config ca-certificates file zip xz-utils \
       libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libx11-dev libxtst-dev \
       libfreetype-dev libharfbuzz-dev libfontconfig-dev libvulkan-dev libdbus-1-dev \
-      libasound2-dev libcurl4-openssl-dev libsecret-1-dev libjpeg-turbo8-dev libpng-dev \
+      libasound2-dev libcurl4-openssl-dev libsecret-1-dev libjpeg-turbo8-dev libpng-dev libssl-dev \
  && rm -rf /var/lib/apt/lists/* \
  && ln -s /usr/bin/clang-19 /usr/local/bin/clang && ln -s /usr/bin/clang++-19 /usr/local/bin/clang++ \
  && ln -s /usr/bin/ld.lld-19 /usr/local/bin/ld.lld && ln -s /usr/bin/lld-19 /usr/local/bin/lld

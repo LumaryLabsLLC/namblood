@@ -329,6 +329,34 @@ int32_t namb_window_size(double w, double h);
 enum { NAMB_DIALOG_OPEN = 0, NAMB_DIALOG_OPEN_MANY = 1, NAMB_DIALOG_FOLDER = 2, NAMB_DIALOG_SAVE = 3 };
 int64_t namb_file_dialog(int32_t mode, const uint8_t* title, size_t title_len, const uint8_t* exts, size_t exts_len,
                          const uint8_t* dir, size_t dir_len, const uint8_t* name, size_t name_len, uint8_t* buf, size_t cap);
+
+/* Updates (namb_update.cpp). namb_update_check starts a check against GitHub's latest release:
+   force 0 checks only when automatic checks are on and the last one was 20 hours ago or more
+   (returns 1 when it isn't due), force 1 checks now. The state is one of NAMB_UPDATE_*.
+   namb_update_info writes "version\tpage\tcan_install\tbytes"; namb_update_install downloads and
+   verifies the update (state AVAILABLE to DOWNLOADING to READY or FAILED); namb_update_apply then
+   starts the helper that puts it in place after this process exits, and the app quits. */
+enum { NAMB_UPDATE_IDLE = 0, NAMB_UPDATE_CHECKING = 1, NAMB_UPDATE_CURRENT = 2, NAMB_UPDATE_AVAILABLE = 3,
+       NAMB_UPDATE_DOWNLOADING = 4, NAMB_UPDATE_READY = 5, NAMB_UPDATE_FAILED = 6 };
+int32_t namb_update_auto(void);
+void namb_update_set_auto(int32_t on);
+int32_t namb_update_check(const uint8_t* version, size_t len, int32_t force);
+int32_t namb_update_state(void);
+uint64_t namb_update_info(uint8_t* buf, size_t cap);
+uint64_t namb_update_error(uint8_t* buf, size_t cap);
+int32_t namb_update_install(void);
+int32_t namb_update_apply(void);
+/* The rig across an update's restart: namb_resume_save keeps the current state (rig, drums, and
+   whether it was edited) in resume.json; namb_resume_load restores it once at the next launch and
+   returns 1 when it did. */
+int32_t namb_resume_save(void);
+int32_t namb_resume_load(void);
+
+/* The Lumary Labs wordmark for About: its size, and its pixels (premultiplied RGBA, white) copied
+   into buf. Returns the bytes written, or 0 when buf is too small. */
+int32_t namb_logo_w(void);
+int32_t namb_logo_h(void);
+uint64_t namb_logo(uint8_t* buf, size_t cap);
 // The interface zoom, in percent (50..200), kept across launches.
 /* Audio settings: the rate to set the interface to (0 leaves it), and the buffer size in frames.
    Saved in audio.json; they apply the next time audio starts. */

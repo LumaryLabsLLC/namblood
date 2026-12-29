@@ -78,6 +78,12 @@ pub fn symbol_glyph(name: str) -> str {
         "stop.fill" => "■"
         "plus" => "+"
         "minus" => "−"
+        "speaker.wave.2.fill" => "♪"
+        "textformat.size" => "A"
+        "person.crop.circle.fill" => "●"
+        "folder.fill" => "▤"
+        "arrow.down.circle.fill" => "↓"
+        "info.circle.fill" => "i"
         _ => "•"
     }
 }
@@ -92,9 +98,165 @@ pub fn sf_icon(mut v: ui.View<Msg>, key: str, name: str, box_pt: f32, pt_size: f
         .Color { color } => color
         _ => c_text()
     }
+    if has_drawn_icon(name) {
+        // Drawn on a 24-unit grid, a little larger than the symbol's point size (as SF Symbols are).
+        let d = pt_size * 1.3
+        let stroke = if weight >= 6u8 { 2.1 } else { 1.8 }
+        v.canvas(key, ui.Size { w: box_pt, h: box_pt }) { mut g, _ => paint_icon(mut g, name, color, d, stroke) }
+        return
+    }
     let face = if weight >= 6u8 { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
     v.row(key, ui.Box { w: .Fixed { pt: box_pt }, h: .Fixed { pt: box_pt }, align: .Center, justify: .Center }) { mut v =>
         txt(mut v, "g", symbol_glyph(name), pt_size * 1.15, face, color)
+    }
+}
+
+/// The symbols drawn as lines off macOS (where there are no SF Symbols); the rest use a glyph.
+pub fn has_drawn_icon(name: str) -> bool {
+    match name {
+        "gearshape" => true
+        "tuningfork" => true
+        "magnifyingglass" => true
+        "xmark" => true
+        "checkmark" => true
+        "plus" => true
+        "minus" => true
+        "chevron.up" => true
+        "chevron.down" => true
+        "chevron.left" => true
+        "chevron.right" => true
+        "chevron.up.chevron.down" => true
+        "arrow.uturn.backward" => true
+        "arrow.uturn.forward" => true
+        "play.fill" => true
+        "stop.fill" => true
+        "speaker.wave.2.fill" => true
+        "textformat.size" => true
+        "person.crop.circle.fill" => true
+        "folder.fill" => true
+        "arrow.down.circle.fill" => true
+        "info.circle.fill" => true
+        _ => false
+    }
+}
+
+/// A point on the icon's 24-unit grid, `d` points across, centered in the canvas.
+priv fn ip(g: ui.canvas.Ctx, d: f32, x: f32, y: f32) -> ui.canvas.Pt {
+    let u = d / 24.0
+    ui.canvas.Pt.new((g.bounds.w - d) * 0.5 + x * u, (g.bounds.h - d) * 0.5 + y * u)
+}
+
+priv fn iline(mut g: ui.canvas.Ctx, d: f32, st: ui.canvas.StrokeStyle, pts: Vec<f32>) {
+    let n = pts.len() / 2
+    for i in 1..n {
+        g.line(ip(g, d, pts[2 * i - 2], pts[2 * i - 1]), ip(g, d, pts[2 * i], pts[2 * i + 1]), st)
+    }
+}
+
+priv fn iarc(mut g: ui.canvas.Ctx, d: f32, st: ui.canvas.StrokeStyle, x: f32, y: f32, r: f32, a0: f32, a1: f32) {
+    g.arc(ip(g, d, x, y), r * d / 24.0, a0, a1, st)
+}
+
+priv fn icircle(mut g: ui.canvas.Ctx, d: f32, st: ui.canvas.StrokeStyle, x: f32, y: f32, r: f32) {
+    iarc(mut g, d, st, x, y, r, 0.0, 6.2831855)
+}
+
+priv fn itri(mut g: ui.canvas.Ctx, d: f32, ink: ui.Color, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) {
+    g.tri_solid(ip(g, d, ax, ay), ip(g, d, bx, by), ip(g, d, cx, cy), ink, 0u32)
+}
+
+/// Draws one of the `has_drawn_icon` symbols: lines `stroke` grid units wide, round-capped.
+pub fn paint_icon(mut g: ui.canvas.Ctx, name: str, ink: ui.Color, d: f32, stroke: f32) {
+    let st = ui.canvas.StrokeStyle { width: stroke * d / 24.0, ink, caps: ui.CAP_ROUND }
+    let pi: f32 = 3.1415927
+    match name {
+        "gearshape" => {
+            // A ring with eight square teeth, and the hole in the middle.
+            icircle(mut g, d, st, 12.0, 12.0, 6.5)
+            icircle(mut g, d, st, 12.0, 12.0, 2.6)
+            let tooth = ui.canvas.StrokeStyle { width: 3.4 * d / 24.0, ink }
+            for k in 0..8 {
+                let a = k.to_f32() * pi / 4.0
+                let c = std.f64.cos(a.to_f64()).to_f32()
+                let sn = std.f64.sin(a.to_f64()).to_f32()
+                g.line(ip(g, d, 12.0 + 6.0 * c, 12.0 + 6.0 * sn), ip(g, d, 12.0 + 10.2 * c, 12.0 + 10.2 * sn), tooth)
+            }
+        }
+        "tuningfork" => {
+            iline(mut g, d, st, [8.5, 2.5, 8.5, 10.0])
+            iline(mut g, d, st, [15.5, 2.5, 15.5, 10.0])
+            iarc(mut g, d, st, 12.0, 10.0, 3.5, 0.0, pi)
+            iline(mut g, d, st, [12.0, 13.5, 12.0, 21.5])
+        }
+        "magnifyingglass" => {
+            icircle(mut g, d, st, 10.5, 10.5, 6.5)
+            iline(mut g, d, st, [15.3, 15.3, 20.5, 20.5])
+        }
+        "xmark" => {
+            iline(mut g, d, st, [6.0, 6.0, 18.0, 18.0])
+            iline(mut g, d, st, [18.0, 6.0, 6.0, 18.0])
+        }
+        "checkmark" => { iline(mut g, d, st, [4.5, 12.5, 9.5, 17.5, 19.5, 6.5]) }
+        "plus" => {
+            iline(mut g, d, st, [12.0, 5.0, 12.0, 19.0])
+            iline(mut g, d, st, [5.0, 12.0, 19.0, 12.0])
+        }
+        "minus" => { iline(mut g, d, st, [5.0, 12.0, 19.0, 12.0]) }
+        "chevron.up" => { iline(mut g, d, st, [6.0, 15.0, 12.0, 9.0, 18.0, 15.0]) }
+        "chevron.down" => { iline(mut g, d, st, [6.0, 9.0, 12.0, 15.0, 18.0, 9.0]) }
+        "chevron.left" => { iline(mut g, d, st, [15.0, 6.0, 9.0, 12.0, 15.0, 18.0]) }
+        "chevron.right" => { iline(mut g, d, st, [9.0, 6.0, 15.0, 12.0, 9.0, 18.0]) }
+        "chevron.up.chevron.down" => {
+            iline(mut g, d, st, [7.5, 9.0, 12.0, 4.5, 16.5, 9.0])
+            iline(mut g, d, st, [7.5, 15.0, 12.0, 19.5, 16.5, 15.0])
+        }
+        "arrow.uturn.backward" => {
+            iline(mut g, d, st, [9.0, 4.0, 4.0, 9.0, 9.0, 14.0])
+            iline(mut g, d, st, [4.0, 9.0, 14.5, 9.0])
+            iarc(mut g, d, st, 14.5, 14.0, 5.0, 0.0 - pi / 2.0, pi / 2.0)
+            iline(mut g, d, st, [14.5, 19.0, 8.0, 19.0])
+        }
+        "arrow.uturn.forward" => {
+            iline(mut g, d, st, [15.0, 4.0, 20.0, 9.0, 15.0, 14.0])
+            iline(mut g, d, st, [20.0, 9.0, 9.5, 9.0])
+            iarc(mut g, d, st, 9.5, 14.0, 5.0, pi / 2.0, pi * 1.5)
+            iline(mut g, d, st, [9.5, 19.0, 16.0, 19.0])
+        }
+        "play.fill" => { itri(mut g, d, ink, 7.0, 4.5, 7.0, 19.5, 19.5, 12.0) }
+        "stop.fill" => {
+            itri(mut g, d, ink, 6.0, 6.0, 18.0, 6.0, 18.0, 18.0)
+            itri(mut g, d, ink, 6.0, 6.0, 18.0, 18.0, 6.0, 18.0)
+        }
+        "speaker.wave.2.fill" => {
+            iline(mut g, d, st, [3.5, 9.0, 7.5, 9.0, 12.5, 4.5, 12.5, 19.5, 7.5, 15.0, 3.5, 15.0, 3.5, 9.0])
+            iarc(mut g, d, st, 12.5, 12.0, 4.0, 0.0 - pi / 4.0, pi / 4.0)
+            iarc(mut g, d, st, 12.5, 12.0, 8.0, 0.0 - pi / 4.0, pi / 4.0)
+        }
+        "textformat.size" => {
+            iline(mut g, d, st, [2.0, 19.0, 8.0, 5.0, 14.0, 19.0])
+            iline(mut g, d, st, [4.4, 14.0, 11.6, 14.0])
+            iline(mut g, d, st, [14.0, 19.0, 17.5, 11.0, 21.0, 19.0])
+            iline(mut g, d, st, [15.3, 16.0, 19.7, 16.0])
+        }
+        "person.crop.circle.fill" => {
+            icircle(mut g, d, st, 12.0, 12.0, 9.5)
+            icircle(mut g, d, st, 12.0, 10.0, 3.2)
+            iarc(mut g, d, st, 12.0, 20.5, 6.0, pi * 1.22, pi * 1.78)
+        }
+        "folder.fill" => {
+            iline(mut g, d, st, [3.0, 6.0, 9.5, 6.0, 11.5, 8.5, 21.0, 8.5, 21.0, 19.0, 3.0, 19.0, 3.0, 6.0])
+        }
+        "arrow.down.circle.fill" => {
+            icircle(mut g, d, st, 12.0, 12.0, 9.5)
+            iline(mut g, d, st, [12.0, 7.0, 12.0, 16.5])
+            iline(mut g, d, st, [8.0, 12.5, 12.0, 16.5, 16.0, 12.5])
+        }
+        "info.circle.fill" => {
+            icircle(mut g, d, st, 12.0, 12.0, 9.5)
+            iline(mut g, d, st, [12.0, 11.0, 12.0, 16.5])
+            iline(mut g, d, st, [12.0, 7.5, 12.0, 7.6])
+        }
+        _ => {}
     }
 }
 

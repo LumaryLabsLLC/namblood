@@ -35,6 +35,17 @@ The Windows and Linux builds need a CPU with AVX2 (Intel since 2013, AMD since 2
 
 `SHA256SUMS.txt` in each release lists the files' checksums.
 
+## Updates
+
+From version 0.1.1, NAM Blood updates itself (0.1.0 has to be replaced by hand once).
+
+- It checks GitHub for a new release once a day when it opens. Turn that off in **Settings → Updates**, where **Check now** checks right away.
+- A new version shows as **Update to X.Y.Z** in the top bar. **Install and restart** downloads it, checks it, puts it in place of the running copy and opens it again, with your rig as you left it.
+- Before installing, the app checks that `SHA256SUMS.txt` is signed with NAM Blood's release key (ECDSA P-256; the public half is built into the app), and that the download matches its checksum. On macOS the new app must also be signed by the same Developer ID. An update that fails any check is not installed.
+- It installs only where it can replace itself: on macOS from Applications (or another folder you can write to), not from the disk image; on Windows and Linux from the unpacked folder. Otherwise **Download** opens the release page.
+- The plugins don't update this way: get the new `NAM-Blood-Plugins` zip from the release.
+- Releases are signed by `tools/release.sh` with the key in `~/.namblood-release/update-signing-key.pem` (or `UPDATE_KEY`). Without that key no release can update the app, so keep a backup of it.
+
 ## Build and run
 
 All three need [Blood 0.0.25](https://blood-lang.org).
@@ -49,7 +60,7 @@ make test         # Blood tests + an offline render through a sample model
 sh tools/release.sh   # sign, notarize and publish a release (DRY_RUN=1 to only build it)
 ```
 
-**Linux** (x86-64, with Docker): `sh tools/build_linux.sh wgpu-linux-x86_64-release.zip` builds in an Ubuntu 24.04 container and packs `build/release/NAM-Blood-X.Y.Z-Linux-x64.tar.gz`. The zip is [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29, needed the first time. To build without the container, install clang, the X11, Wayland, Vulkan, ALSA, libcurl, libsecret, libjpeg and libpng development packages and wgpu-native in `/usr/local`, then `make lib` and `blood build namblood.main -o build/namblood`.
+**Linux** (x86-64, with Docker): `sh tools/build_linux.sh wgpu-linux-x86_64-release.zip` builds in an Ubuntu 24.04 container and packs `build/release/NAM-Blood-X.Y.Z-Linux-x64.tar.gz`. The zip is [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29, needed the first time. To build without the container, install clang, the X11, Wayland, Vulkan, ALSA, libcurl, libsecret, OpenSSL, libjpeg and libpng development packages and wgpu-native in `/usr/local`, then `make lib` and `blood build namblood.main -o build/namblood`.
 
 **Windows** (x64): install Visual Studio Build Tools 2022 with the C++ workload, its **C++ Clang tools** component and the Windows SDK, then run `powershell -ExecutionPolicy Bypass -File tools\build_windows.ps1`. It writes `build\release\NAM-Blood-X.Y.Z-Windows-x64.zip`.
 
@@ -181,7 +192,7 @@ The first build fetches the plugin SDKs (`make plugin-deps`: CLAP, clap-wrapper,
 ## Layout
 
 - `src/` — Blood UI (`main.blood`, `drums.blood`, `tuner.blood`, `midi.blood`, `widgets.blood`, `t3k.blood`, `engine.blood`), tests, and `snapshot.blood` (renders the window to PNG: `./build/snapshot out.png [demo|live|picker|split|menu|in|drums|sounds|drumfx|midi|tuner|metro]`; the README's pictures come from it, with made-up data).
-- `native/` — engine (`namb_engine.cpp`, drum machine in `namb_drums.h`, metronome in `namb_metro.h`, MIDI mappings in `namb_midi.h`, pitch detection in `namb_tuner.h`, per-system folders in `namb_paths.h`, Linux file dialogs in `namb_dialog.cpp`), TONE3000 client (`t3k.cpp`, with each system's HTTPS, credential store and image decoding in `t3k_plat_mac.mm`, `t3k_plat_win.cpp` and `t3k_plat_linux.cpp`), CLI renderer (`namb_cli.c`: `namb_cli IN.wav OUT.wav BLOCK...`, `--preset`, `--presets`, `--devices`).
+- `native/` — engine (`namb_engine.cpp`, drum machine in `namb_drums.h`, metronome in `namb_metro.h`, MIDI mappings in `namb_midi.h`, pitch detection in `namb_tuner.h`, per-system folders in `namb_paths.h`, Linux file dialogs in `namb_dialog.cpp`, the updater in `namb_update.cpp` with its public key in `namb_update_key.h`, the Lumary Labs wordmark in `namb_logo.h`), TONE3000 client (`t3k.cpp`, with each system's HTTPS, credential store and image decoding in `t3k_plat_mac.mm`, `t3k_plat_win.cpp` and `t3k_plat_linux.cpp`), CLI renderer (`namb_cli.c`: `namb_cli IN.wav OUT.wav BLOCK...`, `--preset`, `--presets`, `--devices`).
 - `assets/drums/` — the drum kit's samples and its license.
 - `tools/` — `release.sh` (macOS release), `build_linux.sh` and `linux/Dockerfile`, `build_windows.ps1`, the drum kit builder and test helpers.
 - `third_party/` — NeuralAmpModelerCore, miniaudio, Blood sources.

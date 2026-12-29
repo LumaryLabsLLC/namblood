@@ -37,4 +37,8 @@ bool decode_square(const std::string& bytes, int side, std::vector<uint8_t>& rgb
 
 // The app icon PNG that ships with the app, or "".
 std::string app_icon_path();
+
+// Whether `der_sig` (an ECDSA P-256 signature, DER) signs the SHA-256 `digest` under the public
+// key `spki` (a DER SubjectPublicKeyInfo). For the updater.
+bool verify_p256(const unsigned char digest[32], const std::string& der_sig, const unsigned char* spki, size_t spki_len);
 } // namespace t3k_plat

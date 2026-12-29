@@ -39,7 +39,7 @@ $cxxflags = @(
 
 $sources = @()
 $sources += Get-ChildItem "$nam/NAM" -Recurse -Filter *.cpp | ForEach-Object { $_.FullName }
-$sources += @('native/namb_engine.cpp', 'native/namb_dialog.cpp', 'native/namb_link.cpp', 'native/t3k.cpp', 'native/t3k_plat_win.cpp')
+$sources += @('native/namb_engine.cpp', 'native/namb_dialog.cpp', 'native/namb_update.cpp', 'native/namb_link.cpp', 'native/t3k.cpp', 'native/t3k_plat_win.cpp')
 
 New-Item -ItemType Directory -Force $obj, 'vendor/lib', 'build' | Out-Null
 $jobs = @()
