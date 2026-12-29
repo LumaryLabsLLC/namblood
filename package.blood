@@ -17,7 +17,7 @@ Package {
         macos: Link {
             libs: ["namb", "c++"]
             lib_dirs: ["vendor/lib"]
-            frameworks: ["AppKit", "Foundation", "Security", "CoreAudio", "AudioToolbox", "AudioUnit", "CoreFoundation"]
+            frameworks: ["AppKit", "Foundation", "Security", "CoreAudio", "AudioToolbox", "AudioUnit", "CoreFoundation", "CoreMIDI"]
         }
     }
 }

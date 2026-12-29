@@ -21,7 +21,7 @@ target_link_libraries(nam-blood-impl PUBLIC
   clap
   ${NAMB_ROOT}/vendor/lib/libnamb.a
   "-framework AppKit" "-framework Foundation" "-framework Security" "-framework CoreAudio"
-  "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreFoundation")
+  "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreFoundation" "-framework CoreMIDI")
 
 make_clapfirst_plugins(
   TARGET_NAME nam-blood
@@ -37,5 +37,5 @@ make_clapfirst_plugins(
   AUV2_MANUFACTURER_NAME "NAM Blood"
   AUV2_MANUFACTURER_CODE "NmBl"
   AUV2_SUBTYPE_CODE "NmBd"
-  AUV2_INSTRUMENT_TYPE "aufx"
+  AUV2_INSTRUMENT_TYPE "aumf"
 )

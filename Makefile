@@ -31,7 +31,7 @@ ENG_OBJ  := $(OBJDIR)/namb_engine.o $(OBJDIR)/namb_link.o $(OBJDIR)/miniaudio_im
 # code identity and the Keychain remembers "Always Allow". Ad hoc (-) otherwise, which the
 # Keychain treats as a new app on each build. Override with make SIGN_ID=...
 SIGN_ID ?= $(or $(shell security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development/ {print $$2; exit}'),-)
-FRAMEWORKS := -framework AppKit -framework Foundation -framework Security -framework CoreAudio -framework AudioToolbox -framework AudioUnit -framework CoreFoundation
+FRAMEWORKS := -framework AppKit -framework Foundation -framework Security -framework CoreAudio -framework AudioToolbox -framework AudioUnit -framework CoreFoundation -framework CoreMIDI
 
 BLOOD_SRC := $(wildcard src/*.blood) package.blood
 

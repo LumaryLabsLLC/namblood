@@ -143,6 +143,104 @@ inline bool decode_hit(const std::string& path, Hit& out)
   return out.frames > 0;
 }
 
+// ---------------------------------------------------------------------------
+// The player's own sounds: any piece of the kit can play files of theirs instead (several
+// files take turns, like the kit's round robins). They are levelled like the kit's, so they sit
+// in the same mix. Swapped in without a lock: a replaced set is kept, as a voice may still play it.
+
+struct UserSounds
+{
+  std::atomic<const std::vector<Hit>*> lane[kLanes] = {};
+  std::vector<std::string> files[kLanes]; // main thread
+  std::mutex mu;
+  std::vector<std::unique_ptr<std::vector<Hit>>> keep;
+};
+
+inline UserSounds& user_sounds()
+{
+  static UserSounds u;
+  return u;
+}
+
+// Sets a piece's files ("" back to the kit's). False when none could be read.
+inline bool set_user_sound(int lane, const std::vector<std::string>& files)
+{
+  if (lane < 0 || lane >= kLanes)
+    return false;
+  UserSounds& u = user_sounds();
+  if (files.empty())
+  {
+    u.lane[lane].store(nullptr, std::memory_order_release);
+    u.files[lane].clear();
+    return true;
+  }
+  auto hits = std::make_unique<std::vector<Hit>>();
+  std::vector<std::string> read;
+  for (const auto& f : files)
+  {
+    Hit h;
+    if (decode_hit(f, h))
+    {
+      // Trim the silence before the hit, so it lands on the beat.
+      uint32_t start = 0;
+      while (start < h.frames && std::abs(h.d[start * 2]) < 160 && std::abs(h.d[start * 2 + 1]) < 160)
+        ++start;
+      if (start > 0 && start < h.frames)
+      {
+        h.d.erase(h.d.begin(), h.d.begin() + start * 2);
+        h.frames -= start;
+      }
+      hits->push_back(std::move(h));
+      read.push_back(f);
+    }
+  }
+  if (hits->empty())
+    return false;
+  std::lock_guard<std::mutex> lock(u.mu);
+  u.lane[lane].store(hits.get(), std::memory_order_release);
+  u.keep.push_back(std::move(hits));
+  u.files[lane] = read;
+  return true;
+}
+
+// Which piece a file is for, by its name ("Kick 2.wav", "OH_hat.flac", "floor tom"), or -1.
+inline int lane_for_name(std::string name)
+{
+  for (auto& c : name)
+    c = char(std::tolower((unsigned char)c));
+  const size_t dot = name.find_last_of('.');
+  if (dot != std::string::npos)
+    name.resize(dot);
+  std::vector<std::string> words;
+  std::string w;
+  for (char c : name + " ")
+  {
+    if (std::isalnum((unsigned char)c))
+      w += c;
+    else if (!w.empty())
+    {
+      words.push_back(w);
+      w.clear();
+    }
+  }
+  auto has = [&](const char* s) { return name.find(s) != std::string::npos; };
+  auto word = [&](const char* s) { return std::find(words.begin(), words.end(), s) != words.end(); };
+  if (has("rim")) return Rimshot;
+  if (has("stick") || has("cross")) return Stick;
+  if ((has("hat") || word("hh")) && (has("pedal") || has("foot"))) return HatPedal;
+  if ((has("hat") || word("hh") || word("oh")) && (has("open") || word("oh"))) return HatOpen;
+  if (has("hat") || word("hh") || word("ch")) return Hat;
+  if (has("bell")) return Bell;
+  if (has("ride")) return Ride;
+  if (has("crash") || has("china") || has("splash")) return Crash;
+  if (has("floor") || has("low tom") || has("tom3") || has("tom 3") || has("lowtom")) return Tom3;
+  if (has("tom1") || has("tom 1") || has("high tom") || has("hi tom") || has("hitom") || has("rack 1") || has("rack1")) return Tom1;
+  if (has("tom")) return Tom2;
+  if (has("kick") || word("bd") || word("kd") || has("bass drum") || has("bassdrum")) return Kick;
+  if (has("snare") || word("sd") || word("sn")) return Snare;
+  return -1;
+}
+
 // Starts loading the kit on its own thread, once.
 inline void kit_ensure()
 {
@@ -590,6 +688,9 @@ struct Machine
 
   // Audio thread.
   double beat = 0, prev_end = 0;
+  // This block: whether the drums kept time, and the beat it started on (for the metronome).
+  bool block_run = false;
+  double block_b0 = 0;
   long long last_g = 0;
   bool have_last = false, was_playing = false;
   long long fill_bar = LLONG_MIN;
@@ -667,7 +768,10 @@ struct Machine
   void trigger(int lane, int vel, uint32_t delay)
   {
     Kit& k = kit();
-    if (k.state.load(std::memory_order_acquire) != 2 || lane < 0 || lane >= kLanes || vel <= 0)
+    if (lane < 0 || lane >= kLanes || vel <= 0)
+      return;
+    const std::vector<Hit>* mine = user_sounds().lane[lane].load(std::memory_order_acquire);
+    if (mine == nullptr && k.state.load(std::memory_order_acquire) != 2)
       return;
     vel = std::clamp(vel, 1, 127);
     // The layer: soft to 55, medium to 105, hard above; near a border either may sound.
@@ -676,7 +780,7 @@ struct Machine
       ++layer;
     if (k.hits[lane][layer].empty())
       layer = 1;
-    const auto& hits = k.hits[lane][layer];
+    const auto& hits = mine != nullptr ? *mine : k.hits[lane][layer];
     if (hits.empty())
       return;
     int rr = int(rand01() * float(hits.size())) % int(hits.size());
@@ -811,9 +915,11 @@ struct Machine
     };
     Ev evs[64];
     int nev = 0;
+    block_run = want;
     if (want)
     {
       const double b0 = beat;
+      block_b0 = b0;
       const double b1 = beat + n * bpm / (60.0 * kRate);
       if (have_last && (b0 < prev_end - 1e-6 || b0 > prev_end + 0.25))
         have_last = false; // the host jumped

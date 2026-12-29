@@ -83,6 +83,7 @@ struct Plugin
   std::atomic<double> automated[NAMB_P_COUNT];
   std::atomic<bool> automated_dirty[NAMB_P_COUNT];
   std::atomic<bool> any_automated{false};
+  std::atomic<bool> midi_waiting{false};
   int32_t latency = 0;
   bool active = false;
   std::vector<float> in_copy; // sized on activate, for hosts that process in place
@@ -108,7 +109,28 @@ void wake_main(void* ctx)
 
 void apply_event(Plugin* pl, const clap_event_header_t* ev)
 {
-  if (ev->space_id != CLAP_CORE_EVENT_SPACE_ID || ev->type != CLAP_EVENT_PARAM_VALUE)
+  if (ev->space_id != CLAP_CORE_EVENT_SPACE_ID)
+    return;
+  // MIDI, for the mappings: the main thread acts on it.
+  if (ev->type == CLAP_EVENT_MIDI)
+  {
+    const auto* m = reinterpret_cast<const clap_event_midi_t*>(ev);
+    namb_instance_midi(pl->engine, m->data[0], m->data[1], m->data[2]);
+    pl->midi_waiting.store(true);
+    return;
+  }
+  if (ev->type == CLAP_EVENT_NOTE_ON || ev->type == CLAP_EVENT_NOTE_OFF)
+  {
+    const auto* nt = reinterpret_cast<const clap_event_note_t*>(ev);
+    if (nt->key < 0 || nt->key > 127)
+      return;
+    const int ch = nt->channel >= 0 ? nt->channel & 15 : 0;
+    const int vel = ev->type == CLAP_EVENT_NOTE_ON ? std::clamp(int(std::lround(nt->velocity * 127.0)), 1, 127) : 0;
+    namb_instance_midi(pl->engine, (ev->type == CLAP_EVENT_NOTE_ON ? 0x90 : 0x80) | ch, nt->key, vel);
+    pl->midi_waiting.store(true);
+    return;
+  }
+  if (ev->type != CLAP_EVENT_PARAM_VALUE)
     return;
   const auto* pv = reinterpret_cast<const clap_event_param_value_t*>(ev);
   const ParamInfo* info = find_param(pv->param_id);
@@ -128,7 +150,7 @@ void apply_events(Plugin* pl, const clap_input_events_t* in)
   const uint32_t n = in->size(in);
   for (uint32_t i = 0; i < n; ++i)
     apply_event(pl, in->get(in, i));
-  if (pl->any_automated.load())
+  if (pl->any_automated.load() || pl->midi_waiting.load())
     pl->host->request_callback(pl->host);
 }
 
@@ -235,7 +257,22 @@ void p_on_main_thread(const clap_plugin_t* p)
 {
   auto* pl = self(p);
   // What the editor changed.
-  const int32_t bits = namb_link_pump(pl->link);
+  int32_t bits = namb_link_pump(pl->link);
+  // What MIDI changed: the editor and the DAW hear of it.
+  if (pl->midi_waiting.exchange(false))
+  {
+    use(pl);
+    if (namb_midi_pump() > 0)
+    {
+      namb_link_push_state(pl->link);
+      for (int id : {NAMB_P_DRUM_PLAY, NAMB_P_DRUM_TEMPO, NAMB_P_DRUM_LEVEL, NAMB_P_METRO, NAMB_P_METRO_DB, NAMB_P_TUNER})
+        namb_link_push_param(pl->link, id, namb_instance_get_param(pl->engine, id));
+      bits |= 3;
+    }
+    const int32_t preset = namb_midi_take_preset();
+    if (preset >= 0)
+      namb_link_push_preset(pl->link, preset);
+  }
   if (bits != 0)
     keep_live_input(pl);
   if ((bits & 1) && pl->host_params)
@@ -250,6 +287,24 @@ void p_on_main_thread(const clap_plugin_t* p)
   if (pl->gui)
     namb_plugin_gui_refresh(pl->gui);
 }
+
+// ---------------------------------------------------------------------------
+// One MIDI input, for the mappings (MIDI Learn in the editor).
+
+uint32_t notes_count(const clap_plugin_t*, bool is_input) { return is_input ? 1 : 0; }
+
+bool notes_get(const clap_plugin_t*, uint32_t index, bool is_input, clap_note_port_info_t* info)
+{
+  if (!is_input || index != 0)
+    return false;
+  info->id = 0;
+  info->supported_dialects = CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_CLAP;
+  info->preferred_dialect = CLAP_NOTE_DIALECT_MIDI;
+  std::snprintf(info->name, sizeof info->name, "MIDI in");
+  return true;
+}
+
+const clap_plugin_note_ports_t kNotePorts = {notes_count, notes_get};
 
 // ---------------------------------------------------------------------------
 // Audio ports: stereo in (the guitar on the first channel), stereo out.
@@ -491,6 +546,8 @@ const void* p_get_extension(const clap_plugin_t*, const char* id)
     return &kPorts;
   if (!std::strcmp(id, CLAP_EXT_PARAMS))
     return &kParamsExt;
+  if (!std::strcmp(id, CLAP_EXT_NOTE_PORTS))
+    return &kNotePorts;
   if (!std::strcmp(id, CLAP_EXT_STATE))
     return &kState;
   if (!std::strcmp(id, CLAP_EXT_LATENCY))

@@ -11,7 +11,7 @@ pub extern service T3k {
     fn sign_out() = "t3k_sign_out"
     fn begin_sign_in(prompt: i32) -> i32 = "t3k_begin_sign_in"
     fn begin_list(list: i32, page: i32) -> i32 = "t3k_begin_list"
-    fn begin_search(list: i32, page: i32, query: [u8], gear: [u8]) -> i32 = "t3k_begin_search"
+    fn begin_search(list: i32, page: i32, query: [u8], gear: [u8], tags: [u8]) -> i32 = "t3k_begin_search"
     fn begin_tone(tone_id: i64) -> i32 = "t3k_begin_tone"
     fn begin_download(url: [u8], folder: [u8], name: [u8]) -> i32 = "t3k_begin_download"
     fn cancel() = "t3k_cancel"
@@ -50,6 +50,31 @@ pub fn gear_filter_id(ix: u64) -> str {
     ""
 }
 
+/// The instrument filter: any, guitar or bass. TONE3000 has no instrument field, so bass is its
+/// `bass` tag, and guitar is everything not tagged bass.
+pub fn instrument_labels() -> Vec<str> { ["Any", "Guitar", "Bass"] }
+pub const INST_ANY: u64 = 0
+pub const INST_GUITAR: u64 = 1
+pub const INST_BASS: u64 = 2
+
+/// The tag the search asks for under instrument `ix`.
+pub fn instrument_tag(ix: u64) -> str { if ix == INST_BASS { "bass" } else { "" } }
+
+/// Whether a tone is tagged for bass (`bass`, `bass amp`, `Bass guitar`...).
+pub fn tagged_bass(t: Tone) -> bool {
+    for tag in t.tags.split(", ") {
+        if tag.lower().contains("bass") { return true }
+    }
+    false
+}
+
+/// Whether a tone belongs in the list under instrument `ix`.
+pub fn fits_instrument(t: Tone, ix: u64) -> bool {
+    if ix == INST_GUITAR { return !tagged_bass(t) }
+    if ix == INST_BASS { return tagged_bass(t) }
+    true
+}
+
 /// A tone page on TONE3000: one capture pack by one creator.
 @derive(Eq, Show)
 pub struct Tone {
@@ -63,6 +88,8 @@ pub struct Tone {
     pub favorites: u64 = 0
     pub sizes: str = ""
     pub makes: str = ""
+    /// The tone's tags, comma-separated (`clean, bass`).
+    pub tags: str = ""
     pub url: str = ""
     pub description: str = ""
     pub license: str = ""
@@ -108,7 +135,7 @@ pub fn parse_records(text: str) -> Records {
             r.tones.push(Tone {
                 id: int(at(f, 1)), title: at(f, 2), creator: at(f, 3), gear: at(f, 4), format: at(f, 5)
                 models: num(at(f, 6)), downloads: num(at(f, 7)), favorites: num(at(f, 8)), sizes: at(f, 9)
-                makes: at(f, 10), url: at(f, 11), description: at(f, 12), license: at(f, 13), image: at(f, 14)
+                makes: at(f, 10), url: at(f, 11), description: at(f, 12), license: at(f, 13), image: at(f, 14), tags: at(f, 15)
             })
         } else if tag == "M" {
             r.captures.push(Capture { id: int(at(f, 1)), name: at(f, 2), size: at(f, 3), architecture: at(f, 4), url: at(f, 5) })

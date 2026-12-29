@@ -55,6 +55,10 @@ pub struct Drums {
     /// The drum window, and the part it edits (PART_*).
     pub open: bool = false
     pub part: u64 = 0
+    /// The player's own sounds, per piece: its files, tab-separated ("" plays the built-in kit's).
+    pub sounds: Vec<str> = []
+    /// The window shows the kit's sounds instead of the groove.
+    pub sounds_open: bool = false
     /// Naming a groove to save.
     pub naming: bool = false
     pub name_draft: str = ""
@@ -198,6 +202,7 @@ pub fn read_drums(mut s: App) needs { Namb } {
     d.name = name.name
     d.edited = Namb.drum_edited() != 0i32
     d.steps = if Namb.drum_steps() == 12i32 { 12 } else { 16 }
+    d.sounds = parse_drum_sounds(drum_sounds_text())
     d.own2 = Namb.drum_bar2_own() != 0i32
     let cells = Vec.filled<u8>(DRUM_PART * 3, 0u8)
     for part in 0..3 {
@@ -296,7 +301,6 @@ pub fn draw_drum_strip(s: App, mut v: ui.View<Msg>) {
         }
         v.row("acts", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             pill(mut v, "fill", "Fill", drum_fill_waiting(d) || drum_in_fill(d), Msg.DrumFill)
-            if !d.host { pill(mut v, "tap", "Tap", false, Msg.DrumTap) }
             if d.play && d.kit < 0 { txt(mut v, "missing", "Kit missing", 10.0, ui.FACE_MEDIUM, c_warn()) }
         }
     }
@@ -343,7 +347,7 @@ pub fn draw_drums(s: App, mut v: ui.View<Msg>) {
                 v.row("body", ui.Box { h: .Fill }) { mut v =>
                     groove_list(s, mut v)
                     v.rect("vrule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: rule })
-                    drum_editor(s, mut v)
+                    if s.drums.sounds_open { drum_sounds(s, mut v) } else { drum_editor(s, mut v) }
                 }
             }
         }
@@ -370,6 +374,7 @@ priv fn drum_header(s: App, mut v: ui.View<Msg>) {
         knob_with(mut v, s.kedit, "level", "Level", db_label(d.level), knob_pos(P_DRUM_LEVEL, d.level), P_DRUM_LEVEL, true, c_soft(), KNOB)
         v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
         pill(mut v, "fill", if drum_fill_waiting(d) { "Fill next bar" } else { "Fill" }, drum_fill_waiting(d) || drum_in_fill(d), Msg.DrumFill)
+        pill(mut v, "snd", "Sounds", d.sounds_open, Msg.DrumSounds { open: !d.sounds_open })
         pill(mut v, "fx", "Effects", drum_chain_used(s.chain), Msg.DrumEffects)
         link(mut v, "close", "✕", c_muted(), Msg.DrumWindow { open: false })
     }
@@ -481,6 +486,11 @@ priv fn drum_grid(s: App, mut v: ui.View<Msg>) {
                     v.on_click(Msg.DrumHit { lane })
                     v.describe_click_label("Play the ${drum_lane_name(lane).lower()}")
                     txt(mut v, "t", drum_lane_name(lane), 12.0, ui.FACE_MEDIUM, c_soft())
+                    if drum_own_sound(d, lane) {
+                        v.space()
+                        let dot = v.style(ui.Style { bg: .Some(c_blood()), corners: .Capsule })
+                        v.rect("own", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: dot })
+                    }
                 }
                 v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
                 for step in 0..d.steps {
@@ -512,5 +522,69 @@ priv fn drum_cell(s: App, mut v: ui.View<Msg>, lane: u64, step: u64, odd_beat: b
     v.col_ix(lane * DRUM_STEPS + step, ui.Box { w: .Fixed { pt: STEP_W }, h: .Fixed { pt: STEP_H }, style: st }) { mut v =>
         v.on_click(Msg.DrumCell { lane, step })
         v.describe_click_label("${drum_lane_name(lane)}, step ${step + 1}: ${vel_name(vel)}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The kit's sounds: the built-in kit, or the player's own files, piece by piece.
+
+pub fn parse_drum_sounds(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") { if out.len() < DRUM_LANES { out.push(line.clone()) } }
+    while out.len() < DRUM_LANES { out.push("") }
+    out
+}
+
+pub fn drum_own_sound(d: Drums, lane: u64) -> bool { lane < d.sounds.len() && !d.sounds[lane].is_empty() }
+
+pub fn drum_own_count(d: Drums) -> u64 {
+    let n = 0
+    for l in 0..DRUM_LANES { if drum_own_sound(d, l) { n = n + 1 } }
+    n
+}
+
+/// A piece's sound, for people: the file's name, or how many take turns.
+pub fn drum_sound_text(d: Drums, lane: u64) -> str {
+    if !drum_own_sound(d, lane) { return "Built-in" }
+    let files = d.sounds[lane].split("\t")
+    let first = file_stem(files[0])
+    if files.len() == 1 { first } else { "${first} + ${files.len() - 1} more" }
+}
+
+priv fn drum_sounds(s: App, mut v: ui.View<Msg>) {
+    let d = s.drums
+    v.col("sounds", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets { left: 22.0, top: 16.0, right: 22.0, bottom: 16.0 } }) { mut v =>
+        v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                txt(mut v, "h", "Kit sounds", 14.0, ui.FACE_SEMIBOLD, c_text())
+                txt(mut v, "s", "Use your own samples for any piece. Several files take turns, like a real kit's round robins.", 11.0, ui.FACE_REGULAR, c_muted())
+            }
+            button(mut v, "folder", "Load a folder…", .Secondary, Msg.DrumSoundFolder)
+            if drum_own_count(d) > 0 { link(mut v, "all", "Use built-in kit", c_soft(), Msg.DrumSoundReset { lane: -1 }) }
+        }
+        v.scroll("lanes", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for lane in 0..DRUM_LANES {
+                let own = drum_own_sound(d, lane)
+                let st = v.style(ui.Style { bg: .Some(if lane % 2 == 0 { c_bg() } else { ui.Color.clear() }), radius: 7.0, corners: .Rounded, pad: ui.Insets.xy(12.0, 0.0) })
+                v.row_ix(lane, ui.Box { h: .Fixed { pt: 32.0 }, gap: 12.0, align: .Center, style: st }) { mut v =>
+                    let name_st = v.style(ui.Style { radius: 5.0, corners: .Rounded, pad: ui.Insets.xy(6.0, 3.0), hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.05)), pressed_bg: .Some(c_line()) })
+                    v.row("name", ui.Box { w: .Fixed { pt: 120.0 }, gap: 6.0, align: .Center, style: name_st }) { mut v =>
+                        v.on_click(Msg.DrumHit { lane })
+                        v.describe_click_label("Play the ${drum_lane_name(lane).lower()}")
+                        txt(mut v, "play", "▶", 9.0, ui.FACE_REGULAR, c_muted())
+                        txt(mut v, "t", drum_lane_name(lane), 12.0, ui.FACE_MEDIUM, c_text())
+                    }
+                    if own {
+                        let dot = v.style(ui.Style { bg: .Some(c_blood()), corners: .Capsule })
+                        v.rect("own", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+                    }
+                    txt(mut v, "file", shorten(drum_sound_text(d, lane), 48), 12.0, if own { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if own { c_soft() } else { c_muted() })
+                    v.space()
+                    if own { link(mut v, "reset", "Built-in", c_muted(), Msg.DrumSoundReset { lane: lane.to_i64() }) }
+                    link(mut v, "pick", "Choose…", c_soft(), Msg.DrumSoundPick { lane })
+                }
+            }
+        }
+        txt(mut v, "hint", "A folder is matched by name: kick, snare, rim, stick, hat, pedal, open, tom 1–3 or floor, ride, bell, crash.", 11.0, ui.FACE_REGULAR, c_muted())
     }
 }

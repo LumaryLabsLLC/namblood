@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,27 @@ struct Events
     return &static_cast<Events*>(l->ctx)->evs[i].header;
   }
 };
+
+struct MidiEvents
+{
+  std::vector<clap_event_midi_t> evs;
+  static uint32_t size(const clap_input_events_t* l) { return uint32_t(static_cast<MidiEvents*>(l->ctx)->evs.size()); }
+  static const clap_event_header_t* get(const clap_input_events_t* l, uint32_t i)
+  {
+    return &static_cast<MidiEvents*>(l->ctx)->evs[i].header;
+  }
+};
+
+clap_event_midi_t midi(uint8_t a, uint8_t b, uint8_t c)
+{
+  clap_event_midi_t m{};
+  m.header = {sizeof(m), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0};
+  m.port_index = 0;
+  m.data[0] = a;
+  m.data[1] = b;
+  m.data[2] = c;
+  return m;
+}
 
 bool out_push(const clap_output_events_t*, const clap_event_header_t*) { return true; }
 
@@ -254,6 +276,56 @@ int main(int argc, char** argv)
     usleep(10000);
   }
   CHECK(std::fabs(v + 6.0) < 1e-6, "which plays in the plugin (volume %.1f dB)", v);
+
+  // MIDI from the DAW: the editor asks to learn the volume, a controller moves, and from then on
+  // it sets the volume. The mappings are kept in a folder of the test's own.
+  {
+    const auto* notes = static_cast<const clap_plugin_note_ports_t*>(p->get_extension(p, CLAP_EXT_NOTE_PORTS));
+    clap_note_port_info_t info{};
+    CHECK(notes && notes->count(p, true) == 1 && notes->get(p, 0, true, &info) && (info.supported_dialects & CLAP_NOTE_DIALECT_MIDI),
+          "the plugin takes MIDI in");
+    const char* was_home = std::getenv("HOME");
+    const std::string home_saved = was_home ? was_home : "";
+    const std::string midi_home = dir + "namblood-midi-test-" + std::to_string(getpid());
+    setenv("HOME", midi_home.c_str(), 1);
+    const std::string learn = "{\"t\":\"ml\",\"target\":1}\n";
+    ::write(fd, learn.data(), learn.size());
+    for (int i = 0; i < 20; ++i)
+    {
+      if (callback_requested.exchange(false))
+        p->on_main_thread(p);
+      usleep(10000);
+    }
+    MidiEvents mev;
+    clap_input_events_t miev{&mev, MidiEvents::size, MidiEvents::get};
+    proc.in_events = &miev;
+    std::vector<float> sink;
+    auto send = [&](std::vector<clap_event_midi_t> evs) {
+      mev.evs = std::move(evs);
+      p->process(p, &proc);
+      mev.evs.clear();
+      for (int i = 0; i < 20 && !callback_requested.load(); ++i)
+        usleep(5000);
+      if (callback_requested.exchange(false))
+        p->on_main_thread(p);
+    };
+    send({midi(0xB0, 21, 64)}); // learned
+    send({midi(0xB0, 21, 127)});
+    CHECK(params->get_value(p, 1, &v) && v > 11.9, "a learned controller turns the volume up (%.1f dB)", v);
+    send({midi(0xB0, 21, 0)});
+    CHECK(params->get_value(p, 1, &v) && v < -39.9, "and down (%.1f dB)", v);
+    send({midi(0xB1, 21, 127)});
+    CHECK(params->get_value(p, 1, &v) && v < -39.9, "on its own channel only");
+    send({midi(0xC0, 4, 0)});
+    const std::string pc_line = wait_for(fd, p, "{\"t\":\"pc\"");
+    CHECK(pc_line.find("\"v\":4") != std::string::npos, "a program change asks the editor for preset 5");
+    std::error_code ec;
+    CHECK(std::filesystem::exists(midi_home + "/Library/Application Support/NAM Blood/midi.json"), "the mapping is kept");
+    std::filesystem::remove_all(midi_home, ec);
+    setenv("HOME", home_saved.c_str(), 1);
+    proc.in_events = &iev;
+    params->get_value(p, 1, &v);
+  }
 
   // The editor replaces the rig: an empty one.
   const std::string empty = "{\"t\":\"state\",\"rig\":{\"format\":\"namblood-preset\",\"name\":\"Empty\",\"blocks\":[]}}\n";

@@ -74,6 +74,25 @@ pub extern service Namb {
     fn drum_fill() = "namb_drum_fill"
     fn drum_tap() = "namb_drum_tap"
     fn drum_hit(lane: i32, vel: i32) = "namb_drum_hit"
+    fn drum_sound_set(lane: i32, paths: [u8]) -> i32 = "namb_drum_sound_set"
+    fn drum_sound_clear(lane: i32) = "namb_drum_sound_clear"
+    fn drum_sound_folder(dir: [u8]) -> i32 = "namb_drum_sound_folder"
+    fn drum_sounds(mut buf: [u8]) -> u64 = "namb_drum_sounds"
+    fn midi_open() -> i32 = "namb_midi_open"
+    fn midi_sources(mut buf: [u8]) -> u64 = "namb_midi_sources"
+    fn midi_count() -> i32 = "namb_midi_count"
+    fn midi_info(index: i32, mut buf: [u8]) -> u64 = "namb_midi_info"
+    fn midi_remove(index: i32) = "namb_midi_remove"
+    fn midi_set_mode(index: i32, mode: i32) = "namb_midi_set_mode"
+    fn midi_learn(target: i32) = "namb_midi_learn"
+    fn midi_learning() -> i32 = "namb_midi_learning"
+    fn midi_version() -> u32 = "namb_midi_version"
+    fn midi_changes() -> u32 = "namb_midi_changes"
+    fn midi_last(mut buf: [u8]) -> u64 = "namb_midi_last"
+    fn midi_take_preset() -> i32 = "namb_midi_take_preset"
+    fn midi_programs() -> i32 = "namb_midi_programs"
+    fn midi_set_programs(on: i32) = "namb_midi_set_programs"
+    fn midi_reload() = "namb_midi_reload"
 }
 
 // Parameter ids, as in `namb.h`.
@@ -95,6 +114,8 @@ pub const P_DRUM_FILL_EVERY: u64 = 16
 pub const P_TUNER: u64 = 17
 pub const P_TUNER_MUTE: u64 = 18
 pub const P_TUNER_REF: u64 = 19
+pub const P_METRO: u64 = 20
+pub const P_METRO_DB: u64 = 21
 
 // Per-block parameter ids, as in `namb.h`.
 pub const B_ENABLED: i32 = 0
@@ -147,6 +168,8 @@ pub const M_DRUM_KIT: i32 = 10
 pub const M_DRUM_HOST: i32 = 11
 pub const M_TUNER_HZ: i32 = 12
 pub const M_TUNER_DB: i32 = 13
+pub const M_METRO_BEAT: i32 = 14
+pub const M_MIDI_VERSION: i32 = 15
 
 priv const TEXT_CAP: u64 = 8192
 
@@ -179,6 +202,14 @@ pub fn device_names(capture: bool) -> Vec<str> needs { Namb } {
 pub fn block_info_text(ix: u64) -> str needs { Namb } {
     let i = ix.to_i32()
     read_text { mut b => Namb.block_info(i, mut b) }
+}
+
+pub fn drum_sounds_text() -> str needs { Namb } { read_text { mut b => Namb.drum_sounds(mut b) } }
+pub fn midi_sources_text() -> str needs { Namb } { read_text { mut b => Namb.midi_sources(mut b) } }
+pub fn midi_last_text() -> str needs { Namb } { read_text { mut b => Namb.midi_last(mut b) } }
+pub fn midi_info_text(ix: u64) -> str needs { Namb } {
+    let i = ix.to_i32()
+    read_text { mut b => Namb.midi_info(i, mut b) }
 }
 
 pub fn preset_name_text() -> str needs { Namb } {

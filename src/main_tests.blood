@@ -621,3 +621,78 @@ test "clicking the IN jack opens the input's settings" {
     }
     assert s.io == IO_IN
 }
+
+test "Delete and Backspace remove the selected block" {
+    let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
+    let sh = ui.FakeShell {}
+    let s = App { chain: [BlockView { name: "A", uid: 1, row: 0, col: 0 }], inputs: ["In"], outputs: ["Out"], sel: .Some(0) }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let keys: Vec<ui.Input> = [ui.Input.Key { key: .Delete }, ui.Input.Key { key: .Backspace }]
+    for ev in keys {
+        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
+            match move m {
+                Msg.RemoveBlock => { a.status = "${a.status}x" }
+                _ => {}
+            }
+            c
+        }
+    }
+    assert s.status == "xx"
+}
+
+test "the block menu offers what fits the block" {
+    let s = App { chain: [BlockView { name: "A", uid: 1, row: 0, col: 0 }], inputs: ["In"], outputs: ["Out"] }
+    s.menu = .Some(BlockMenu { ix: 0, x: 100.0, y: 100.0 })
+    let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Escape closes it.
+    w.input_with(mut s, ui.Input.Key { key: .Escape }, draw) { mut a, move m, move c =>
+        match move m {
+            Msg.CloseMenu => { a.menu = .None }
+            _ => {}
+        }
+        c
+    }
+    assert s.menu.is_none()
+}
+
+test "the instrument filter keeps bass tones apart" {
+    let bass = Tone { title: "SVT", tags: "clean, bass" }
+    let gtr = Tone { title: "Fender Bassman", tags: "clean, vintage" }
+    assert fits_instrument(bass, INST_BASS)
+    assert !fits_instrument(gtr, INST_BASS)
+    assert fits_instrument(gtr, INST_GUITAR)
+    assert !fits_instrument(bass, INST_GUITAR)
+    assert fits_instrument(bass, INST_ANY)
+    assert instrument_tag(INST_BASS) == "bass"
+    assert keep_instrument([bass.clone(), gtr.clone()], INST_GUITAR).len() == 1
+}
+
+test "MIDI mappings read and name themselves" {
+    let m = parse_midi_map("257\t0\t0\t80\t1")
+    assert m.target == MIDI_BLOCK + 1
+    assert m.num == 80
+    assert m.mode == 1
+    assert midi_control_text(m) == "CC 80 · ch 1"
+    assert midi_control_text(MidiMap { kind: 1, ch: -1, num: 60 }) == "Note C4 · any ch"
+    assert midi_is_switch(MIDI_BLOCK + 3)
+    assert midi_is_switch(P_BYPASS.to_i64())
+    assert !midi_is_switch(P_OUTPUT.to_i64())
+    assert !midi_is_switch(MIDI_TAP)
+    let s = App {}
+    assert midi_target_name(s, MIDI_TAP) == "Tap tempo"
+    assert midi_target_name(s, P_OUTPUT.to_i64()) == "Volume"
+    assert midi_target_name(s, MIDI_BLOCK) == "Block 1 (empty)"
+}
+
+test "the kit's own sounds read per piece" {
+    let d = Drums { sounds: parse_drum_sounds("/k/Kick.wav\n/s/a.wav\t/s/b.wav\n\n") }
+    assert d.sounds.len() == DRUM_LANES
+    assert drum_own_sound(d, 0)
+    assert !drum_own_sound(d, 2)
+    assert drum_own_count(d) == 2
+    assert drum_sound_text(d, 0) == "Kick"
+    assert drum_sound_text(d, 1) == "a + 1 more"
+    assert drum_sound_text(d, 5) == "Built-in"
+}

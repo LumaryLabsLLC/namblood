@@ -155,6 +155,20 @@ pub struct Rig {
 pub enum Job { Idle, List, Tone, Download, SignIn, Browse }
 
 /// The TONE3000 library, browsed from the quick picker.
+/// A block's right-click menu: the block and where the click was.
+@derive(Eq, Show)
+pub struct BlockMenu {
+    pub ix: u64 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub const MENU_TOGGLE: u64 = 0
+pub const MENU_REPLACE: u64 = 1
+pub const MENU_LEFT: u64 = 2
+pub const MENU_RIGHT: u64 = 3
+pub const MENU_REMOVE: u64 = 4
+
 pub struct Library {
     pub tab: u64 = LIB_TRENDING
     /// The search box as typed, and the text of the list on screen.
@@ -164,6 +178,8 @@ pub struct Library {
     pub query_rev: u64 = 0
     /// The gear filter chip.
     pub gear: u64 = 0
+    /// The instrument filter: any, guitar or bass.
+    pub instrument: u64 = INST_ANY
     /// A list request waits for the running job.
     pub stale: bool = false
     pub tones: Vec<Tone> = []
@@ -218,6 +234,15 @@ pub struct App {
     /// The drums' chain shows (it also shows whenever it holds a block).
     pub show_drum_chain: bool = false
     pub tuner: Tuner = Tuner {}
+    /// The open block menu, if any.
+    pub menu: Option<BlockMenu> = .None
+    /// The metronome: on, its level (dB), and the beat of the bar it last clicked (-1 off).
+    pub metro: bool = false
+    pub metro_db: f32 = -6.0
+    pub metro_beat: i64 = -1
+    /// Scrolling over the tempo: what is left over below one BPM.
+    pub wheel_acc: f32 = 0.0
+    pub midi: Midi = Midi {}
     /// Changed since the preset was loaded or saved; and whether undo / redo have a step.
     pub dirty: bool = false
     pub can_undo: bool = false
@@ -316,6 +341,23 @@ pub enum Msg {
     SearchNow
     ClearSearch
     GearFilter { ix: u64 }
+    InstrumentFilter { ix: u64 }
+    /// A right-click on block `ix` at (x, y): its menu.
+    BlockMenu { ix: u64, x: f32, y: f32 }
+    CloseMenu
+    /// The metronome on or off.
+    Metronome
+    /// The tempo by `by` BPM (the arrows), or by a scroll of `dy` points.
+    TempoStep { by: i64 }
+    TempoWheel { dy: f32, precise: bool }
+    MidiWindow { open: bool }
+    /// Waits for a control to move for `target` (-1 stops waiting).
+    MidiLearn { target: i64 }
+    MidiRemove { ix: u64 }
+    MidiMode { ix: u64, mode: u64 }
+    MidiPrograms
+    /// An entry of the block menu (`MENU_*`).
+    MenuPick { id: u64 }
     OpenTone { ix: u64 }
     CloseTone
     LoadCapture { ix: u64, replace: bool }
@@ -343,6 +385,12 @@ pub enum Msg {
     DrumClear
     /// Plays one lane's sound.
     DrumHit { lane: u64 }
+    DrumSounds { open: bool }
+    /// Picks files for a piece of the kit.
+    DrumSoundPick { lane: u64 }
+    /// Back to the built-in kit's sound (-1: every piece).
+    DrumSoundReset { lane: i64 }
+    DrumSoundFolder
     DrumNaming { open: bool }
     /// Bar 2 repeats bar 1 again.
     DrumBar2Same
@@ -795,6 +843,7 @@ pub fn knob_range(id: u64) -> Range {
     if id == P_OUTPUT { return Range { min: -40.0, max: 12.0 } }
     if id == P_GATE { return Range { min: -100.0, max: -20.0 } }
     if id == P_DRUM_TEMPO { return Range { min: 40.0, max: 240.0 } }
+    if id == P_METRO_DB { return Range { min: -40.0, max: 6.0 } }
     if id == P_DRUM_LEVEL { return Range { min: -40.0, max: 6.0 } }
     if id == P_DRUM_SWING { return Range { min: 50.0, max: 75.0 } }
     Range { min: 0.0, max: 10.0 }
@@ -962,7 +1011,6 @@ priv fn draw_topbar(s: App, mut v: ui.View<Msg>) {
         }
         account_chip(s, mut v)
         zoom_control(s, mut v)
-        tuner_button(s, mut v)
         settings_button(s, mut v)
         if s.linked {
             // The editor of a plugin: the DAW runs the audio.
@@ -1062,16 +1110,31 @@ priv fn cable_ink(live: bool) -> ui.Color { if live { c_soft() } else { c_line()
 
 /// The cable cell before column `k`: horizontal runs, and the vertical drops of splits and merges.
 priv fn cable_cell(mut v: ui.View<Msg>, ix: u64, c: Cable) {
-    v.canvas("cable${ix}", ui.Size { w: CABLE_W, h: CELL_H }) { mut g, _ =>
-        let w = g.bounds.w
-        let h = g.bounds.h
-        let cx = w * 0.5
-        let cy = h * 0.5
-        let st = ui.canvas.StrokeStyle { width: 2.0, ink: cable_ink(c.live), caps: ui.CAP_ROUND }
-        if c.left { g.line(ui.canvas.Pt.new(0.0, cy), ui.canvas.Pt.new(cx, cy), st) }
-        if c.right { g.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(w, cy), st) }
-        if c.top { g.line(ui.canvas.Pt.new(cx, 0.0), ui.canvas.Pt.new(cx, cy), st) }
-        if c.bottom { g.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx, h), st) }
+    v.stack("cable${ix}", ui.Box { w: .Fixed { pt: CABLE_W }, h: .Fixed { pt: CELL_H } }) { mut v =>
+        // Across: laid out like the cable through the slots, so the whole row lands on the same
+        // pixels at any zoom.
+        if c.left || c.right {
+            v.col("across", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                v.row("w", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 } }) { mut v =>
+                    let ink = v.style(ui.Style { bg: .Some(cable_ink(c.live)) })
+                    let none = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+                    v.rect("l", ui.Box { w: .Fill, h: .Fill, style: if c.left { ink } else { none } })
+                    v.rect("r", ui.Box { w: .Fill, h: .Fill, style: if c.right { ink } else { none } })
+                }
+            }
+        }
+        // Up and down, to a branch row.
+        if c.top || c.bottom {
+            v.canvas("cable", ui.Size { w: CABLE_W, h: CELL_H }) { mut g, _ =>
+                let w = g.bounds.w
+                let h = g.bounds.h
+                let cx = w * 0.5
+                let cy = h * 0.5
+                let st = ui.canvas.StrokeStyle { width: 2.0, ink: cable_ink(c.live), caps: ui.CAP_ROUND }
+                if c.top { g.line(ui.canvas.Pt.new(cx, 0.0), ui.canvas.Pt.new(cx, cy), st) }
+                if c.bottom { g.line(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx, h), st) }
+            }
+        }
     }
 }
 
@@ -1162,6 +1225,16 @@ priv fn block_card(s: App, mut v: ui.View<Msg>, ix: u64, b: BlockView) {
 
 priv fn drag_handlers(mut v: ui.View<Msg>, ix: u64) {
     v.on_click(Msg.SelectBlock { ix })
+    // A right-click, or a Control-click, opens the block's menu where the pointer is.
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, clicks } => {
+                let right = match button { .Right => true, .Left => ev.mods.ctrl, _ => false }
+                if right { .Send(Msg.BlockMenu { ix, x: ev.x, y: ev.y }) } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
     // A slot's step, not the card's size: the card is narrower than its slot.
     let w = grid_stride(v.width()) - CABLE_W
     let h = CELL_H - ROW_PAD
@@ -1378,19 +1451,6 @@ priv fn draw_grid(s: App, mut v: ui.View<Msg>) {
                 if n >= 4 { draw_row(s, mut v, 3, used.clone(), stride) }
             }
         }
-        // What can open or close below: one more row, the last row while it is empty, and the
-        // drums' chain.
-        let can_hide = n > 1 && !used[n - 1]
-        v.row("adds", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: JACK_W + CABLE_W, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-            if n < ROWS { add_button(mut v, "add_row", if n == 2 { "Add path B" } else { "Add row" }, Msg.ShowRows { n: n + 1 }) }
-            if can_hide { link(mut v, "less", "Remove row ${n}", c_muted(), Msg.ShowRows { n: n - 1 }) }
-            v.space()
-            if !shows_drum_chain(s) {
-                add_button(mut v, "add_d", "Drum effects", Msg.ShowDrumChain { open: true })
-            } else if !drum_chain_used(s.chain) {
-                link(mut v, "hide_d", "Remove drum effects", c_muted(), Msg.ShowDrumChain { open: false })
-            }
-        }
         if shows_drum_chain(s) { draw_drum_chain(s, mut v, stride) }
     }
 }
@@ -1409,6 +1469,24 @@ priv fn draw_drum_chain(s: App, mut v: ui.View<Msg>, stride: f32) {
                 if k < COLS { slot_cell(s, mut v, DRUM_ROW, k, Cable { left: true, right: true, live: true }) }
             }
             jack(s, mut v, "out", "MIX", true, IO_DRUMS)
+        }
+    }
+}
+
+/// How many rows of the grid show: fewer (while the last is empty), the count, more.
+priv fn rows_control(s: App, mut v: ui.View<Msg>) {
+    let n = rows_shown(s)
+    let used = rows_used(s.chain)
+    let can_less = n > 1 && !used[n - 1]
+    v.row("rows", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        txt(mut v, "l", "Rows", 12.0, ui.FACE_MEDIUM, c_soft())
+        let st = v.style(ui.Style { border_w: 1.0, border: .Some(c_line()), radius: 8.0, corners: .Rounded, pad: ui.Insets.xy(2.0, 2.0) })
+        v.row("step", ui.Box { w: .Hug, gap: 0.0, align: .Center, style: st }) { mut v =>
+            zoom_button(mut v, "less", "−", can_less, Msg.ShowRows { n: if n > 1 { n - 1 } else { 1 } })
+            v.row("n", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+                txt(mut v, "t", "${n}", 12.0, ui.FACE_TABULAR_MONO, c_text())
+            }
+            zoom_button(mut v, "more", "+", n < ROWS, Msg.ShowRows { n: n + 1 })
         }
     }
 }
@@ -1608,8 +1686,11 @@ priv fn draw_chain(s: App, mut v: ui.View<Msg>) {
             if s.drag is .Some(d) && (d.to_row != d.row || d.to_col != d.col) {
                 txt(mut v, "count", "Drop on ${slot_name(d.to_row, d.to_col)}", 11.0, ui.FACE_MEDIUM, c_blood())
             } else {
+                rows_control(s, mut v)
+                v.row("dfx", ui.Box { w: .Fixed { pt: 166.0 } }) { mut v =>
+                    ui.kit.switch_compact(mut v, "dfx", "Drum effects", shows_drum_chain(s), Msg.ShowDrumChain { open: !shows_drum_chain(s) }, .Dark)
+                }
                 button(mut v, "addblock", "+ Add block  ⌘K", .Secondary, Msg.OpenPicker { replace: false })
-                txt(mut v, "count", "${s.chain.len()} ${if s.chain.len() == 1 { "block" } else { "blocks" }}", 11.0, ui.FACE_TABULAR_MONO, c_muted())
             }
         }
         draw_grid(s, mut v)
@@ -2077,10 +2158,10 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
             v.on_key(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, Msg.Redo)
         }
         // With a block selected: Backspace removes it and B bypasses it (as in Cortex Control).
-        if !s.settings && !s.picker && !s.drums.open && s.kedit.id == NO_KNOB && s.sel is .Some(i) && i < s.chain.len() {
-            v.on_key(.Backspace, ui.Mods {}, Msg.RemoveBlock)
-            v.on_key(.Delete, ui.Mods {}, Msg.RemoveBlock)
-            v.on_key(.Char { ch: 98u32 }, ui.Mods {}, Msg.ToggleBlock { ix: i })
+        if !s.settings && !s.picker && !s.drums.open && s.menu.is_none() && s.kedit.id == NO_KNOB && s.sel is .Some(i) && i < s.chain.len() {
+            v.key(.Backspace, ui.Mods {}, Msg.RemoveBlock)
+            v.key(.Delete, ui.Mods {}, Msg.RemoveBlock)
+            v.key(.Char { ch: 98u32 }, ui.Mods {}, Msg.ToggleBlock { ix: i })
         }
         draw_topbar(s, mut v)
         v.row("body", ui.Box { h: .Fill }) { mut v =>
@@ -2093,16 +2174,13 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
             }
         }
         if !s.settings { draw_master(s, mut v) }
-        if !s.status.is_empty() {
-            let bar = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 8.0 } })
-            v.row("status", ui.Box { style: bar, align: .Center }) { mut v =>
-                txt(mut v, "t", s.status, 12.0, ui.FACE_REGULAR, if s.status_bad { c_blood() } else { c_muted() })
-            }
-        }
+        draw_footer(s, mut v)
     }
         if s.picker && !s.settings { draw_picker(s, mut v) }
         if s.drums.open && !s.settings { draw_drums(s, mut v) }
         if s.tuner.open && !s.settings { draw_tuner(s, mut v) }
+        if s.midi.open && !s.settings { draw_midi(s, mut v) }
+        if s.menu is .Some(m) && m.ix < s.chain.len() && !s.settings { draw_block_menu(s, m.clone(), mut v) }
     }
 }
 
@@ -2145,7 +2223,11 @@ priv fn draw_picker(s: App, mut v: ui.View<Msg>) {
                     picker_tone(s, t.clone(), mut v)
                 } else {
                     v.col("filters", ui.Box { pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 4.0 }, gap: 10.0 }) { mut v =>
-                        ui.kit.segments(mut v, "tabs", ["Hot", "New", "Liked", "Saved", "Mine"], s.lib.tab, 360.0, .Dark) { ix => Msg.LibTab { ix } }
+                        v.row("lists", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                            ui.kit.segments(mut v, "tabs", ["Hot", "New", "Liked", "Saved", "Mine"], s.lib.tab, 360.0, .Dark) { ix => Msg.LibTab { ix } }
+                            v.space()
+                            ui.kit.segments(mut v, "inst", instrument_labels(), s.lib.instrument, 210.0, .Dark) { ix => Msg.InstrumentFilter { ix } }
+                        }
                         v.row("chips", ui.Box { gap: 4.0 }) { mut v =>
                             let labels = gear_filter_labels()
                             for i in 0..labels.len() { gear_chip(s, mut v, i, labels[i].clone()) }
@@ -2516,6 +2598,10 @@ priv fn set_zoom(mut s: App, pct: u64) needs { Namb } {
 priv fn records_step(m: Msg) -> bool {
     match m {
         Msg.Heartbeat => false
+        Msg.DrumSounds { open } => false
+        Msg.DrumSoundPick { lane } => false
+        Msg.DrumSoundReset { lane } => false
+        Msg.DrumSoundFolder => false
         Msg.Undo => false
         Msg.Redo => false
         Msg.KnobField { id, change } => false
@@ -2524,6 +2610,15 @@ priv fn records_step(m: Msg) -> bool {
         Msg.CancelKnob => false
         Msg.TunerWindow { open } => false
         Msg.WindowDrag { phase } => false
+        Msg.BlockMenu { ix, x, y } => false
+        Msg.CloseMenu => false
+        Msg.TempoWheel { dy, precise } => false
+        Msg.MidiWindow { open } => false
+        Msg.MidiLearn { target } => false
+        Msg.MidiRemove { ix } => false
+        Msg.MidiMode { ix, mode } => false
+        Msg.MidiPrograms => false
+        Msg.InstrumentFilter { ix } => false
         Msg.TunerStyle { ix } => false
         Msg.TunerMute => false
         Msg.TunerRef { by } => false
@@ -2692,7 +2787,8 @@ priv fn fetch_list(mut s: App, mut cmds: ui.Cmds<Msg>) needs { T3k } {
     }
     let q = std.bytes.of_str(s.lib.query)
     let g = std.bytes.of_str(gear_filter_id(s.lib.gear))
-    begin(mut s, .List, T3k.begin_search(s.lib.tab.to_i32(), s.lib.page.to_i32(), q, g), mut cmds)
+    let t = std.bytes.of_str(instrument_tag(s.lib.instrument))
+    begin(mut s, .List, T3k.begin_search(s.lib.tab.to_i32(), s.lib.page.to_i32(), q, g, t), mut cmds)
 }
 
 /// Runs the typed search now, from page 1, unless it is already on screen.
@@ -2740,7 +2836,7 @@ priv fn finish_one(mut s: App, job: Job, state: i32, mut cmds: ui.Cmds<Msg>) nee
         Job.List => {
             // A newer request (another tab, filter or search) replaces this page.
             if s.lib.stale { return }
-            s.lib.tones = move rec.tones
+            s.lib.tones = keep_instrument(rec.tones, s.lib.instrument)
             s.lib.page = rec.page
             s.lib.pages = rec.pages
         }
@@ -2800,6 +2896,7 @@ priv fn knob_value(s: App, id: u64) -> f32 {
         return 0.0
     }
     if is_drum_knob(id) { return drum_value(s.drums, id) }
+    if id == P_METRO_DB { return s.metro_db }
     rig_value(s.rig, id)
 }
 
@@ -2831,6 +2928,11 @@ priv fn knob_set(mut s: App, id: u64, value: f32) needs { Namb } {
     }
     if is_drum_knob(id) {
         apply_drum_knob(mut s.drums, id, value)
+        set_param(id, value)
+        return
+    }
+    if id == P_METRO_DB {
+        s.metro_db = value
         set_param(id, value)
         return
     }
@@ -3087,10 +3189,15 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
                 s.meters = read_meters()
                 read_drum_meters(mut s.drums)
             }
+            midi_poll(mut s, mut cmds)
+            s.metro_beat = if s.metro && (s.running || s.linked) { Namb.meter(M_METRO_BEAT).to_i64() } else { -1 }
             if s.tuner.open && (s.running || s.linked) { tuner_read(mut s.tuner, Namb.meter(M_TUNER_HZ).to_f32()) }
             if s.lib.job != Job.Idle { finish_job(mut s, mut cmds) }
-            if s.running || s.lib.job != Job.Idle {
+            if s.running || s.lib.job != Job.Idle || s.midi.open {
                 cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+            } else if !s.midi.sources.is_empty() || !s.midi.maps.is_empty() {
+                // Audio is off, but a MIDI control can still change things: look now and then.
+                cmds.after(std.time.millis(250), Msg.Tick)
             } else {
                 s.ticking = false
             }
@@ -3207,6 +3314,10 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             say(mut s, "The drums' chain: click a slot to add a capture or an IR to the drums.")
         }
         Msg.ShowDrumChain { open } => {
+            if !open && drum_chain_used(s.chain) {
+                complain(mut s, "Move or remove the drum effects first.")
+                return
+            }
             s.show_drum_chain = open
             if !open && s.slot is .Some(sl) && sl.row == DRUM_ROW { s.slot = .None }
         }
@@ -3226,6 +3337,35 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
         Msg.DrumClear => {
             Namb.drum_clear(s.drums.part.to_i32())
             read_drums(mut s)
+        }
+        Msg.DrumSounds { open } => { s.drums.sounds_open = open }
+        Msg.DrumSoundPick { lane } => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Sounds for the ${drum_lane_name(lane).lower()}")
+                prompt: .Some("Use")
+                allows_multiple: true
+                allowed_extensions: ["wav", "aif", "aiff", "flac", "mp3"]
+            }
+            let r = try ui.desktop.open_files(opts)
+            if r is .Ok(o) && o is .Some(paths) && !paths.is_empty() {
+                let joined = ""
+                for p in paths { joined = if joined.is_empty() { p.clone() } else { "${joined}\n${p}" } }
+                if Namb.drum_sound_set(lane.to_i32(), std.bytes.of_str(joined)) != 0i32 { complain(mut s, engine_error()) }
+                s.drums.sounds = parse_drum_sounds(drum_sounds_text())
+                if s.running { Namb.drum_hit(lane.to_i32(), VEL_ON.to_i32()) }
+            }
+        }
+        Msg.DrumSoundReset { lane } => {
+            Namb.drum_sound_clear(lane.to_i32())
+            s.drums.sounds = parse_drum_sounds(drum_sounds_text())
+        }
+        Msg.DrumSoundFolder => {
+            let opts = ui.desktop.OpenFileOptions { title: .Some("A folder of drum sounds"), prompt: .Some("Use"), can_choose_files: false, can_choose_directories: true }
+            let r = try ui.desktop.open_files(opts)
+            if r is .Ok(o) && o is .Some(paths) && paths.get_cloned(0) is .Some(dir) {
+                if Namb.drum_sound_folder(std.bytes.of_str(dir)) == 0i32 { complain(mut s, engine_error()) }
+                s.drums.sounds = parse_drum_sounds(drum_sounds_text())
+            }
         }
         Msg.DrumHit { lane } => {
             if !s.running && !s.linked { start_audio(mut s, mut cmds) }
@@ -3355,6 +3495,89 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             s.lib.query_rev += 1
             run_search(mut s, mut cmds)
         }
+        Msg.InstrumentFilter { ix } => {
+            if ix == s.lib.instrument { return }
+            s.lib.instrument = ix
+            s.lib.page = 1
+            s.lib.pages = 1
+            fetch_list(mut s, mut cmds)
+        }
+        Msg.BlockMenu { ix, x, y } => {
+            if ix >= s.chain.len() { return }
+            s.sel = .Some(ix)
+            s.io = 0
+            s.slot = .None
+            s.menu = .Some(BlockMenu { ix, x, y })
+        }
+        Msg.CloseMenu => { s.menu = .None }
+        Msg.MidiWindow { open } => {
+            commit_knob(mut s)
+            s.midi.open = open
+            if open {
+                s.picker = false
+                s.drums.open = false
+                s.menu = .None
+                if !s.linked { s.midi.sources = midi_source_list() }
+                read_midi(mut s.midi)
+                ensure_tick(mut s, mut cmds)
+            } else if s.midi.learning >= 0 {
+                Namb.midi_learn(-1i32)
+                s.midi.learning = -1
+            }
+        }
+        Msg.MidiLearn { target } => {
+            Namb.midi_learn(target.to_i32())
+            s.midi.learning = target
+            ensure_tick(mut s, mut cmds)
+        }
+        Msg.MidiRemove { ix } => {
+            Namb.midi_remove(ix.to_i32())
+            read_midi(mut s.midi)
+        }
+        Msg.MidiMode { ix, mode } => {
+            Namb.midi_set_mode(ix.to_i32(), mode.to_i32())
+            read_midi(mut s.midi)
+        }
+        Msg.MidiPrograms => {
+            Namb.midi_set_programs(if s.midi.programs { 0i32 } else { 1i32 })
+            read_midi(mut s.midi)
+        }
+        Msg.Metronome => {
+            let on = !s.metro
+            if on && !s.running && !s.linked {
+                start_audio(mut s, mut cmds)
+                if !s.running { return }
+            }
+            s.metro = on
+            set_param(P_METRO_DB, s.metro_db)
+            set_param(P_METRO, bool_param(on))
+            if on { ensure_tick(mut s, mut cmds) } else { s.metro_beat = -1 }
+        }
+        Msg.TempoStep { by } => {
+            commit_knob(mut s)
+            knob_set(mut s, P_DRUM_TEMPO, std.num.clamp<f32>(std.f32.round(s.drums.tempo) + by.to_f32(), 40.0, 240.0))
+        }
+        Msg.TempoWheel { dy, precise } => {
+            // A mouse wheel moves one BPM a notch; a trackpad one BPM for every 6 points.
+            let step: f32 = if precise { 6.0 } else { 1.0 }
+            s.wheel_acc = s.wheel_acc + dy / step
+            let whole = if s.wheel_acc >= 1.0 || s.wheel_acc <= -1.0 { std.f32.round(s.wheel_acc) } else { 0.0 }
+            if whole != 0.0 {
+                s.wheel_acc = s.wheel_acc - whole
+                knob_set(mut s, P_DRUM_TEMPO, std.num.clamp<f32>(std.f32.round(s.drums.tempo) + whole, 40.0, 240.0))
+            }
+        }
+        Msg.MenuPick { id } => {
+            let .Some(m) = s.menu else { return }
+            s.menu = .None
+            if m.ix >= s.chain.len() { return }
+            s.sel = .Some(m.ix)
+            if id == MENU_TOGGLE { handle(mut s, Msg.ToggleBlock { ix: m.ix }, mut cmds) }
+            else if id == MENU_REPLACE { handle(mut s, Msg.OpenPicker { replace: true }, mut cmds) }
+            else if id == MENU_LEFT { handle(mut s, Msg.MoveBlock { right: false }, mut cmds) }
+            else if id == MENU_RIGHT { handle(mut s, Msg.MoveBlock { right: true }, mut cmds) }
+            else if id == MENU_REMOVE { handle(mut s, Msg.RemoveBlock, mut cmds) }
+        }
         Msg.GearFilter { ix } => {
             if ix == s.lib.gear { return }
             s.lib.gear = ix
@@ -3470,6 +3693,10 @@ pub fn initial_state() -> App needs { Namb, T3k } {
     }
     sync_rig(s.rig)
     read_drums(mut s)
+    // MIDI: the app listens to every device; a plugin's editor gets the DAW's through the plugin.
+    if !s.linked && Namb.midi_open() == 0i32 { s.midi.sources = midi_source_list() }
+    read_midi(mut s.midi)
+    s.midi.changes = Namb.midi_changes()
     s.presets = parse_preset_list(presets_text())
     T3k.init()
     refresh_account(mut s)
@@ -3479,7 +3706,7 @@ pub fn initial_state() -> App needs { Namb, T3k } {
         if T3k.wait(2500) != T3K_BUSY {
             s.lib.job = .Idle
             if T3k.poll() == T3K_DONE {
-                s.lib.tones = parse_records(t3k_result_text()).tones
+                s.lib.tones = keep_instrument(parse_records(t3k_result_text()).tones, s.lib.instrument)
             } else {
                 s.lib.note = t3k_error_text()
             }
@@ -3606,4 +3833,260 @@ pub fn main() -> u8 {
             0u8
         }
     }
+}
+
+/// Keeps the tones that fit the instrument filter.
+pub fn keep_instrument(tones: [Tone], ix: u64) -> Vec<Tone> {
+    let out: Vec<Tone> = []
+    for t in tones { if fits_instrument(t, ix) { out.push(t.clone()) } }
+    out
+}
+
+priv const MENU_W: f32 = 200.0
+
+/// A block's right-click menu, at the pointer; a click anywhere else closes it.
+priv fn draw_block_menu(s: App, m: BlockMenu, mut v: ui.View<Msg>) {
+    let b = s.chain[m.ix].clone()
+    let catcher = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack("block_menu", ui.Box { w: .Fill, h: .Fill, style: catcher }) { mut v =>
+        v.on_click(Msg.CloseMenu)
+        v.key(.Escape, ui.Mods {}, Msg.CloseMenu)
+        // Kept inside the window: a menu near the right or bottom edge opens toward the middle.
+        let x = std.f32.min(m.x, v.width() - MENU_W - 8.0)
+        let y = std.f32.min(m.y, v.height() - 190.0)
+        v.col("place", ui.Box { pad: ui.Insets { left: std.f32.max(x, 8.0), top: std.f32.max(y, 8.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+            let st = v.style(ui.Style {
+                bg: .Some(c_raised())
+                border_w: 1.0
+                border: .Some(c_line_strong())
+                radius: 9.0
+                corners: .Rounded
+                pad: ui.Insets.all(5.0)
+                shadow_blur: 24.0
+                shadow_dy: 10.0
+                shadow_alpha: 0.5
+                fade_enter: true
+                enter_dy: -4.0
+            })
+            v.col("menu", ui.Box { w: .Fixed { pt: MENU_W }, gap: 1.0, style: st }) { mut v =>
+                v.describe_dialog()
+                menu_item(mut v, MENU_TOGGLE, if b.enabled { "Turn off" } else { "Turn on" }, "B", true, false)
+                menu_item(mut v, MENU_REPLACE, "Replace…", "", true, false)
+                menu_rule(mut v, "r1")
+                menu_item(mut v, MENU_LEFT, "Move left", "", b.col > 0, false)
+                menu_item(mut v, MENU_RIGHT, "Move right", "", b.col + 1 < COLS, false)
+                menu_rule(mut v, "r2")
+                menu_item(mut v, MENU_REMOVE, "Remove", "⌫", true, true)
+            }
+        }
+    }
+}
+
+priv fn menu_item(mut v: ui.View<Msg>, id: u64, label: str, keys: str, enabled: bool, danger: bool) {
+    let ink = if !enabled { c_muted().with_alpha(0.6) } else if danger { c_blood() } else { c_text() }
+    let st = v.style(ui.Style {
+        radius: 6.0
+        corners: .Rounded
+        pad: ui.Insets.xy(10.0, 6.0)
+        hover_bg: .Some(if enabled { c_line() } else { ui.Color.clear() })
+        pressed_bg: .Some(if enabled { c_line_strong() } else { ui.Color.clear() })
+    })
+    v.row_ix(id, ui.Box { align: .Center, gap: 8.0, style: st }) { mut v =>
+        if enabled { v.on_click(Msg.MenuPick { id }) } else { v.on_click(Msg.Noop) }
+        if enabled { v.describe_click_label(label) }
+        txt(mut v, "t", label, 13.0, ui.FACE_REGULAR, ink)
+        v.space()
+        if !keys.is_empty() { txt(mut v, "k", keys, 12.0, ui.FACE_REGULAR, c_muted()) }
+    }
+}
+
+priv fn menu_rule(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(c_line()) })
+    v.col(key, ui.Box { pad: ui.Insets.xy(6.0, 3.0) }) { mut v => v.rect("l", ui.Box { h: .Fixed { pt: 1.0 }, style: st }) }
+}
+
+// ---------------------------------------------------------------------------
+// The bar along the bottom: the tuner, MIDI, the tempo (tap it, type it, scroll it) and the
+// metronome; and, at the right, what went wrong, when something did.
+
+priv fn draw_footer(s: App, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets { left: 14.0, top: 0.0, right: 18.0, bottom: 0.0 } })
+    let rule = v.style(ui.Style { bg: .Some(c_line()) })
+    v.rect("foot_rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+    v.row("footer", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 4.0, style: bar }) { mut v =>
+        foot_button(mut v, "tuner", "Tuner", s.tuner.open, Msg.TunerWindow { open: true })
+        foot_rule(mut v, "r1")
+        foot_button(mut v, "midi", if s.midi.maps.is_empty() { "MIDI" } else { "MIDI · ${s.midi.maps.len()}" }, s.midi.open, Msg.MidiWindow { open: true })
+        foot_rule(mut v, "r2")
+        if s.drums.host {
+            txt(mut v, "host", "DAW", 11.0, ui.FACE_SEMIBOLD, c_muted())
+        } else {
+            foot_button(mut v, "tap", "Tap", false, Msg.DrumTap)
+        }
+        tempo_field(s, mut v)
+        foot_rule(mut v, "r3")
+        foot_button(mut v, "metro", "Metronome", s.metro, Msg.Metronome)
+        metro_button(s, mut v)
+        beat_lights(s, mut v)
+        if s.metro { foot_value(s, mut v, "mlevel", P_METRO_DB, "${fixed1(s.metro_db)} dB", 62.0) }
+        v.space()
+        if !s.status.is_empty() && s.status_bad {
+            txt(mut v, "problem", s.status, 12.0, ui.FACE_REGULAR, c_blood())
+        }
+    }
+}
+
+priv fn foot_button(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 6.0
+        corners: .Rounded
+        pad: ui.Insets.xy(8.0, 5.0)
+        hover_bg: .Some(c_raised())
+        pressed_bg: .Some(c_line())
+        color: .Some(if on { c_text() } else { c_soft() })
+        hover_color: .Some(c_text())
+    })
+    v.row(key, ui.Box { w: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        txt(mut v, "t", label.upper(), 11.0, ui.FACE_SEMIBOLD, if on { c_text() } else { c_soft() })
+    }
+}
+
+priv fn foot_rule(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(c_line()) })
+    v.col(key, ui.Box { w: .Hug, pad: ui.Insets.xy(6.0, 0.0) }) { mut v => v.rect("l", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: st }) }
+}
+
+/// A value in the bar that can be typed: click it, type, press Return.
+priv fn foot_value(s: App, mut v: ui.View<Msg>, key: str, id: u64, shown: str, w: f32) {
+    let editing = s.kedit.id == id
+    let fst = v.style(ui.Style {
+        bg: .Some(if editing { c_panel() } else { ui.Color.clear() })
+        hover_bg: .Some(c_raised())
+        border_w: 1.0
+        border: .Some(if editing { c_line_strong() } else { ui.Color.clear() })
+        radius: 5.0
+        corners: .Rounded
+        color: .Some(c_text())
+        caret_ink: .Some(c_blood())
+        font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO)
+        text_align: .Some(.Center)
+        pad: ui.Insets.xy(2.0, 0.0)
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        v.on_key(.Enter, ui.Mods {}, Msg.CommitKnob)
+        v.on_key(.Escape, ui.Mods {}, Msg.CancelKnob)
+        let f = if editing { s.kedit.field.clone() } else { ui.TextField { value: shown.clone() } }
+        v.text_field("value", shown, f, ui.FieldSpec { h: .Fixed { pt: 22.0 }, style: fst }) { move change => Msg.KnobField { id, change: FieldEdit { change: move change } } }
+    }
+}
+
+/// The tempo: type it, scroll over it, or step it with the arrows.
+priv fn tempo_field(s: App, mut v: ui.View<Msg>) {
+    v.row("tempo", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+        if !s.drums.host {
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Wheel { dx, dy, precise } => .Send(Msg.TempoWheel { dy, precise })
+                    _ => .Pass
+                }
+            }
+        }
+        let bpm = if s.drums.host { s.drums.tempo_now } else { s.drums.tempo }
+        if s.drums.host {
+            txt(mut v, "v", "${std.f32.round(bpm).to_i64()}", 12.0, ui.FACE_TABULAR_MONO, c_text())
+        } else {
+            foot_value(s, mut v, "bpm", P_DRUM_TEMPO, "${std.f32.round(bpm).to_i64()}", 40.0)
+        }
+        txt(mut v, "u", "BPM", 11.0, ui.FACE_MEDIUM, c_muted())
+        if !s.drums.host {
+            v.col("arrows", ui.Box { w: .Hug, gap: 0.0, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                tempo_arrow(mut v, "up", "chevron.up", 1)
+                tempo_arrow(mut v, "down", "chevron.down", -1)
+            }
+        }
+    }
+}
+
+priv fn tempo_arrow(mut v: ui.View<Msg>, key: str, symbol: str, by: i64) {
+    let st = v.style(ui.Style { radius: 3.0, corners: .Rounded, hover_bg: .Some(c_raised()), pressed_bg: .Some(c_line()) })
+    v.row(key, ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 11.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(Msg.TempoStep { by })
+        v.describe_click_label(if by > 0 { "Faster" } else { "Slower" })
+        v.system_symbol("s", symbol, 9.0, 8.0, 6u8, .Color { color: c_soft() })
+    }
+}
+
+/// Starts and stops the metronome: a round play button, lit while it plays.
+priv fn metro_button(s: App, mut v: ui.View<Msg>) {
+    let on = s.metro
+    let st = v.style(ui.Style {
+        bg: .Some(if on { c_blood() } else { c_raised() })
+        hover_bg: .Some(if on { c_blood().with_alpha(0.85) } else { c_line() })
+        corners: .Capsule
+    })
+    v.row("mplay", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(Msg.Metronome)
+        v.describe_click_label(if on { "Stop the metronome" } else { "Start the metronome" })
+        v.system_symbol("s", if on { "stop.fill" } else { "play.fill" }, 10.0, 9.0, 6u8, .Color { color: c_text() })
+    }
+}
+
+/// Four lights, one a beat; the first of the bar is red.
+priv fn beat_lights(s: App, mut v: ui.View<Msg>) {
+    if !s.metro { return }
+    v.row("beats", ui.Box { w: .Hug, gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        for b in 0..4 {
+            let lit = s.metro_beat == b.to_i64()
+            let ink = if !lit { c_line_strong() } else if b == 0 { c_blood() } else { c_text() }
+            let st = v.style(ui.Style { bg: .Some(ink), corners: .Capsule })
+            v.rect("b${b}", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: st })
+        }
+    }
+}
+
+pub fn midi_source_list() -> Vec<str> needs { Namb } {
+    let out: Vec<str> = []
+    for line in midi_sources_text().lines() { if !line.is_empty() { out.push(line.clone()) } }
+    out
+}
+
+/// What MIDI did since the last look: a control learned, settings changed, a preset asked for.
+priv fn midi_poll(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb, T3k, ui.desktop.Host } {
+    // A plugin learns and keeps the mappings; its editor reads them again when they change.
+    if s.linked {
+        let rv = Namb.meter(M_MIDI_VERSION).to_f32()
+        if rv != s.midi.remote_version {
+            s.midi.remote_version = rv
+            Namb.midi_reload()
+            read_midi(mut s.midi)
+            s.midi.learning = -1
+        }
+    }
+    if Namb.midi_version() != s.midi.version { read_midi(mut s.midi) }
+    if s.midi.open && !s.linked { s.midi.last = midi_last_text() }
+    let ch = Namb.midi_changes()
+    if ch != s.midi.changes {
+        s.midi.changes = ch
+        after_history(mut s, "")
+        s.metro = Namb.get_param(P_METRO.to_i32()) > 0.5
+        s.metro_db = Namb.get_param(P_METRO_DB.to_i32()).to_f32()
+        let tuning = Namb.get_param(P_TUNER.to_i32()) > 0.5
+        if tuning != s.tuner.open { handle(mut s, Msg.TunerWindow { open: tuning }, mut cmds) }
+    }
+    let p = Namb.midi_take_preset()
+    if p >= 0i32 && !s.presets.is_empty() {
+        let n = s.presets.len()
+        let at = preset_index(s)
+        let ix = if p == 1000i32 { if at is .Some(i) { (i + 1) % n } else { 0 } }
+                 else if p == 999i32 { if at is .Some(i) { (i + n - 1) % n } else { n - 1 } }
+                 else { p.to_u64() }
+        if ix < n { handle(mut s, Msg.LoadPreset { ix }, mut cmds) }
+    }
+}
+
+priv fn preset_index(s: App) -> Option<u64> {
+    for i in 0..s.presets.len() { if s.presets[i].name == s.preset_name { return .Some(i) } }
+    .None
 }

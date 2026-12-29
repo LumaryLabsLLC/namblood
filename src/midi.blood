@@ -1,0 +1,280 @@
+/// MIDI control: a window that lists what each controller does, and learns a new one when a
+/// control is moved. The engine keeps the mappings and acts on the MIDI (see `namb.h`).
+namespace namblood
+
+// ---------------------------------------------------------------------------
+// State
+
+pub const MIDI_BLOCK: i64 = 256
+pub const MIDI_TAP: i64 = 512
+pub const MIDI_FILL: i64 = 513
+pub const MIDI_NEXT: i64 = 514
+pub const MIDI_PREV: i64 = 515
+
+@derive(Eq, Show)
+pub struct MidiMap {
+    pub target: i64 = 0
+    /// 0 a CC, 1 a note.
+    pub kind: i64 = 0
+    /// 0..15, or -1 for any channel.
+    pub ch: i64 = -1
+    pub num: i64 = 0
+    /// For a switch: 0 each press flips it, 1 on while the control is up (64 or more).
+    pub mode: i64 = 0
+}
+
+pub struct Midi {
+    pub open: bool = false
+    pub maps: Vec<MidiMap> = []
+    /// The target waiting for a control to move, or -1.
+    pub learning: i64 = -1
+    pub last: str = ""
+    pub sources: Vec<str> = []
+    pub programs: bool = true
+    /// The engine's counters last seen: the mappings, and what MIDI changed.
+    pub version: u32 = 0
+    pub changes: u32 = 0
+    pub remote_version: f32 = 0.0
+}
+
+/// One thing a control can do, for the window's list.
+pub struct MidiTarget {
+    pub id: i64 = 0
+    pub name: str = ""
+}
+
+/// What can be mapped, in groups: the amp and output, the drums and tempo, presets, and the
+/// blocks of the chain.
+pub fn midi_groups(s: App) -> Vec<str> { ["Rig", "Tempo and drums", "Presets", "Blocks"] }
+
+pub fn midi_targets(s: App, group: u64) -> Vec<MidiTarget> {
+    if group == 0 {
+        return [
+            MidiTarget { id: P_INPUT.to_i64(), name: "Input level" }, MidiTarget { id: P_GATE.to_i64(), name: "Gate" }
+            MidiTarget { id: P_BASS.to_i64(), name: "Bass" }, MidiTarget { id: P_MID.to_i64(), name: "Middle" }
+            MidiTarget { id: P_TREBLE.to_i64(), name: "Treble" }, MidiTarget { id: P_TONE_ON.to_i64(), name: "EQ on/off" }
+            MidiTarget { id: P_OUTPUT.to_i64(), name: "Volume" }, MidiTarget { id: P_BYPASS.to_i64(), name: "Bypass all" }
+            MidiTarget { id: P_TUNER.to_i64(), name: "Tuner" }
+        ]
+    }
+    if group == 1 {
+        return [
+            MidiTarget { id: MIDI_TAP, name: "Tap tempo" }, MidiTarget { id: P_DRUM_TEMPO.to_i64(), name: "Tempo" }
+            MidiTarget { id: P_METRO.to_i64(), name: "Metronome" }, MidiTarget { id: P_METRO_DB.to_i64(), name: "Metronome level" }
+            MidiTarget { id: P_DRUM_PLAY.to_i64(), name: "Drums play/stop" }, MidiTarget { id: MIDI_FILL, name: "Drum fill" }
+            MidiTarget { id: P_DRUM_LEVEL.to_i64(), name: "Drum level" }
+        ]
+    }
+    if group == 2 {
+        return [MidiTarget { id: MIDI_NEXT, name: "Next preset" }, MidiTarget { id: MIDI_PREV, name: "Previous preset" }]
+    }
+    let out: Vec<MidiTarget> = []
+    for i in 0..s.chain.len() {
+        out.push(MidiTarget { id: MIDI_BLOCK + i.to_i64(), name: "${i + 1}. ${shorten(block_label(s.chain[i].clone()), 22)}" })
+    }
+    out
+}
+
+/// A target's name, for the list of mappings.
+pub fn midi_target_name(s: App, id: i64) -> str {
+    if id >= MIDI_BLOCK && id < MIDI_TAP {
+        let ix = (id - MIDI_BLOCK).to_u64()
+        if ix < s.chain.len() { return "Block ${ix + 1}: ${shorten(block_label(s.chain[ix].clone()), 20)}" }
+        return "Block ${ix + 1} (empty)"
+    }
+    for g in 0..3 {
+        for t in midi_targets(s, g) { if t.id == id { return t.name.clone() } }
+    }
+    "Control ${id}"
+}
+
+/// Whether a target turns on and off (rather than sweeping a range or firing once).
+pub fn midi_is_switch(id: i64) -> bool {
+    if id >= MIDI_BLOCK && id < MIDI_TAP { return true }
+    id == P_BYPASS.to_i64() || id == P_TONE_ON.to_i64() || id == P_DRUM_PLAY.to_i64() || id == P_METRO.to_i64() || id == P_TUNER.to_i64()
+}
+
+priv fn note_text(n: i64) -> str {
+    let names: Vec<str> = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"]
+    "${names[(n % 12).to_u64()]}${n / 12 - 1}"
+}
+
+/// The control of a mapping, for people: `CC 20 · ch 1`, `Note C3 · any ch`.
+pub fn midi_control_text(m: MidiMap) -> str {
+    let what = if m.kind == 0 { "CC ${m.num}" } else { "Note ${note_text(m.num)}" }
+    let ch = if m.ch < 0 { "any ch" } else { "ch ${m.ch + 1}" }
+    "${what} · ${ch}"
+}
+
+/// Parses the engine's `target\tkind\tch\tnum\tmode`.
+pub fn parse_midi_map(line: str) -> MidiMap {
+    let f = line.split("\t")
+    MidiMap { target: field_i64(f, 0), kind: field_i64(f, 1), ch: field_i64(f, 2), num: field_i64(f, 3), mode: field_i64(f, 4) }
+}
+
+priv fn field_i64(f: [str], i: u64) -> i64 { if i < f.len() { std.text.parse_i64(f[i]) ?? 0 } else { 0 } }
+
+/// Reads the mappings, and how they are, from the engine.
+pub fn read_midi(mut m: Midi) needs { Namb } {
+    let out: Vec<MidiMap> = []
+    let n = Namb.midi_count()
+    for i in 0..n.to_u64() { out.push(parse_midi_map(midi_info_text(i))) }
+    m.maps = out
+    m.learning = Namb.midi_learning().to_i64()
+    m.programs = Namb.midi_programs() != 0i32
+    m.version = Namb.midi_version()
+}
+
+pub fn midi_mapped(m: Midi, id: i64) -> bool {
+    for x in m.maps { if x.target == id { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// The window
+
+priv const MIDI_W: f32 = 720.0
+
+pub fn draw_midi(s: App, mut v: ui.View<Msg>) {
+    let m = s.midi
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000u32, 0.6)) })
+    v.stack("midi", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        let back = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: back })
+        v.on_click(Msg.MidiWindow { open: false })
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(c_panel())
+                border_w: 1.0
+                border: .Some(c_line_strong())
+                radius: 14.0
+                corners: .Rounded
+                clip_children: true
+                shadow_blur: 40.0
+                shadow_dy: 18.0
+                shadow_alpha: 0.5
+                fade_enter: true
+                enter_dy: -10.0
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: MIDI_W }, max_h: 680.0, style: panel_st }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, if m.learning >= 0 { Msg.MidiLearn { target: -1 } } else { Msg.MidiWindow { open: false } })
+                v.row("head", ui.Box { align: .Center, gap: 14.0, h: .Fixed { pt: 64.0 }, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                    v.col("title", ui.Box { gap: 2.0, w: .Hug }) { mut v =>
+                        txt(mut v, "t", "MIDI", 17.0, ui.FACE_SEMIBOLD, c_text())
+                        txt(mut v, "s", midi_heard_text(s), 12.0, ui.FACE_REGULAR, c_muted())
+                    }
+                    v.spacer("sp", .Fill, .Hug)
+                    if !s.linked && !m.last.is_empty() {
+                        txt(mut v, "last", "Last: ${m.last}", 11.0, ui.FACE_TABULAR_MONO, c_soft())
+                    }
+                    link(mut v, "close", "✕", c_muted(), Msg.MidiWindow { open: false })
+                }
+                let rule = v.style(ui.Style { bg: .Some(c_line()) })
+                v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+                v.scroll("body", ui.Box { h: .Fill, gap: 18.0, pad: ui.Insets.all(22.0) }) { mut v =>
+                    if m.learning >= 0 { learning_banner(s, mut v) }
+                    mappings(s, mut v)
+                    learn_targets(s, mut v)
+                }
+                v.rect("rule2", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+                v.row("foot", ui.Box { align: .Center, h: .Fixed { pt: 52.0 }, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                    v.row("pc", ui.Box { w: .Fixed { pt: 290.0 } }) { mut v =>
+                        ui.kit.switch_compact(mut v, "pc", "Program change loads presets", m.programs, Msg.MidiPrograms, .Dark)
+                    }
+                    v.space()
+                    txt(mut v, "hint", "Program 1 is the first preset in the list.", 11.0, ui.FACE_REGULAR, c_muted())
+                }
+            }
+        }
+    }
+}
+
+priv fn midi_heard_text(s: App) -> str {
+    if s.linked { return "From the DAW: send a MIDI track or controller to NAM Blood." }
+    if s.midi.sources.is_empty() { return "No MIDI device connected." }
+    let names = ""
+    for i in 0..s.midi.sources.len() {
+        names = if i == 0 { s.midi.sources[i].clone() } else { "${names}, ${s.midi.sources[i]}" }
+    }
+    "Listening to ${names}."
+}
+
+priv fn learning_banner(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(c_blood().with_alpha(0.12)), border_w: 1.0, border: .Some(c_blood().with_alpha(0.6)), radius: 10.0, corners: .Rounded, pad: ui.Insets.xy(14.0, 10.0) })
+    v.row("learning", ui.Box { align: .Center, gap: 10.0, style: st }) { mut v =>
+        ui.kit.spinner(mut v, "spin", 14.0, c_blood())
+        txt(mut v, "t", "Move a knob, pedal or switch for “${midi_target_name(s, s.midi.learning)}”…", 13.0, ui.FACE_MEDIUM, c_text())
+        v.space()
+        link(mut v, "cancel", "Cancel", c_soft(), Msg.MidiLearn { target: -1 })
+    }
+}
+
+priv fn mappings(s: App, mut v: ui.View<Msg>) {
+    v.col("maps", ui.Box { gap: 6.0 }) { mut v =>
+        eyebrow(mut v, "h", "Mapped", c_soft())
+        if s.midi.maps.is_empty() {
+            txt(mut v, "none", "Nothing yet. Pick something below, then move the control you want for it.", 12.0, ui.FACE_REGULAR, c_muted())
+        }
+        for i in 0..s.midi.maps.len() {
+            let m = s.midi.maps[i].clone()
+            let st = v.style(ui.Style { bg: .Some(c_bg()), radius: 8.0, corners: .Rounded, pad: ui.Insets.xy(12.0, 8.0) })
+            v.row_ix(i, ui.Box { align: .Center, gap: 12.0, style: st }) { mut v =>
+                v.col("what", ui.Box { w: .Fixed { pt: 210.0 } }) { mut v => txt(mut v, "t", midi_target_name(s, m.target), 13.0, ui.FACE_MEDIUM, c_text()) }
+                v.col("ctl", ui.Box { w: .Fixed { pt: 116.0 } }) { mut v => txt(mut v, "t", midi_control_text(m), 12.0, ui.FACE_TABULAR_MONO, c_soft()) }
+                v.space()
+                if midi_is_switch(m.target) {
+                    ui.kit.segments(mut v, "mode", ["Press flips", "Follows"], m.mode.to_u64(), 170.0, .Dark) { ix => Msg.MidiMode { ix: i, mode: ix } }
+                }
+                v.row("again", ui.Box { w: .Fixed { pt: 48.0 } }) { mut v => link(mut v, "l", "Learn", c_soft(), Msg.MidiLearn { target: m.target }) }
+                link(mut v, "rm", "✕", c_muted(), Msg.MidiRemove { ix: i })
+            }
+        }
+    }
+}
+
+priv fn learn_targets(s: App, mut v: ui.View<Msg>) {
+    let groups = midi_groups(s)
+    v.col("learn", ui.Box { gap: 12.0 }) { mut v =>
+        eyebrow(mut v, "h", "Map a control to", c_soft())
+        for g in 0..groups.len() {
+            let ts = midi_targets(s, g)
+            if ts.is_empty() { continue }
+            v.col_ix(g, ui.Box { gap: 6.0 }) { mut v =>
+                txt(mut v, "g", groups[g].clone(), 11.0, ui.FACE_SEMIBOLD, c_muted())
+                // Rows of four: the window is narrow.
+                let rows = (ts.len() + 3) / 4
+                for r in 0..rows {
+                    v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
+                        for k in (r * 4)..std.num.min<u64>(r * 4 + 4, ts.len()) { target_chip(s, mut v, ts[k].clone()) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn target_chip(s: App, mut v: ui.View<Msg>, t: MidiTarget) {
+    let learning = s.midi.learning == t.id
+    let mapped = midi_mapped(s.midi, t.id)
+    let st = v.style(ui.Style {
+        bg: .Some(if learning { c_blood() } else { c_bg() })
+        border_w: 1.0
+        border: .Some(if learning { c_blood() } else { c_line() })
+        hover_border: .Some(c_line_strong())
+        corners: .Capsule
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    v.row("t${t.id}", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.MidiLearn { target: t.id })
+        v.describe_click_label("Learn a control for ${t.name}")
+        if mapped {
+            let dot = v.style(ui.Style { bg: .Some(c_ok()), corners: .Capsule })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+        }
+        txt(mut v, "n", t.name, 12.0, ui.FACE_MEDIUM, if learning { c_text() } else { c_soft() })
+    }
+}

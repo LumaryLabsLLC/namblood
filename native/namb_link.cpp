@@ -302,7 +302,9 @@ struct Server
                   {"dk", namb_instance_meter(inst, NAMB_M_DRUM_KIT)},
                   {"dh", namb_instance_meter(inst, NAMB_M_DRUM_HOST)},
                   {"th", namb_instance_meter(inst, NAMB_M_TUNER_HZ)},
-                  {"tl", namb_instance_meter(inst, NAMB_M_TUNER_DB)}};
+                  {"tl", namb_instance_meter(inst, NAMB_M_TUNER_DB)},
+                  {"mb", namb_instance_meter(inst, NAMB_M_METRO_BEAT)},
+                  {"mv", namb_instance_meter(inst, NAMB_M_MIDI_VERSION)}};
         send(m.dump(), true);
       }
     }
@@ -380,6 +382,8 @@ int32_t namb_link_connect(const uint8_t* path, size_t len)
             c->meters[NAMB_M_DRUM_HOST].store(num(m, "dh"));
             c->meters[NAMB_M_TUNER_HZ].store(num(m, "th"));
             c->meters[NAMB_M_TUNER_DB].store(m.contains("tl") ? num(m, "tl") : -120.0);
+            c->meters[NAMB_M_METRO_BEAT].store(m.contains("mb") ? num(m, "mb") : -1.0);
+            c->meters[NAMB_M_MIDI_VERSION].store(m.contains("mv") ? num(m, "mv") : 0.0);
           }
           catch (...)
           {
@@ -448,6 +452,8 @@ int32_t namb_link_poll(void)
         client->host = m.value("host", "");
       else if (t == "front")
         bits |= 4;
+      else if (t == "pc")
+        namb_midi_queue_preset(int32_t(num(m, "v")));
     }
     catch (...)
     {
@@ -472,6 +478,9 @@ void namb_link_note(int32_t kind, int32_t a, int32_t b, double value)
     case NAMB_LINK_DRUMS: client_send(drums_line()); break;
     case NAMB_LINK_DRUM_FILL: client_send("{\"t\":\"f\"}"); break;
     case NAMB_LINK_DRUM_HIT: client_send(json({{"t", "h"}, {"l", a}, {"v", b}}).dump()); break;
+    case NAMB_LINK_MIDI: client_send("{\"t\":\"mr\"}"); break;
+    case NAMB_LINK_SOUNDS: client_send("{\"t\":\"ks\"}"); break;
+    case NAMB_LINK_MIDI_LEARN: client_send(json({{"t", "ml"}, {"target", a}}).dump()); break;
     default: break;
   }
 }
@@ -494,6 +503,8 @@ int32_t namb_link_remote_meter(int32_t id, double* out)
     case NAMB_M_DRUM_HOST:
     case NAMB_M_TUNER_HZ:
     case NAMB_M_TUNER_DB: *out = client->meters[id].load(); return 1;
+    case NAMB_M_METRO_BEAT: *out = client->meters[id].load(); return 1;
+    case NAMB_M_MIDI_VERSION: *out = client->meters[id].load(); return 1;
     default: *out = 0.0; return 1;
   }
 }
@@ -619,6 +630,12 @@ int32_t namb_link_pump(void* srv)
         namb_drum_fill();
       else if (t == "h")
         namb_drum_hit(int32_t(num(m, "l")), int32_t(num(m, "v")));
+      else if (t == "mr")
+        namb_midi_reload();
+      else if (t == "ks")
+        namb_drum_sounds_reload();
+      else if (t == "ml")
+        namb_midi_learn(int32_t(num(m, "target")));
       else if (t == "state" && m.contains("rig"))
       {
         const std::string rig = m["rig"].dump();
@@ -651,6 +668,13 @@ void namb_link_push_param(void* srv, int32_t id, double value)
   auto* s = static_cast<Server*>(srv);
   if (s != nullptr)
     s->send(json({{"t", "p"}, {"id", id}, {"v", value}}).dump());
+}
+
+void namb_link_push_preset(void* srv, int32_t preset)
+{
+  auto* s = static_cast<Server*>(srv);
+  if (s != nullptr)
+    s->send(json({{"t", "pc"}, {"v", preset}}).dump());
 }
 
 void namb_link_front(void* srv)

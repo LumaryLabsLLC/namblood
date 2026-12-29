@@ -35,7 +35,11 @@
 
 #include "../third_party/miniaudio/miniaudio.h"
 #include "namb_drums.h"
+#include "namb_metro.h"
+#include "namb_midi.h"
 #include "namb_tuner.h"
+
+#include <CoreMIDI/CoreMIDI.h>
 
 namespace
 {
@@ -533,6 +537,11 @@ struct Engine
   namb_drums::Machine drums;
   std::vector<double> drum_l, drum_r;
   namb_tuner::Tuner tuner;
+  namb_metro::Metronome metro;
+  namb_midi::Table midi;
+  // The DAW's playhead for the metronome: set from each transport report, run on between them.
+  std::atomic<bool> metro_sync{false};
+  double metro_host_beat = 0;
   double tuner_mute_s = 1.0; // the guitar's gain, faded in and out as the tuner mutes it
 
   // Plugin hosting (namb_host_*): the host's audio thread renders; edits swap under a light lock.
@@ -552,6 +561,7 @@ struct Engine
     params[NAMB_P_DRUM_LEVEL] = 0.0;
     params[NAMB_P_TUNER_MUTE] = 1.0;
     params[NAMB_P_TUNER_REF] = 440.0;
+    params[NAMB_P_METRO_DB] = -6.0;
     drum_l.assign(kMaxBlock, 0.0);
     drum_r.assign(kMaxBlock, 0.0);
     {
@@ -969,6 +979,20 @@ struct Engine
     // is the guitar's).
     drums.apply_level(drum_l.data(), drum_r.data(), n, p(NAMB_P_DRUM_LEVEL));
 
+    // The metronome, on the drums' clock while they play, else the DAW's, else its own.
+    {
+      const bool host = drums.host_state >= 0;
+      const double bpm = host && drums.host_bpm > 0 ? drums.host_bpm : p(NAMB_P_DRUM_TEMPO);
+      const bool locked = drums.block_run || host;
+      const bool moving = drums.block_run || (host && drums.host_state == 1);
+      if (metro_sync.exchange(false))
+        metro_host_beat = drums.host_beats;
+      const double b0 = drums.block_run ? drums.block_b0 : metro_host_beat;
+      metro.process(drum_l.data(), drum_r.data(), n, fs, p(NAMB_P_METRO) > 0.5, bpm, p(NAMB_P_METRO_DB), locked, moving, b0);
+      if (host && drums.host_state == 1)
+        metro_host_beat += n * bpm / (60.0 * fs);
+    }
+
     // Output. While tuning, the guitar can fade out (about 10 ms) and the drums play on.
     const double* L = stereo ? buf_l.data() : cur;
     const double* R = stereo ? buf_r.data() : cur;
@@ -1301,6 +1325,8 @@ struct Engine
 };
 
 Engine* g = nullptr;
+
+void midi_load(Engine& e);
 
 void set_error(const std::string& msg)
 {
@@ -1975,6 +2001,8 @@ int32_t namb_init(void)
     return 0;
   g = new Engine();
   load_drums();
+  midi_load(*g);
+  namb_drum_sounds_reload();
   g->context_ok = ma_context_init(nullptr, 0, nullptr, &g->context) == MA_SUCCESS;
   if (!g->context_ok)
   {
@@ -2825,6 +2853,8 @@ double namb_meter(int32_t id)
     case NAMB_M_DRUM_HOST: return g->drums.host_state >= 0 ? 1.0 : 0.0;
     case NAMB_M_TUNER_HZ: return g->running ? g->tuner.hz.load() : 0.0;
     case NAMB_M_TUNER_DB: return g->running ? g->tuner.level.load() : -120.0;
+    case NAMB_M_METRO_BEAT: return g->running ? double(g->metro.beat_meter.load()) : -1.0;
+    case NAMB_M_MIDI_VERSION: return double(g->midi.version.load());
     default: return 0.0;
   }
 }
@@ -2885,6 +2915,8 @@ void* namb_instance_new(void)
   auto* e = new Engine();
   e->hosted = true;
   g = e;
+  midi_load(*e);
+  namb_drum_sounds_reload();
   return e;
 }
 
@@ -2986,6 +3018,8 @@ double namb_instance_meter(void* inst, int32_t id)
     case NAMB_M_DRUM_HOST: return e->drums.host_state >= 0 ? 1.0 : 0.0;
     case NAMB_M_TUNER_HZ: return e->running ? e->tuner.hz.load() : 0.0;
     case NAMB_M_TUNER_DB: return e->running ? e->tuner.level.load() : -120.0;
+    case NAMB_M_METRO_BEAT: return e->running ? double(e->metro.beat_meter.load()) : -1.0;
+    case NAMB_M_MIDI_VERSION: return double(e->midi.version.load());
     default: return 0.0;
   }
 }
@@ -3478,6 +3512,514 @@ void namb_host_transport(void* inst, int32_t state, double beats, double bpm)
   e->drums.host_beats = beats;
   e->drums.host_bpm = bpm;
   e->drums.host_fresh = true;
+  e->metro_sync.store(true);
+}
+
+} // extern "C"
+
+// ---------------------------------------------------------------------------
+// MIDI control.
+
+namespace {
+
+std::string midi_file() { return home_dir() + "/Library/Application Support/NAM Blood/midi.json"; }
+
+void midi_save(Engine& e)
+{
+  nlohmann::json j = {{"programs", e.midi.programs}, {"maps", nlohmann::json::array()}};
+  {
+    std::lock_guard<std::mutex> lock(e.midi.mu);
+    for (const auto& m : e.midi.maps)
+      j["maps"].push_back({{"target", m.target}, {"kind", m.kind}, {"ch", m.ch}, {"num", m.num}, {"mode", m.mode}});
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path(midi_file()).parent_path(), ec);
+  const std::string tmp = midi_file() + ".tmp";
+  {
+    std::ofstream f(tmp);
+    f << j.dump(2);
+  }
+  std::filesystem::rename(tmp, midi_file(), ec);
+  e.midi.version.fetch_add(1);
+}
+
+std::string note_name(int n)
+{
+  static const char* names[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+  return std::string(names[n % 12]) + std::to_string(n / 12 - 1);
+}
+
+// One message, acted on (main thread, or CoreMIDI's).
+int midi_act(Engine& e, int status, int d1, int d2)
+{
+  const int type = status & 0xF0, ch = status & 0x0F;
+  int kind = -1, num = d1, val = d2;
+  if (type == 0xB0)
+    kind = 0;
+  else if (type == 0x90 || type == 0x80)
+  {
+    kind = 1;
+    if (type == 0x80)
+      val = 0;
+  }
+  else if (type == 0xC0)
+  {
+    e.midi.last = "Program " + std::to_string(d1 + 1) + " · ch " + std::to_string(ch + 1);
+    if (e.midi.programs)
+    {
+      e.midi.preset.store(d1);
+      e.midi.changes.fetch_add(1);
+    }
+    return 1;
+  }
+  else
+    return 0;
+  num &= 127;
+  val &= 127;
+  e.midi.last = (kind == 0 ? "CC " + std::to_string(num) : "Note " + note_name(num)) + " · " + std::to_string(val) +
+                " · ch " + std::to_string(ch + 1);
+  const int before = e.midi.held[kind][ch][num];
+  e.midi.held[kind][ch][num] = uint8_t(val);
+  const bool press = val >= 64 && before < 64;
+
+  // Learning: this controller is the one for the target (a note learns on its press).
+  const int learn = e.midi.learn.load();
+  if (learn >= 0 && (kind == 0 || val > 0))
+  {
+    {
+      std::lock_guard<std::mutex> lock(e.midi.mu);
+      auto& maps = e.midi.maps;
+      maps.erase(std::remove_if(maps.begin(), maps.end(), [&](const namb_midi::Map& m) { return m.target == learn; }), maps.end());
+      namb_midi::Map m;
+      m.target = learn;
+      m.kind = kind;
+      m.ch = ch;
+      m.num = num;
+      // A note, or a controller that springs back, flips a switch on each press.
+      m.mode = 0;
+      maps.push_back(m);
+    }
+    e.midi.learn.store(-1);
+    midi_save(e);
+    e.midi.changes.fetch_add(1);
+    return 1;
+  }
+
+  std::vector<namb_midi::Map> hits;
+  {
+    std::lock_guard<std::mutex> lock(e.midi.mu);
+    for (const auto& m : e.midi.maps)
+      if (m.kind == kind && m.num == num && (m.ch < 0 || m.ch == ch))
+        hits.push_back(m);
+  }
+  int done = 0;
+  for (const auto& m : hits)
+  {
+    const int t = m.target;
+    if (namb_midi::is_action(t))
+    {
+      if (!press)
+        continue;
+      if (t == NAMB_MIDI_TAP)
+        namb_drum_tap();
+      else if (t == NAMB_MIDI_FILL)
+        namb_drum_fill();
+      else
+        e.midi.preset.store(t == NAMB_MIDI_PRESET_NEXT ? 1000 : 999);
+    }
+    else if (namb_midi::is_switch(t))
+    {
+      const bool block = t >= NAMB_MIDI_BLOCK;
+      const double now = block ? namb_block_get(t - NAMB_MIDI_BLOCK, NAMB_B_ENABLED) : e.p(t);
+      double next = now;
+      if (m.mode == 1)
+        next = val >= 64 ? 1.0 : 0.0;
+      else if (press)
+        next = now > 0.5 ? 0.0 : 1.0;
+      if (next == now)
+        continue;
+      if (block)
+        namb_block_set(t - NAMB_MIDI_BLOCK, NAMB_B_ENABLED, next);
+      else
+        namb_set_param(t, next);
+    }
+    else
+    {
+      double lo = 0, hi = 1;
+      if (!namb_midi::range_of(t, lo, hi))
+        continue;
+      namb_set_param(t, lo + (hi - lo) * double(val) / 127.0);
+    }
+    ++done;
+  }
+  if (done > 0)
+    e.midi.changes.fetch_add(1);
+  return done;
+}
+
+// The app listens to every MIDI source there is, and to new ones as they come.
+MIDIClientRef midi_client = 0;
+MIDIPortRef midi_port = 0;
+std::mutex midi_src_mu;
+std::vector<std::string> midi_src_names;
+
+void midi_connect_all()
+{
+  if (midi_port == 0)
+    return;
+  std::vector<std::string> names;
+  const ItemCount n = MIDIGetNumberOfSources();
+  for (ItemCount i = 0; i < n; ++i)
+  {
+    MIDIEndpointRef src = MIDIGetSource(i);
+    MIDIPortConnectSource(midi_port, src, nullptr); // a source already connected stays so
+    CFStringRef name = nullptr;
+    if (MIDIObjectGetStringProperty(src, kMIDIPropertyDisplayName, &name) == noErr && name != nullptr)
+    {
+      char buf[256] = {};
+      CFStringGetCString(name, buf, sizeof buf, kCFStringEncodingUTF8);
+      CFRelease(name);
+      names.push_back(buf);
+    }
+  }
+  std::lock_guard<std::mutex> lock(midi_src_mu);
+  midi_src_names = std::move(names);
+}
+
+void midi_read(const MIDIPacketList* list, void*, void*)
+{
+  if (g == nullptr)
+    return;
+  const MIDIPacket* pk = &list->packet[0];
+  for (UInt32 i = 0; i < list->numPackets; ++i)
+  {
+    int status = 0;
+    for (UInt16 b = 0; b < pk->length;)
+    {
+      const uint8_t c = pk->data[b];
+      if (c >= 0xF8) { ++b; continue; } // clock and other real-time bytes
+      if (c & 0x80) { status = c; ++b; }
+      if (status == 0 || status >= 0xF0) { ++b; continue; }
+      const int type = status & 0xF0;
+      const int need = (type == 0xC0 || type == 0xD0) ? 1 : 2;
+      if (b + need > pk->length)
+        break;
+      const int d1 = pk->data[b], d2 = need == 2 ? pk->data[b + 1] : 0;
+      b = UInt16(b + need);
+      midi_act(*g, status, d1, d2);
+    }
+    pk = MIDIPacketNext(pk);
+  }
+}
+
+void midi_notify(const MIDINotification* n, void*)
+{
+  if (n->messageID == kMIDIMsgSetupChanged)
+    midi_connect_all();
+}
+
+void midi_load(Engine& e)
+{
+  try
+  {
+    std::ifstream f(midi_file());
+    if (!f)
+      return;
+    const auto j = nlohmann::json::parse(f);
+    std::lock_guard<std::mutex> lock(e.midi.mu);
+    e.midi.maps.clear();
+    e.midi.programs = j.value("programs", true);
+    for (const auto& m : j.value("maps", nlohmann::json::array()))
+    {
+      namb_midi::Map x;
+      x.target = m.value("target", 0);
+      x.kind = m.value("kind", 0);
+      x.ch = m.value("ch", -1);
+      x.num = m.value("num", 0);
+      x.mode = m.value("mode", 0);
+      e.midi.maps.push_back(x);
+    }
+  }
+  catch (...)
+  {
+  }
+}
+
+} // namespace
+
+extern "C" {
+
+int32_t namb_midi_open(void)
+{
+  if (midi_client != 0)
+    return 0;
+  if (MIDIClientCreate(CFSTR("NAM Blood"), midi_notify, nullptr, &midi_client) != noErr)
+    return -1;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  if (MIDIInputPortCreate(midi_client, CFSTR("in"), midi_read, nullptr, &midi_port) != noErr)
+    return -1;
+#pragma clang diagnostic pop
+  midi_connect_all();
+  return 0;
+}
+
+uint64_t namb_midi_sources(uint8_t* buf, size_t cap)
+{
+  std::string out;
+  {
+    std::lock_guard<std::mutex> lock(midi_src_mu);
+    for (const auto& n : midi_src_names)
+      out += n + "\n";
+  }
+  return copy_out(out, buf, cap);
+}
+
+void namb_midi_event(int32_t status, int32_t d1, int32_t d2)
+{
+  if (g)
+    midi_act(*g, status, d1, d2);
+}
+
+void namb_instance_midi(void* inst, int32_t status, int32_t d1, int32_t d2)
+{
+  if (auto* e = static_cast<Engine*>(inst))
+    e->midi.ring.push(uint8_t(status), uint8_t(d1), uint8_t(d2));
+}
+
+int32_t namb_midi_pump(void)
+{
+  if (!g)
+    return 0;
+  int32_t n = 0;
+  uint32_t ev = 0;
+  while (g->midi.ring.pop(ev))
+    n += midi_act(*g, int(ev >> 16) & 0xFF, int(ev >> 8) & 0xFF, int(ev) & 0xFF);
+  return n;
+}
+
+int32_t namb_midi_count(void)
+{
+  if (!g)
+    return 0;
+  std::lock_guard<std::mutex> lock(g->midi.mu);
+  return int32_t(g->midi.maps.size());
+}
+
+uint64_t namb_midi_info(int32_t index, uint8_t* buf, size_t cap)
+{
+  if (!g)
+    return 0;
+  std::lock_guard<std::mutex> lock(g->midi.mu);
+  if (index < 0 || size_t(index) >= g->midi.maps.size())
+    return 0;
+  const auto& m = g->midi.maps[size_t(index)];
+  return copy_out(std::to_string(m.target) + "\t" + std::to_string(m.kind) + "\t" + std::to_string(m.ch) + "\t" +
+                      std::to_string(m.num) + "\t" + std::to_string(m.mode),
+                  buf, cap);
+}
+
+void namb_midi_remove(int32_t index)
+{
+  if (!g)
+    return;
+  {
+    std::lock_guard<std::mutex> lock(g->midi.mu);
+    if (index < 0 || size_t(index) >= g->midi.maps.size())
+      return;
+    g->midi.maps.erase(g->midi.maps.begin() + index);
+  }
+  midi_save(*g);
+  namb_link_note(NAMB_LINK_MIDI, 0, 0, 0.0);
+}
+
+void namb_midi_set_mode(int32_t index, int32_t mode)
+{
+  if (!g)
+    return;
+  {
+    std::lock_guard<std::mutex> lock(g->midi.mu);
+    if (index < 0 || size_t(index) >= g->midi.maps.size())
+      return;
+    g->midi.maps[size_t(index)].mode = mode == 1 ? 1 : 0;
+  }
+  midi_save(*g);
+  namb_link_note(NAMB_LINK_MIDI, 0, 0, 0.0);
+}
+
+void namb_midi_learn(int32_t target)
+{
+  if (!g)
+    return;
+  g->midi.learn.store(target);
+  namb_link_note(NAMB_LINK_MIDI_LEARN, target, 0, 0.0);
+}
+
+int32_t namb_midi_learning(void) { return g ? g->midi.learn.load() : -1; }
+uint32_t namb_midi_version(void) { return g ? g->midi.version.load() : 0; }
+uint32_t namb_midi_changes(void) { return g ? g->midi.changes.load() : 0; }
+
+uint64_t namb_midi_last(uint8_t* buf, size_t cap) { return g ? copy_out(g->midi.last, buf, cap) : 0; }
+
+int32_t namb_midi_take_preset(void) { return g ? g->midi.preset.exchange(-1) : -1; }
+
+int32_t namb_midi_programs(void) { return g && g->midi.programs ? 1 : 0; }
+
+void namb_midi_set_programs(int32_t on)
+{
+  if (!g)
+    return;
+  g->midi.programs = on != 0;
+  midi_save(*g);
+  namb_link_note(NAMB_LINK_MIDI, 0, 0, 0.0);
+}
+
+void namb_midi_queue_preset(int32_t preset)
+{
+  if (g && preset >= 0)
+    g->midi.preset.store(preset);
+}
+
+void namb_midi_reload(void)
+{
+  if (!g)
+    return;
+  midi_load(*g);
+  g->midi.version.fetch_add(1);
+}
+
+} // extern "C"
+
+// ---------------------------------------------------------------------------
+// The player's own drum sounds.
+
+namespace {
+
+std::string sounds_file() { return home_dir() + "/Library/Application Support/NAM Blood/sounds.json"; }
+
+void sounds_save()
+{
+  auto& u = namb_drums::user_sounds();
+  nlohmann::json j = nlohmann::json::object();
+  for (int l = 0; l < namb_drums::kLanes; ++l)
+    if (!u.files[l].empty())
+      j[namb_drums::kFiles[l]] = u.files[l];
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path(sounds_file()).parent_path(), ec);
+  const std::string tmp = sounds_file() + ".tmp";
+  {
+    std::ofstream f(tmp);
+    f << j.dump(2);
+  }
+  std::filesystem::rename(tmp, sounds_file(), ec);
+  namb_link_note(NAMB_LINK_SOUNDS, 0, 0, 0.0);
+}
+
+bool is_audio(const std::filesystem::path& p)
+{
+  std::string ext = p.extension().string();
+  for (auto& c : ext)
+    c = char(std::tolower((unsigned char)c));
+  return ext == ".wav" || ext == ".flac" || ext == ".mp3" || ext == ".aif" || ext == ".aiff";
+}
+
+} // namespace
+
+extern "C" {
+
+int32_t namb_drum_sound_set(int32_t lane, const uint8_t* paths, size_t len)
+{
+  std::vector<std::string> files;
+  std::string all(reinterpret_cast<const char*>(paths), len), line;
+  std::istringstream in(all);
+  while (std::getline(in, line))
+    if (!line.empty())
+      files.push_back(line);
+  if (files.empty() || !namb_drums::set_user_sound(lane, files))
+  {
+    set_error("Could not read that sound. Use WAV, AIFF, FLAC or MP3.");
+    return -1;
+  }
+  sounds_save();
+  return 0;
+}
+
+void namb_drum_sound_clear(int32_t lane)
+{
+  for (int l = 0; l < namb_drums::kLanes; ++l)
+    if (lane < 0 || l == lane)
+      namb_drums::set_user_sound(l, {});
+  sounds_save();
+}
+
+int32_t namb_drum_sound_folder(const uint8_t* dir, size_t len)
+{
+  const std::filesystem::path root(std::string(reinterpret_cast<const char*>(dir), len));
+  std::vector<std::string> found[namb_drums::kLanes];
+  std::error_code ec;
+  for (auto it = std::filesystem::recursive_directory_iterator(root, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+  {
+    if (!it->is_regular_file() || !is_audio(it->path()))
+      continue;
+    // The file's name, or the folder it is in ("Snare/01.wav").
+    int lane = namb_drums::lane_for_name(it->path().filename().string());
+    if (lane < 0)
+      lane = namb_drums::lane_for_name(it->path().parent_path().filename().string());
+    if (lane >= 0 && found[lane].size() < 16)
+      found[lane].push_back(it->path().string());
+  }
+  int n = 0;
+  for (int l = 0; l < namb_drums::kLanes; ++l)
+  {
+    std::sort(found[l].begin(), found[l].end());
+    if (!found[l].empty() && namb_drums::set_user_sound(l, found[l]))
+      ++n;
+  }
+  if (n == 0)
+  {
+    set_error("No drum sounds found there. Name the files kick, snare, hat, tom, ride, crash and so on.");
+    return 0;
+  }
+  sounds_save();
+  return n;
+}
+
+uint64_t namb_drum_sounds(uint8_t* buf, size_t cap)
+{
+  auto& u = namb_drums::user_sounds();
+  std::string out;
+  for (int l = 0; l < namb_drums::kLanes; ++l)
+  {
+    for (size_t i = 0; i < u.files[l].size(); ++i)
+      out += (i ? "\t" : "") + u.files[l][i];
+    out += "\n";
+  }
+  return copy_out(out, buf, cap);
+}
+
+void namb_drum_sounds_reload(void)
+{
+  std::vector<std::string> want[namb_drums::kLanes];
+  try
+  {
+    std::ifstream f(sounds_file());
+    if (f)
+    {
+      const auto j = nlohmann::json::parse(f);
+      for (int l = 0; l < namb_drums::kLanes; ++l)
+        if (j.contains(namb_drums::kFiles[l]) && j[namb_drums::kFiles[l]].is_array())
+          for (const auto& x : j[namb_drums::kFiles[l]])
+            if (x.is_string())
+              want[l].push_back(x.get<std::string>());
+    }
+  }
+  catch (...)
+  {
+  }
+  auto& u = namb_drums::user_sounds();
+  for (int l = 0; l < namb_drums::kLanes; ++l)
+    if (want[l] != u.files[l])
+      namb_drums::set_user_sound(l, want[l]); // a file that has gone leaves the piece on the kit's
 }
 
 } // extern "C"

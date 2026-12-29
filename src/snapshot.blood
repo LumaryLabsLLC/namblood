@@ -66,6 +66,26 @@ pub fn main() -> u8 {
         if mode == "in" { s.io = namblood.IO_IN; s.sel = .None }
         if mode == "out" { s.io = namblood.IO_OUT; s.sel = .None }
         if mode == "four" { s.rows = 4; s.sel = .None }
+        if mode == "metro" { s.metro = true; s.metro_beat = 0 }
+        if mode == "midi" {
+            s.sel = .None
+            s.midi.open = true
+            s.midi.sources = ["nanoKONTROL2", "FCB1010"]
+            s.midi.last = "CC 7 · 96 · ch 1"
+            s.midi.learning = namblood.MIDI_TAP
+            s.midi.maps = [
+                namblood.MidiMap { target: namblood.MIDI_BLOCK + 1, kind: 0, ch: 0, num: 80, mode: 0 }
+                namblood.MidiMap { target: namblood.P_OUTPUT.to_i64(), kind: 0, ch: 0, num: 7, mode: 0 }
+                namblood.MidiMap { target: namblood.MIDI_NEXT, kind: 1, ch: -1, num: 60, mode: 0 }
+                namblood.MidiMap { target: namblood.P_TUNER.to_i64(), kind: 0, ch: 0, num: 64, mode: 1 }
+            ]
+        }
+        if mode == "sounds" {
+            s.drums.open = true
+            s.drums.sounds_open = true
+            s.drums.sounds = namblood.parse_drum_sounds("/Samples/Studio Kit/Kick Sub 01.wav\n/Samples/Studio Kit/Snare Tight 01.wav\t/Samples/Studio Kit/Snare Tight 02.wav\t/Samples/Studio Kit/Snare Tight 03.wav\n\n\n/Samples/Studio Kit/HH Closed.wav\n")
+        }
+        if mode == "menu" { s.sel = .Some(1); s.menu = .Some(namblood.BlockMenu { ix: 1, x: 380.0, y: 210.0 }) }
         if mode == "tuner" || mode == "tunerdig" || mode == "tunerflat" {
             s.tuner.open = true
             s.tuner.style = if mode == "tunerdig" { namblood.TUNER_DIGITAL } else { namblood.TUNER_NEEDLE }
@@ -81,9 +101,13 @@ pub fn main() -> u8 {
         }
         if mode == "drumfill" { s.drums.open = true; s.drums.part = namblood.PART_FILL; s.drums.pos = 37; s.drums.naming = true; s.drums.name_draft = "Verse groove" }
         if mode == "drag" { s.drag = .Some(namblood.ChainDrag { from: 0, row: 0, col: 0, to_row: 2, to_col: 3, cell_w: 87.0, cell_h: 82.0 }) }
-        let sh = ui.Window.open(W, H, "NAM Blood", .Dark, ui.SurfaceMode.Standard { start_hidden: true })
+        // "zoom": an empty one-row chain at 125%, where pixel rounding shows.
+        let k: f32 = if mode == "zoom" { 1.25 } else { 1.0 }
+        if mode == "zoom" { s.chain = []; s.rows = 1; s.sel = .None }
+        let sh = ui.Window.open(W * k, H * k, "NAM Blood", .Dark, ui.SurfaceMode.Standard { start_hidden: true })
         if !sh.is_open() { return 2u8 }
         defer sh.close()
+        if mode == "zoom" { let _ = sh.set_ui_scale(1250) }
         let w = ui.Scene.open<namblood.Msg>(64, W, H)
         let text = w.slab.laid.begin_host(sh)
         let kind = w.step_host_text_with(s, mut sh, text, namblood.draw)

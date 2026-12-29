@@ -36,7 +36,9 @@ enum {
   NAMB_P_TUNER = 17,           // 1 listens to the input for its pitch (NAMB_M_TUNER_HZ)
   NAMB_P_TUNER_MUTE = 18,      // 1 mutes the guitar while the tuner is on (the drums keep playing)
   NAMB_P_TUNER_REF = 19,       // the A above middle C, Hz (430..450, normally 440)
-  NAMB_P_COUNT = 20
+  NAMB_P_METRO = 20,           // 1 plays the metronome (at NAMB_P_DRUM_TEMPO, or a DAW's tempo)
+  NAMB_P_METRO_DB = 21,        // the metronome's level, dB (-40..+6)
+  NAMB_P_COUNT = 22
 };
 
 // Meter ids for namb_meter.
@@ -55,6 +57,8 @@ enum {
   NAMB_M_DRUM_HOST = 11, // 1 when the drums follow a DAW's transport
   NAMB_M_TUNER_HZ = 12,  // the input's pitch while the tuner is on, Hz; 0 when there is none
   NAMB_M_TUNER_DB = 13,  // the input level the tuner hears, dBFS
+  NAMB_M_METRO_BEAT = 14, // the beat of the bar (0..3) the metronome last clicked; -1 when off
+  NAMB_M_MIDI_VERSION = 15, // bumped each time the MIDI mappings change (a plugin's editor reloads them)
 };
 
 // Lifecycle.
@@ -223,6 +227,14 @@ int32_t namb_drum_delete(int32_t index);                 // user grooves only; 0
 void namb_drum_fill(void);                       // play the fill in the next bar
 void namb_drum_tap(void);                        // tap tempo: sets NAMB_P_DRUM_TEMPO
 void namb_drum_hit(int32_t lane, int32_t vel);   // play one hit now (audition), velocity 1..127
+
+// The player's own drum sounds, kept in sounds.json and shared by the app and the plugin. A piece
+// without its own files plays the built-in kit's.
+int32_t namb_drum_sound_set(int32_t lane, const uint8_t* paths, size_t len); // newline-separated files; 0 ok
+void namb_drum_sound_clear(int32_t lane);       // -1 clears every piece
+int32_t namb_drum_sound_folder(const uint8_t* dir, size_t len); // matches files to pieces by name; how many pieces
+uint64_t namb_drum_sounds(uint8_t* buf, size_t cap); // one line per piece: its files, tab-separated ("" built-in)
+void namb_drum_sounds_reload(void);
 uint64_t namb_drum_state(uint8_t* buf, size_t cap); // the pattern and drum settings, JSON
 int32_t namb_drum_state_apply(const uint8_t* text, size_t len);
 // Plugin: the host's transport for the block about to render. state -1 none, 0 stopped, 1 playing.
@@ -253,7 +265,8 @@ void namb_history_reset(void);
 // Editor side: after namb_link_connect, every setter and finished change goes to the plugin,
 // and meters come from it.
 enum { NAMB_LINK_PARAM = 1, NAMB_LINK_BLOCK = 2, NAMB_LINK_ROUTE = 3, NAMB_LINK_STATE = 4,
-       NAMB_LINK_DRUMS = 5, NAMB_LINK_DRUM_FILL = 6, NAMB_LINK_DRUM_HIT = 7 };
+       NAMB_LINK_DRUMS = 5, NAMB_LINK_DRUM_FILL = 6, NAMB_LINK_DRUM_HIT = 7, NAMB_LINK_MIDI = 8,
+       NAMB_LINK_MIDI_LEARN = 9, NAMB_LINK_SOUNDS = 10 };
 int32_t namb_link_connect(const uint8_t* path, size_t len); // 0 linked
 int32_t namb_linked(void);
 uint64_t namb_link_arg(uint8_t* buf, size_t cap); // the --link path the app was opened with
@@ -276,6 +289,7 @@ int32_t namb_link_clients(void* srv);
 int32_t namb_link_pump(void* srv);
 void namb_link_push_state(void* srv);                 // main thread: the whole rig to the editor
 void namb_link_push_param(void* srv, int32_t id, double value);
+void namb_link_push_preset(void* srv, int32_t preset); // a preset MIDI asked for, for the editor to load
 void namb_link_front(void* srv);                      // ask the editor to come forward
 
 // Keeps the window resizable (and its zoom button on), no smaller than min_w x min_h points of
@@ -289,6 +303,40 @@ int32_t namb_window_size(double w, double h);
 // The interface zoom, in percent (50..200), kept across launches.
 int32_t namb_ui_zoom(void);
 void namb_set_ui_zoom(int32_t pct);
+
+// ---------------------------------------------------------------------------
+// MIDI control. A mapping ties a controller (a CC or a note, on one channel or any) to a target:
+//   NAMB_P_* ids    the parameter: values sweep its range; switches (bypass, EQ, drums, metronome,
+//                   tuner) turn on and off
+//   NAMB_MIDI_BLOCK + i   block i (in chain order) on or off
+//   NAMB_MIDI_TAP, _FILL, _PRESET_NEXT, _PRESET_PREV   fire on a press (a value of 64 or more)
+// Program change asks for preset N (namb_midi_take_preset). The mappings live in
+// ~/Library/Application Support/NAM Blood/midi.json, shared by the app and the plugin.
+#define NAMB_MIDI_BLOCK 256
+#define NAMB_MIDI_TAP 512
+#define NAMB_MIDI_FILL 513
+#define NAMB_MIDI_PRESET_NEXT 514
+#define NAMB_MIDI_PRESET_PREV 515
+
+int32_t namb_midi_open(void);              // the app: listens to every MIDI source (CoreMIDI); 0 or -1
+uint64_t namb_midi_sources(uint8_t* buf, size_t cap); // the sources heard, one name a line
+void namb_midi_event(int32_t status, int32_t d1, int32_t d2); // one message, acted on now
+void namb_instance_midi(void* inst, int32_t status, int32_t d1, int32_t d2); // from the audio thread
+int32_t namb_midi_pump(void);              // acts on what the audio thread got; how many
+int32_t namb_midi_count(void);
+uint64_t namb_midi_info(int32_t index, uint8_t* buf, size_t cap); // "target\tkind\tch\tnum\tmode"
+void namb_midi_remove(int32_t index);
+void namb_midi_set_mode(int32_t index, int32_t mode);
+void namb_midi_learn(int32_t target);      // the next controller moved maps to it; -1 cancels
+int32_t namb_midi_learning(void);          // the target being learned, or -1
+uint32_t namb_midi_version(void);          // bumped when the mappings change
+uint32_t namb_midi_changes(void);          // bumped when MIDI changed a setting
+uint64_t namb_midi_last(uint8_t* buf, size_t cap); // what came in last
+int32_t namb_midi_take_preset(void);       // -1, a program number, 1000 next or 999 previous
+int32_t namb_midi_programs(void);          // 1 when program change loads presets
+void namb_midi_set_programs(int32_t on);
+void namb_midi_reload(void);               // reads midi.json again (a plugin's editor changed it)
+void namb_midi_queue_preset(int32_t preset); // as if MIDI asked for it (from a plugin, for its editor)
 
 #ifdef __cplusplus
 }
