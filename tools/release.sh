@@ -21,6 +21,8 @@
 # Linux and Windows builds are made on those systems (tools/build_linux.sh, tools/build_windows.ps1);
 # put their NAM-Blood-X.Y.Z-Linux-x64.tar.gz and NAM-Blood-X.Y.Z-Windows-x64.zip in build/cross/
 # and they are checked, summed and published with the macOS files.
+# After publishing, tools/homebrew.sh points the nam-blood cask in LumaryLabsLLC/homebrew-tap
+# at the new release (NO_HOMEBREW=1 skips it).
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -159,3 +161,8 @@ git push origin "$TAG"
 gh release create "$TAG" -R "$REPO" --title "NAM Blood $VERSION" --notes-file "$NOTES" \
   "$DMG" "$PLUGZIP" $CROSS "$OUT/SHA256SUMS.txt" "$OUT/SHA256SUMS.txt.sig"
 say "Released: https://github.com/$REPO/releases/tag/$TAG"
+
+if [ -z "${NO_HOMEBREW:-}" ]; then
+  say "Updating the Homebrew cask"
+  NAMB_SUMS_FILE="$OUT/SHA256SUMS.txt" sh tools/homebrew.sh "$VERSION" --push
+fi

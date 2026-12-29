@@ -22,7 +22,13 @@ An amp sim for macOS, Windows and Linux that runs [Neural Amp Modeler](https://g
 
 ## Download
 
-Get the latest build from [Releases](https://github.com/LumaryLabsLLC/namblood/releases):
+Get the latest build from [Releases](https://github.com/LumaryLabsLLC/namblood/releases), or install it with [Homebrew](https://brew.sh) on macOS or Linux:
+
+```sh
+brew install --cask lumarylabsllc/tap/nam-blood
+```
+
+On Linux this puts `namblood` in your PATH and NAM Blood in your app menu. The plugins aren't in the cask; get them from the release.
 
 | System | File | |
 | --- | --- | --- |
@@ -194,5 +200,5 @@ The first build fetches the plugin SDKs (`make plugin-deps`: CLAP, clap-wrapper,
 - `src/` — Blood UI (`main.blood`, `drums.blood`, `tuner.blood`, `midi.blood`, `widgets.blood`, `t3k.blood`, `engine.blood`), tests, and `snapshot.blood` (renders the window to PNG: `./build/snapshot out.png [demo|live|picker|split|menu|in|drums|sounds|drumfx|midi|tuner|metro]`; the README's pictures come from it, with made-up data).
 - `native/` — engine (`namb_engine.cpp`, drum machine in `namb_drums.h`, metronome in `namb_metro.h`, MIDI mappings in `namb_midi.h`, pitch detection in `namb_tuner.h`, per-system folders in `namb_paths.h`, Linux file dialogs in `namb_dialog.cpp`, the updater in `namb_update.cpp` with its public key in `namb_update_key.h`, the Lumary Labs wordmark in `namb_logo.h`), TONE3000 client (`t3k.cpp`, with each system's HTTPS, credential store and image decoding in `t3k_plat_mac.mm`, `t3k_plat_win.cpp` and `t3k_plat_linux.cpp`), CLI renderer (`namb_cli.c`: `namb_cli IN.wav OUT.wav BLOCK...`, `--preset`, `--presets`, `--devices`).
 - `assets/drums/` — the drum kit's samples and its license.
-- `tools/` — `release.sh` (macOS release), `build_linux.sh` and `linux/Dockerfile`, `build_windows.ps1`, the drum kit builder and test helpers.
+- `tools/` — `release.sh` (macOS release), `homebrew.sh` (the Homebrew cask), `build_linux.sh` and `linux/Dockerfile`, `build_windows.ps1`, the drum kit builder and test helpers.
 - `third_party/` — NeuralAmpModelerCore, miniaudio, Blood sources.
