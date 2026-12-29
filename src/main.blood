@@ -67,7 +67,19 @@ pub struct ChainDrag {
     /// Size of one grid cell (card plus cable), from the card's size when the drag began.
     pub cell_w: f32
     pub cell_h: f32
+    /// Dragged a little up off its slot: -1 to turn the block off; a little down onto it while
+    /// it is off: 1 to turn it on again. 0 for neither.
+    pub lift: i64 = 0
+    /// How far the pointer has moved up or down since the drag began.
+    pub dy: f32 = 0.0
 }
+
+/// How far a card is dragged up or down within its own slot to turn it off or on.
+pub const LIFT_DRAG: f32 = 18.0
+/// How far an off block's card sits above the cable.
+priv const LIFT: f32 = 16.0
+/// The slot `chain_drag` returns when a drop turns its block off or on instead of moving it.
+pub const TOGGLE_ROW: u64 = 999
 
 /// An empty grid slot picked for the next block.
 @derive(Copy, Eq, Show)
@@ -451,7 +463,7 @@ pub const IO_DRUMS: u64 = 9
 pub const IO_MARK: u64 = 3
 pub fn is_mark(io: u64) -> bool { io >= IO_MARK && io < IO_MARK + 4 }
 /// Gap between grid slots (the cable).
-priv const CABLE_W: f32 = 18.0
+priv const CABLE_W: f32 = 28.0
 priv const MARK: f32 = 16.0
 /// Vertical room around a card in its grid cell; rows touch, so cables can run between them.
 priv const ROW_PAD: f32 = 12.0
@@ -601,6 +613,32 @@ priv fn grid_step(at: u64, d: f32, cell: f32, n: u64) -> u64 {
     if t < 0 { 0 } else if t >= n.to_i64() { n - 1 } else { t.to_u64() }
 }
 
+/// Follows a split or join marker's drag (phase 0 start, 1 move, 2 drop, 3 cancel). Returns the
+/// slot to move it to when it is dropped somewhere new.
+pub fn mark_drag(mut s: App, pair: u64, join: bool, phase: u8, dx: f32, stride: f32) -> Option<u64> {
+    let r = s.route
+    let at = if join { if pair == 0 { r.merge_a } else { r.merge_b } } else { if pair == 0 { r.split_a } else { r.split_b } }
+    if phase == 0u8 {
+        s.mark = .Some(MarkDrag { pair, join, from: at, to: at })
+        s.io = IO_MARK + pair * 2 + if join { 1 } else { 0 }
+        s.sel = .None
+        s.slot = .None
+        return .None
+    }
+    let .Some(m) = s.mark else { return .None }
+    let steps = std.f32.round(dx / std.num.max<f32>(stride, 1.0)).to_i64()
+    let hi: i64 = if join { COLS.to_i64() } else { COLS.to_i64() - 1 }
+    let lo: i64 = if join { 1i64 } else { 0i64 }
+    let to = std.num.clamp<i64>(m.from.to_i64() + steps, lo, hi).to_u64()
+    if phase == 1u8 {
+        s.mark = .Some(MarkDrag { pair: m.pair, join: m.join, from: m.from, to })
+        return .None
+    }
+    s.mark = .None
+    if phase == 2u8 && to != m.from { return .Some(to) }
+    .None
+}
+
 /// Follows a card drag (phase 0 start, 1 move, 2 drop, 3 cancel). Returns the block and the
 /// slot to move it to when it is dropped somewhere else.
 pub fn chain_drag(mut s: App, ix: u64, phase: u8, dx: f32, dy: f32, w: f32, h: f32) -> Option<(u64, Slot)> {
@@ -617,11 +655,17 @@ pub fn chain_drag(mut s: App, ix: u64, phase: u8, dx: f32, dy: f32, w: f32, h: f
     let to = if d.row == DRUM_ROW { Slot { row: DRUM_ROW, col: grid_step(d.col, dx, d.cell_w, COLS) } } else { grid_target(d.row, d.col, dx, dy, d.cell_w, d.cell_h) }
     let last = rows_shown(s) - 1
     if d.row != DRUM_ROW && to.row > last { to.row = last }
+    // Still over its own slot: a little up lifts a block off the cable (off), a little down sets
+    // an off one back on it (on).
+    let home = to.row == d.row && to.col == d.col
+    let on = s.chain.get_cloned(d.from) is .Some(b) && b.enabled
+    let lift: i64 = if home && on && dy < 0.0 - LIFT_DRAG { -1 } else if home && !on && dy > LIFT_DRAG { 1 } else { 0 }
     if phase == 1 {
-        s.drag = .Some(ChainDrag { from: d.from, row: d.row, col: d.col, to_row: to.row, to_col: to.col, cell_w: d.cell_w, cell_h: d.cell_h })
+        s.drag = .Some(ChainDrag { from: d.from, row: d.row, col: d.col, to_row: to.row, to_col: to.col, cell_w: d.cell_w, cell_h: d.cell_h, lift, dy })
         return .None
     }
     s.drag = .None
+    if phase == 2 && lift != 0 { return .Some((d.from, Slot { row: TOGGLE_ROW, col: 0 })) }
     if phase == 2 && (to.row != d.row || to.col != d.col) { return .Some((d.from, to)) }
     .None
 }
@@ -993,12 +1037,6 @@ priv fn draw_topbar(s: App, mut v: ui.View<Msg>) {
                 _ => .Some(Msg.WindowDrag { phase: 2u8 })
             }
         }
-        v.on_input { move ev =>
-            match ev.kind {
-                .Down { button, clicks } => if clicks == 2u32 { .Send(Msg.WindowDrag { phase: 3u8 }) } else { .Pass }
-                _ => .Pass
-            }
-        }
         logo(mut v, s.icon)
         txt(mut v, "sub", "Neural Amp Modeler", 12.0, ui.FACE_REGULAR, c_muted())
         v.space()
@@ -1019,6 +1057,14 @@ priv fn draw_topbar(s: App, mut v: ui.View<Msg>) {
             let kind: ui.kit.ButtonKind = if s.running { .Secondary } else { .Primary }
             let label = if s.running { "Stop audio" } else { "Start audio" }
             ui.kit.button(mut v, "power", label, ui.kit.ButtonStyle { kind, size: .Md }, .Dark, Msg.ToggleAudio)
+        }
+    }
+    // A double-click on the bar zooms the window. (`on_input` belongs to the element declared
+    // just before it.)
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, clicks } => if clicks == 2u32 { .Send(Msg.WindowDrag { phase: 3u8 }) } else { .Pass }
+            _ => .Pass
         }
     }
 }
@@ -1145,7 +1191,22 @@ priv fn marker_cell(s: App, mut v: ui.View<Msg>, ix: u64, pair: u64, join: bool,
     let picked = s.io == code
     let dragging = s.mark is .Some(m) && m.pair == pair && m.join == join
     let half = (CELL_H - MARK) * 0.5
-    v.col_ix(ix, ui.Box { w: .Fixed { pt: CABLE_W }, h: .Fixed { pt: CELL_H }, align: .Center }) { mut v =>
+    // Keyed by which marker it is, not by its slot: it moves from slot to slot while dragged,
+    // and must stay the same element for the drag to follow it.
+    let key = "mark${pair}${if join { "j" } else { "s" }}"
+    v.col(key, ui.Box { w: .Fixed { pt: CABLE_W }, h: .Fixed { pt: CELL_H }, align: .Center }) { mut v =>
+        // The whole height of the column takes the drag: the marker itself is small.
+        v.on_click(Msg.SelectIo { which: code })
+        v.describe_click_label(if join { "Join: drag along the row to move it" } else { "Split: drag along the row to move it" })
+        v.on_drag { ev =>
+            let dx = ev.dx
+            match ev.kind {
+                .Start => .Some(Msg.MarkDrag { pair, join, phase: 0u8, dx: 0.0, stride })
+                .Move => .Some(Msg.MarkDrag { pair, join, phase: 1u8, dx, stride })
+                .End => .Some(Msg.MarkDrag { pair, join, phase: 2u8, dx, stride })
+                _ => .Some(Msg.MarkDrag { pair, join, phase: 3u8, dx, stride })
+            }
+        }
         v.canvas("up", ui.Size { w: CABLE_W, h: half }) { mut g, _ =>
             let cx = g.bounds.w * 0.5
             if c.top { g.line(ui.canvas.Pt.new(cx, 0.0), ui.canvas.Pt.new(cx, g.bounds.h), ui.canvas.StrokeStyle { width: 2.0, ink: cable_ink(c.live), caps: ui.CAP_ROUND }) }
@@ -1162,16 +1223,6 @@ priv fn marker_cell(s: App, mut v: ui.View<Msg>, ix: u64, pair: u64, join: bool,
             animate: true
         })
         v.col("tok", ui.Box { w: .Fixed { pt: MARK }, h: .Fixed { pt: MARK }, align: .Center, justify: .Center, style: st }) { mut v =>
-            v.on_click(Msg.SelectIo { which: code })
-            v.on_drag { ev =>
-                let dx = ev.dx
-                match ev.kind {
-                    .Start => .Some(Msg.MarkDrag { pair, join, phase: 0u8, dx: 0.0, stride })
-                    .Move => .Some(Msg.MarkDrag { pair, join, phase: 1u8, dx, stride })
-                    .End => .Some(Msg.MarkDrag { pair, join, phase: 2u8, dx, stride })
-                    _ => .Some(Msg.MarkDrag { pair, join, phase: 3u8, dx, stride })
-                }
-            }
             txt(mut v, "t", if join { "J" } else { "S" }, 9.0, ui.FACE_BOLD, c_text())
         }
         v.canvas("dn", ui.Size { w: CABLE_W, h: half }) { mut g, _ =>
@@ -1194,11 +1245,13 @@ priv fn drag_moved(s: App) -> bool {
 priv fn block_card(s: App, mut v: ui.View<Msg>, ix: u64, b: BlockView) {
     let selected = s.sel is .Some(i) && i == ix
     let dragging = s.drag is .Some(d) && d.from == ix
+    // Off blocks sit lifted off the cable and faded.
+    let off = !b.enabled
     let gear = block_gear(b)
     let st = v.style(ui.Style {
         bg: .Some(if selected { c_raised() } else { c_panel() })
         border_w: if selected { 1.5 } else { 1.0 }
-        border: .Some(if selected { c_blood() } else { gear_color(gear).with_alpha(0.55) })
+        border: .Some(if selected { c_blood() } else { gear_color(gear).with_alpha(if off { 0.3 } else { 0.55 }) })
         radius: 9.0
         corners: .Rounded
         pad: ui.Insets.all(6.0)
@@ -1209,32 +1262,53 @@ priv fn block_card(s: App, mut v: ui.View<Msg>, ix: u64, b: BlockView) {
         shadow_blur: if dragging { 22.0 } else { 0.0 }
         shadow_dy: if dragging { 8.0 } else { 0.0 }
         shadow_alpha: if dragging { 0.55 } else { 0.0 }
-        opacity: if dragging { 1.0 } else if !b.live { 0.4 } else if b.enabled { 1.0 } else { 0.65 }
+        opacity: if dragging { 1.0 } else if !b.live { 0.4 } else { 1.0 }
         animate: true
         fade_enter: true
         enter_dy: 6.0
         fade_exit: true
     })
-    // Keyed by the engine's block id, so a card keeps its identity (and the drag) as it moves.
-    v.col_ix(10000 + b.uid, ui.Box { w: .Fill, max_w: CARD_W, h: .Fixed { pt: CARD_H }, gap: 3.0, style: st }) { mut v =>
-        v.shared("blk${b.uid}")
-        drag_handlers(mut v, ix)
-        card_face(s, mut v, b, gear)
+    // How far above the cable the card sits: up off it when the block is off, and under the
+    // pointer while it is dragged within its own slot, so lifting it feels like picking it up.
+    let base = if b.enabled { 0.0 } else { LIFT }
+    let lift = match s.drag {
+        .Some(d) => if d.from == ix && !drag_moved(s) { std.f32.max(0.0 - 4.0, std.f32.min(LIFT + 6.0, base - d.dy)) } else { base }
+        _ => base
+    }
+    v.col("lift${b.uid}", ui.Box { w: .Fill, max_w: CARD_W, h: .Fixed { pt: CELL_H }, justify: .Center }) { mut v =>
+        // A spacer on the other side of the card moves it off center; the column is shorter than
+        // card and spacer together, so a lifted card rises past the top of its slot.
+        if lift < 0.0 { v.rect("below", ui.Box { h: .Fixed { pt: 0.0 - 2.0 * lift } }) }
+        // Keyed by the engine's block id, so a card keeps its identity (and the drag) as it moves.
+        v.col_ix(10000 + b.uid, ui.Box { w: .Fill, h: .Fixed { pt: CARD_H }, gap: 3.0, style: st }) { mut v =>
+            v.shared("blk${b.uid}")
+            drag_handlers(mut v, ix)
+            // The card stays solid so the cable passes behind it; only what is on it fades.
+            let face = v.style(ui.Style { opacity: if off { 0.5 } else { 1.0 }, animate: true })
+            v.col("face", ui.Box { w: .Fill, gap: 3.0, style: face }) { mut v => card_face(s, mut v, b, gear) }
+        }
+        menu_handler(mut v, ix)
+        if lift > 0.0 { v.rect("above", ui.Box { h: .Fixed { pt: 2.0 * lift } }) }
+    }
+}
+
+/// A right-click, or a Control-click, opens the block's menu where the pointer is. `on_input`
+/// belongs to the element declared just before it, so call this right after the card.
+priv fn menu_handler(mut v: ui.View<Msg>, ix: u64) {
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, clicks } => {
+                let right = match button { .Right => true, .Left => ev.mods.ctrl, _ => false }
+                // The event's x and y are within the card; the menu is placed in the window.
+                if right { .Send(Msg.BlockMenu { ix, x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }) } else { .Pass }
+            }
+            _ => .Pass
+        }
     }
 }
 
 priv fn drag_handlers(mut v: ui.View<Msg>, ix: u64) {
     v.on_click(Msg.SelectBlock { ix })
-    // A right-click, or a Control-click, opens the block's menu where the pointer is.
-    v.on_input { move ev =>
-        match ev.kind {
-            .Down { button, clicks } => {
-                let right = match button { .Right => true, .Left => ev.mods.ctrl, _ => false }
-                if right { .Send(Msg.BlockMenu { ix, x: ev.x, y: ev.y }) } else { .Pass }
-            }
-            _ => .Pass
-        }
-    }
     // A slot's step, not the card's size: the card is narrower than its slot.
     let w = grid_stride(v.width()) - CABLE_W
     let h = CELL_H - ROW_PAD
@@ -1294,8 +1368,11 @@ priv fn drag_source(mut v: ui.View<Msg>, ix: u64, uid: u64, swapping: bool) {
         opacity: if swapping { 0.0 } else { 1.0 }
         animate: true
     })
-    v.col_ix(10000 + uid, ui.Box { w: .Fill, max_w: CARD_W, h: .Fixed { pt: if swapping { 1.0 } else { CARD_H } }, style: st }) { mut v =>
-        drag_handlers(mut v, ix)
+    // In the same wrapper as the card, so the element holding the drag stays the same one.
+    v.col("lift${uid}", ui.Box { w: .Fill, max_w: CARD_W, h: .Fixed { pt: CELL_H }, justify: .Center }) { mut v =>
+        v.col_ix(10000 + uid, ui.Box { w: .Fill, h: .Fixed { pt: if swapping { 1.0 } else { CARD_H } }, style: st }) { mut v =>
+            drag_handlers(mut v, ix)
+        }
     }
 }
 
@@ -1451,17 +1528,13 @@ priv fn draw_grid(s: App, mut v: ui.View<Msg>) {
                 if n >= 4 { draw_row(s, mut v, 3, used.clone(), stride) }
             }
         }
-        if shows_drum_chain(s) { draw_drum_chain(s, mut v, stride) }
     }
 }
 
 /// The drums' chain: the drum machine through one row of its own, then to the output (after the
 /// guitar's EQ and volume, before the drums' level).
-priv fn draw_drum_chain(s: App, mut v: ui.View<Msg>, stride: f32) {
-    let gap = v.style(ui.Style { bg: .Some(c_line()) })
-    v.rect("drum_rule", ui.Box { h: .Fixed { pt: 1.0 }, style: gap })
-    let st = v.style(ui.Style { fade_enter: true, enter_dy: -8.0 })
-    v.col("drum_chain", ui.Box { gap: 0.0, style: st }) { mut v =>
+priv fn draw_drum_row(s: App, mut v: ui.View<Msg>) {
+    v.col("drum_chain", ui.Box { gap: 0.0 }) { mut v =>
         v.row_ix(DRUM_ROW, ui.Box { align: .Center }) { mut v =>
             jack(s, mut v, "in", "DRUMS", true, IO_DRUMS)
             for k in 0..(COLS + 1) {
@@ -1676,6 +1749,46 @@ priv fn draw_block_editor(s: App, ix: u64, b: BlockView, mut v: ui.View<Msg>) {
     }
 }
 
+/// Whether what is picked lives in the drums' panel: their jack, or a block on their row.
+priv fn drum_picked(s: App) -> bool {
+    if s.io == IO_DRUMS { return true }
+    s.io == 0 && s.sel is .Some(i) && i < s.chain.len() && s.chain[i].row == DRUM_ROW
+}
+
+/// The drums' own panel: the drum machine through a row of effects of its own, mixed in after
+/// the guitar's volume. Below it, the settings of its picked block or jack.
+priv fn draw_drum_panel(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_plate())
+        border_w: 1.0
+        border: .Some(c_plate_edge())
+        radius: 12.0
+        corners: .Rounded
+        pad: ui.Insets.all(20.0)
+        fade_enter: true
+        enter_dy: -8.0
+    })
+    v.col("drum_panel", ui.Box { gap: 16.0, style: st }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            eyebrow(mut v, "h", "Drum effects", c_soft())
+            txt(mut v, "sub", "The drum machine through effects of its own, mixed in after the guitar's volume.", 12.0, ui.FACE_REGULAR, c_muted())
+            v.space()
+            button(mut v, "machine", "Drum machine…", .Secondary, Msg.DrumWindow { open: true })
+            if !drum_chain_used(s.chain) { link(mut v, "hide", "Hide", c_soft(), Msg.ShowDrumChain { open: false }) }
+        }
+        draw_drum_row(s, mut v)
+        if drum_picked(s) {
+            let rule = v.style(ui.Style { bg: .Some(c_plate_edge()) })
+            v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+            if s.io == IO_DRUMS {
+                draw_drums_editor(s, mut v)
+            } else if s.sel is .Some(i) && i < s.chain.len() {
+                draw_block_editor(s, i, s.chain[i].clone(), mut v)
+            }
+        }
+    }
+}
+
 priv fn draw_chain(s: App, mut v: ui.View<Msg>) {
     let st = v.style(panel(c_plate(), c_plate_edge(), 20.0))
     v.col("chain", ui.Box { gap: 16.0, style: st }) { mut v =>
@@ -1683,21 +1796,33 @@ priv fn draw_chain(s: App, mut v: ui.View<Msg>) {
             eyebrow(mut v, "h", "Signal chain", c_soft())
             preset_bar(s, mut v)
             v.space()
-            if s.drag is .Some(d) && (d.to_row != d.row || d.to_col != d.col) {
-                txt(mut v, "count", "Drop on ${slot_name(d.to_row, d.to_col)}", 11.0, ui.FACE_MEDIUM, c_blood())
-            } else {
-                rows_control(s, mut v)
-                v.row("dfx", ui.Box { w: .Fixed { pt: 166.0 } }) { mut v =>
-                    ui.kit.switch_compact(mut v, "dfx", "Drum effects", shows_drum_chain(s), Msg.ShowDrumChain { open: !shows_drum_chain(s) }, .Dark)
+            // While a card is dragged its hint fades in over the controls, which keep their place
+            // so the grid below does not move.
+            let hint = match s.drag {
+                .Some(d) => if d.lift < 0 { "Release to turn it off" } else if d.lift > 0 { "Release to turn it on" } else if d.to_row != d.row || d.to_col != d.col { "Drop on ${slot_name(d.to_row, d.to_col)}" } else { "" }
+                _ => ""
+            }
+            v.stack("tail", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                let ctl = v.style(ui.Style { opacity: if hint == "" { 1.0 } else { 0.0 }, animate: true })
+                v.row("ctl", ui.Box { w: .Hug, align: .Center, gap: 10.0, style: ctl }) { mut v =>
+                    rows_control(s, mut v)
+                    v.row("dfx", ui.Box { w: .Fixed { pt: 166.0 } }) { mut v =>
+                        ui.kit.switch_compact(mut v, "dfx", "Drum effects", shows_drum_chain(s), Msg.ShowDrumChain { open: !shows_drum_chain(s) }, .Dark)
+                    }
+                    button(mut v, "addblock", "+ Add block  ⌘K", .Secondary, Msg.OpenPicker { replace: false })
                 }
-                button(mut v, "addblock", "+ Add block  ⌘K", .Secondary, Msg.OpenPicker { replace: false })
+                if hint != "" {
+                    v.row("hint", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
+                        txt(mut v, "count", hint, 11.0, ui.FACE_MEDIUM, c_blood())
+                    }
+                }
             }
         }
         draw_grid(s, mut v)
         let rule = v.style(ui.Style { bg: .Some(c_plate_edge()) })
         // Below the grid: the settings of whatever is picked (a block, a jack, a marker), and
         // nothing when nothing is.
-        let picked = s.io != 0 || (s.sel is .Some(i) && i < s.chain.len())
+        let picked = !drum_picked(s) && (s.io != 0 || (s.sel is .Some(i) && i < s.chain.len()))
         if picked { v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule }) }
         if is_mark(s.io) {
             let code = s.io - IO_MARK
@@ -1710,9 +1835,7 @@ priv fn draw_chain(s: App, mut v: ui.View<Msg>) {
             draw_b_in_editor(s, mut v)
         } else if s.io == IO_B_OUT {
             draw_out_editor(s, mut v, 1)
-        } else if s.io == IO_DRUMS {
-            draw_drums_editor(s, mut v)
-        } else if s.sel is .Some(i) && i < s.chain.len() {
+        } else if picked && s.sel is .Some(i) && i < s.chain.len() {
             draw_block_editor(s, i, s.chain[i].clone(), mut v)
         }
     }
@@ -2170,6 +2293,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
             } else {
             v.scroll("main", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.all(18.0) }) { mut v =>
                 draw_chain(s, mut v)
+                if shows_drum_chain(s) { draw_drum_panel(s, mut v) }
             }
             }
         }
@@ -2986,6 +3110,11 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
         Msg.BlockDrag { ix, phase, dx, dy, w, h } => {
             let .Some(mv) = chain_drag(mut s, ix, phase, dx, dy, w, h) else { return }
             let (from, to) = mv
+            if to.row == TOGGLE_ROW {
+                handle(mut s, Msg.ToggleBlock { ix: from }, mut cmds)
+                s.sel = .Some(from)
+                return
+            }
             let got = Namb.block_place(from.to_i32(), to.row.to_i32(), to.col.to_i32())
             if got >= 0i32 {
                 refresh_chain(mut s)
@@ -2999,29 +3128,9 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             s.io = 0
         }
         Msg.MarkDrag { pair, join, phase, dx, stride } => {
-            let r = s.route
-            let at = if join { if pair == 0 { r.merge_a } else { r.merge_b } } else { if pair == 0 { r.split_a } else { r.split_b } }
-            if phase == 0u8 {
-                s.mark = .Some(MarkDrag { pair, join, from: at, to: at })
-                s.io = IO_MARK + pair * 2 + if join { 1 } else { 0 }
-                s.sel = .None
-                s.slot = .None
-                return
-            }
-            let .Some(m) = s.mark else { return }
-            let steps = std.f32.round(dx / std.num.max<f32>(stride, 1.0)).to_i64()
-            let hi: i64 = if join { COLS.to_i64() } else { COLS.to_i64() - 1 }
-            let lo: i64 = if join { 1i64 } else { 0i64 }
-            let to = std.num.clamp<i64>(m.from.to_i64() + steps, lo, hi).to_u64()
-            if phase == 1u8 {
-                s.mark = .Some(MarkDrag { pair: m.pair, join: m.join, from: m.from, to })
-                return
-            }
-            s.mark = .None
-            if phase == 2u8 && to != m.from {
+            if mark_drag(mut s, pair, join, phase, dx, stride) is .Some(to) {
                 let id = if join { if pair == 0 { R_MERGE_A } else { R_MERGE_B } } else { if pair == 0 { R_SPLIT_A } else { R_SPLIT_B } }
                 cmds.send(Msg.Route { id, value: to.to_f32() })
-                say(mut s, "${if join { "Join" } else { "Split" }} moved to ${col_name(to).lower()}.")
             }
         }
         Msg.SelectIo { which } => {
@@ -3558,9 +3667,10 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             knob_set(mut s, P_DRUM_TEMPO, std.num.clamp<f32>(std.f32.round(s.drums.tempo) + by.to_f32(), 40.0, 240.0))
         }
         Msg.TempoWheel { dy, precise } => {
-            // A mouse wheel moves one BPM a notch; a trackpad one BPM for every 6 points.
-            let step: f32 = if precise { 6.0 } else { 1.0 }
-            s.wheel_acc = s.wheel_acc + dy / step
+            // Up is faster. A mouse wheel moves one BPM a notch, whatever size its events say; a
+            // trackpad one BPM for every 6 points.
+            let up = 0.0 - dy
+            s.wheel_acc = if precise { s.wheel_acc + up / 6.0 } else if up > 0.0 { 1.0 } else if up < 0.0 { 0.0 - 1.0 } else { 0.0 }
             let whole = if s.wheel_acc >= 1.0 || s.wheel_acc <= -1.0 { std.f32.round(s.wheel_acc) } else { 0.0 }
             if whole != 0.0 {
                 s.wheel_acc = s.wheel_acc - whole
@@ -3985,14 +4095,6 @@ priv fn foot_value(s: App, mut v: ui.View<Msg>, key: str, id: u64, shown: str, w
 /// The tempo: type it, scroll over it, or step it with the arrows.
 priv fn tempo_field(s: App, mut v: ui.View<Msg>) {
     v.row("tempo", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
-        if !s.drums.host {
-            v.on_input { move ev =>
-                match ev.kind {
-                    .Wheel { dx, dy, precise } => .Send(Msg.TempoWheel { dy, precise })
-                    _ => .Pass
-                }
-            }
-        }
         let bpm = if s.drums.host { s.drums.tempo_now } else { s.drums.tempo }
         if s.drums.host {
             txt(mut v, "v", "${std.f32.round(bpm).to_i64()}", 12.0, ui.FACE_TABULAR_MONO, c_text())
@@ -4004,6 +4106,15 @@ priv fn tempo_field(s: App, mut v: ui.View<Msg>) {
             v.col("arrows", ui.Box { w: .Hug, gap: 0.0, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                 tempo_arrow(mut v, "up", "chevron.up", 1)
                 tempo_arrow(mut v, "down", "chevron.down", -1)
+            }
+        }
+    }
+    // Scrolling over it steps the tempo. (`on_input` belongs to the element declared before it.)
+    if !s.drums.host {
+        v.on_input { move ev =>
+            match ev.kind {
+                .Wheel { dx, dy, precise } => .Send(Msg.TempoWheel { dy, precise })
+                _ => .Pass
             }
         }
     }

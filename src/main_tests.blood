@@ -233,12 +233,16 @@ fn drag_only(mut s: App, move msg: Msg) {
         Msg.BlockDrag { ix, phase, dx, dy, w, h } => {
             if chain_drag(mut s, ix, phase, dx, dy, w, h) is .Some(mv) {
                 let (from, to) = mv
-                if block_at(s.chain, to.row, to.col) is .Some(other) {
-                    s.chain[other].row = s.chain[from].row
-                    s.chain[other].col = s.chain[from].col
+                if to.row == TOGGLE_ROW {
+                    s.chain[from].enabled = !s.chain[from].enabled
+                } else {
+                    if block_at(s.chain, to.row, to.col) is .Some(other) {
+                        s.chain[other].row = s.chain[from].row
+                        s.chain[other].col = s.chain[from].col
+                    }
+                    s.chain[from].row = to.row
+                    s.chain[from].col = to.col
                 }
-                s.chain[from].row = to.row
-                s.chain[from].col = to.col
             }
         }
         _ => {}
@@ -286,7 +290,7 @@ test "clicking an empty slot picks it" {
     let s = App { inputs: ["In"], outputs: ["Out"], rows: 2 }
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     // Row 2, slot 3 (the grid starts after the IN jack).
-    let x: f32 = 38.0 + 46.0 + 2.5 * grid_stride(1220.0) + 9.0
+    let x: f32 = 38.0 + 46.0 + 2.5 * grid_stride(1220.0) + 14.0
     let y: f32 = 254.0
     let path: Vec<ui.Input> = [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }]
     for ev in path {
@@ -372,7 +376,7 @@ test "dragging the S marker two slots right reports two strides" {
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     // The S marker sits in the cable cell before slot 3 of row 2.
     let stride = grid_stride(1220.0)
-    let x0: f32 = 38.0 + 46.0 + 2.0 * stride + 9.0
+    let x0: f32 = 38.0 + 46.0 + 2.0 * stride + 14.0
     let y0: f32 = 254.0
     let path: Vec<ui.Input> = [ui.Input.Move { x: x0, y: y0 }, ui.Input.Down { x: x0, y: y0 }, ui.Input.Move { x: x0 + 40.0, y: y0 }, ui.Input.Move { x: x0 + 2.0 * stride, y: y0 }, ui.Input.Up { x: x0 + 2.0 * stride, y: y0 }]
     for ev in path {
@@ -695,4 +699,99 @@ test "the kit's own sounds read per piece" {
     assert drum_sound_text(d, 0) == "Kick"
     assert drum_sound_text(d, 1) == "a + 1 more"
     assert drum_sound_text(d, 5) == "Built-in"
+}
+
+test "dragging the split marker moves it along the row" {
+    let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
+    let sh = ui.FakeShell {}
+    let s = App {
+        chain: [BlockView { name: "A", uid: 1, row: 0, col: 1 }, BlockView { name: "B", uid: 2, row: 1, col: 4 }]
+        inputs: ["In"]
+        outputs: ["Out"]
+        rows: 2
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let stride = grid_stride(1220.0)
+    // The split sits at slot 1, at the start of row 2, in the cable before the first slot.
+    let x0: f32 = 38.0 + 46.0 + 14.0
+    let y0: f32 = 254.0
+    let path: Vec<ui.Input> = [ui.Input.Move { x: x0, y: y0 }, ui.Input.Down { x: x0, y: y0 }]
+    for k in 1..13 { path.push(ui.Input.Move { x: x0 + k.to_f32() * stride * 0.25, y: y0 + 3.0 }) }
+    path.push(ui.Input.Up { x: x0 + 3.0 * stride, y: y0 + 3.0 })
+    for ev in path {
+        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
+            match move m {
+                Msg.MarkDrag { pair, join, phase, dx, stride } => {
+                    if mark_drag(mut a, pair, join, phase, dx, stride) is .Some(to) { a.route.split_a = to }
+                }
+                _ => {}
+            }
+            c
+        }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    assert s.mark == .None
+    assert s.route.split_a == 3
+}
+
+test "the join marker drags back along the row, from anywhere in its column" {
+    let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
+    let sh = ui.FakeShell {}
+    let s = App {
+        chain: [BlockView { name: "A", uid: 1, row: 0, col: 1 }, BlockView { name: "B", uid: 2, row: 1, col: 2 }]
+        inputs: ["In"]
+        outputs: ["Out"]
+        rows: 2
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let stride = grid_stride(1220.0)
+    // The join sits at the end of row 2; grab it above the marker itself, where the cable rises.
+    let x0: f32 = 38.0 + 46.0 + 8.0 * stride + 14.0
+    let y0: f32 = 254.0 - 24.0
+    let path: Vec<ui.Input> = [ui.Input.Move { x: x0, y: y0 }, ui.Input.Down { x: x0, y: y0 }]
+    for k in 1..21 { path.push(ui.Input.Move { x: x0 - k.to_f32() * stride * 0.25, y: y0 + 10.0 }) }
+    path.push(ui.Input.Up { x: x0 - 5.0 * stride, y: y0 + 10.0 })
+    for ev in path {
+        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
+            match move m {
+                Msg.MarkDrag { pair, join, phase, dx, stride } => {
+                    if mark_drag(mut a, pair, join, phase, dx, stride) is .Some(to) { a.route.merge_a = to }
+                }
+                _ => {}
+            }
+            c
+        }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    assert s.mark == .None
+    assert s.route.merge_a == 3
+}
+
+test "dragging a block up a little turns it off, and back down turns it on" {
+    let s = App {
+        chain: [BlockView { name: "A", uid: 1, row: 0, col: 2, enabled: true }, BlockView { name: "B", uid: 2, row: 1, col: 2, enabled: true }]
+        rows: 2
+    }
+    let h: f32 = 58.0
+    let w: f32 = 100.0
+    // Up a little: off, and the drag says so before the drop.
+    drag_only(mut s, Msg.BlockDrag { ix: 0, phase: 0u8, dx: 0.0, dy: 0.0, w, h })
+    drag_only(mut s, Msg.BlockDrag { ix: 0, phase: 1u8, dx: 4.0, dy: -26.0, w, h })
+    assert s.drag is .Some(d) && d.lift == -1 && d.dy == -26.0
+    drag_only(mut s, Msg.BlockDrag { ix: 0, phase: 2u8, dx: 4.0, dy: -26.0, w, h })
+    assert !s.chain[0].enabled
+    assert s.chain[0].row == 0 && s.chain[0].col == 2
+    // Down a little onto its slot: on again.
+    drag_only(mut s, Msg.BlockDrag { ix: 0, phase: 0u8, dx: 0.0, dy: 0.0, w, h })
+    drag_only(mut s, Msg.BlockDrag { ix: 0, phase: 2u8, dx: 0.0, dy: 24.0, w, h })
+    assert s.chain[0].enabled
+    // A small nudge does nothing.
+    drag_only(mut s, Msg.BlockDrag { ix: 0, phase: 0u8, dx: 0.0, dy: 0.0, w, h })
+    drag_only(mut s, Msg.BlockDrag { ix: 0, phase: 2u8, dx: 0.0, dy: -8.0, w, h })
+    assert s.chain[0].enabled
+    // On row 2, a long drag up still moves the block to row 1 (here: swaps with A).
+    drag_only(mut s, Msg.BlockDrag { ix: 1, phase: 0u8, dx: 0.0, dy: 0.0, w, h })
+    drag_only(mut s, Msg.BlockDrag { ix: 1, phase: 2u8, dx: 0.0, dy: -70.0, w, h })
+    assert s.chain[1].row == 0
+    assert s.chain[1].enabled
 }

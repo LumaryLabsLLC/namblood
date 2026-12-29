@@ -66,6 +66,16 @@ pub fn main() -> u8 {
         if mode == "in" { s.io = namblood.IO_IN; s.sel = .None }
         if mode == "out" { s.io = namblood.IO_OUT; s.sel = .None }
         if mode == "four" { s.rows = 4; s.sel = .None }
+        if mode == "off" { s.chain[0].enabled = false; s.sel = .None }
+        if mode == "drop" {
+            s.chain[0].enabled = false
+            let b = s.chain[0].clone()
+            s.drag = .Some(namblood.ChainDrag { from: 0, row: b.row, col: b.col, to_row: b.row, to_col: b.col, cell_w: 100.0, cell_h: 70.0, lift: 1, dy: 24.0 })
+        }
+        if mode == "lift" {
+            let b = s.chain[0].clone()
+            s.drag = .Some(namblood.ChainDrag { from: 0, row: b.row, col: b.col, to_row: b.row, to_col: b.col, cell_w: 100.0, cell_h: 70.0, lift: -1, dy: -22.0 })
+        }
         if mode == "metro" { s.metro = true; s.metro_beat = 0 }
         if mode == "midi" {
             s.sel = .None
