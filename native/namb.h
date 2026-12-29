@@ -38,8 +38,21 @@ enum {
   NAMB_P_TUNER_REF = 19,       // the A above middle C, Hz (430..450, normally 440)
   NAMB_P_METRO = 20,           // 1 plays the metronome (at NAMB_P_DRUM_TEMPO, or a DAW's tempo)
   NAMB_P_METRO_DB = 21,        // the metronome's level, dB (-40..+6)
-  NAMB_P_COUNT = 22
+  // The output EQ's two modes (NAMB_P_TONE_ON switches whichever is in use).
+  NAMB_P_EQ_MODE = 22,         // 0 bass, middle and treble; 1 the ten-band parametric EQ
+  NAMB_P_EQ_BAND = 23,         // the parametric bands: NAMB_EQ_PARAM(band, field)
+  NAMB_P_COUNT = 23 + 10 * 4
 };
+
+/* The parametric EQ's bands, in a fixed order: 0 low cut, 1 low shelf, 2..7 bells, 8 high shelf,
+   9 high cut. Each has four parameters: on (0/1), frequency (Hz, 20..20000), gain (dB, -18..18;
+   the cuts ignore it) and Q (0.1..18). */
+#define NAMB_EQ_BANDS 10
+#define NAMB_EQ_ON 0
+#define NAMB_EQ_HZ 1
+#define NAMB_EQ_DB 2
+#define NAMB_EQ_Q 3
+#define NAMB_EQ_PARAM(band, field) (NAMB_P_EQ_BAND + (band) * 4 + (field))
 
 // Meter ids for namb_meter.
 enum {

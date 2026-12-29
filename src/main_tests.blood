@@ -807,3 +807,106 @@ test "audio settings label buffers in samples and milliseconds" {
     s.audio_rate = 96000
     assert audio_rate_shown(s) == 96000
 }
+
+test "settings dropdowns list their choices and show what is picked" {
+    let s = App { inputs: ["Scarlett", "Mic"], outputs: ["Scarlett"], rate_list: [44100, 48000], frame_list: [128, 256], device_rate: 48000, audio_frames: 256, zoom: 125 }
+    let (ins, at) = dropdown_options(s, DD_INPUT)
+    assert ins == ["System default", "Scarlett", "Mic"]
+    assert at == .Some(0)
+    s.in_sel = .Some(1)
+    assert dropdown_label(s, DD_INPUT) == "Mic"
+    assert dropdown_label(s, DD_RATE) == "48000 Hz"
+    assert dropdown_label(s, DD_FRAMES) == "256 samples (5.3 ms)"
+    assert dropdown_label(s, DD_ZOOM) == "125%"
+    assert dropdown_label(s, DD_CHANNEL) == "Input 1"
+    // A rate the device has but the list does not still shows.
+    s.audio_rate = 32000
+    assert dropdown_label(s, DD_RATE) == "32000 Hz"
+}
+
+test "the EQ curve matches the engine's filters" {
+    let flat = eq_defaults()
+    assert std.f64.abs(eq_db_at(flat, 1000.0)) < 0.001
+    let e = eq_defaults()
+    e[4 * 4 + EQ_DB] = 12.0
+    // The engine measured +11.7 dB through a 800 Hz bell at +12 (the sine's RMS over a block).
+    assert std.f64.abs(eq_db_at(e, 800.0) - 12.0) < 0.05
+    assert std.f64.abs(eq_db_at(e, 100.0)) < 0.5
+    // A high cut at 2 kHz takes 8 kHz down by about 24 dB, and leaves 300 Hz alone.
+    let c = eq_defaults()
+    c[9 * 4 + EQ_ON] = 1.0
+    c[9 * 4 + EQ_HZ] = 2000.0
+    assert eq_db_at(c, 8000.0) < -22.0
+    assert std.f64.abs(eq_db_at(c, 300.0)) < 0.2
+    // A band switched off does nothing, and a cut ignores its gain.
+    e[4 * 4 + EQ_ON] = 0.0
+    assert std.f64.abs(eq_db_at(e, 800.0)) < 0.001
+    assert eq_curve(flat, 50).len() == 50
+}
+
+test "the EQ graph's scales round-trip" {
+    assert std.f32.abs(eq_hz_x(20.0)) < 0.0001
+    assert std.f32.abs(eq_hz_x(20000.0) - 1.0) < 0.0001
+    assert std.f32.abs(eq_x_hz(eq_hz_x(1234.0)) - 1234.0) < 0.5
+    assert std.f32.abs(eq_y_db(eq_db_y(-7.5)) + 7.5) < 0.001
+    assert eq_db_y(0.0) == 0.5
+    assert eq_round_db(30.0) == EQ_DB_MAX
+    assert eq_round_hz(5.0) == 20.0
+    assert eq_hz_label(80.0) == "80 Hz"
+    assert eq_hz_label(1600.0) == "1.6 kHz"
+    assert eq_hz_label(12000.0) == "12 kHz"
+    assert eq_db_label(3.0) == "+3.0 dB"
+    assert eq_q_label(0.71) == "0.71"
+}
+
+test "switching to parametric starts from the three knobs' sound" {
+    let e = eq_from_simple(7.0, 5.0, 2.0)
+    assert e[1 * 4 + EQ_DB] == 8.0
+    assert e[3 * 4 + EQ_DB] == 0.0
+    assert e[8 * 4 + EQ_DB] == -6.0
+    assert eq_is_default(eq_defaults())
+    assert !eq_is_default(e)
+    // The EQ knobs: a log frequency, gain in dB, and Q.
+    let hz = K_EQ + 4 * 4 + EQ_HZ
+    assert is_freq(hz)
+    assert knob_range(K_EQ + 4 * 4 + EQ_DB).max == EQ_DB_MAX
+    assert parse_knob(hz, "2.5k") == .Some(2500.0)
+}
+
+test "dragging a point in the EQ editor moves its band" {
+    let w = ui.Scene.open<Msg>(64, 1280.0, 900.0)
+    let sh = ui.FakeShell {}
+    let s = App { inputs: ["In"], outputs: ["Out"], eq_mode: true, eq_open: true, eq: eq_defaults() }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Band 5 (800 Hz, 0 dB): drag it right and up.
+    let x0: f32 = 682.0
+    let y0: f32 = 356.0
+    let path: Vec<ui.Input> = [ui.Input.Move { x: x0, y: y0 }, ui.Input.Down { x: x0, y: y0 }, ui.Input.Move { x: x0 + 10.0, y: y0 - 15.0 }, ui.Input.Move { x: x0 + 40.0, y: y0 - 60.0 }, ui.Input.Up { x: x0 + 40.0, y: y0 - 60.0 }]
+    for ev in path {
+        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
+            match move m {
+                Msg.EqDrag { band, phase, dx, dy, w, h } => {
+                    a.eq_sel = band
+                    if phase == 0u8 {
+                        a.eq_grab_hz = eq_get(a.eq.clone(), band, EQ_HZ)
+                        a.eq_grab_db = eq_get(a.eq.clone(), band, EQ_DB)
+                    } else {
+                        let (hz, db) = eq_dragged(a.eq_grab_hz, a.eq_grab_db, dx, dy, w, h)
+                        a.eq[band * 4 + EQ_HZ] = hz
+                        a.eq[band * 4 + EQ_DB] = db
+                    }
+                }
+                _ => {}
+            }
+            c
+        }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    assert s.eq_sel == 4
+    let (hz, db) = eq_dragged(800.0, 0.0, 40.0, -60.0, 820.0, 300.0)
+    assert eq_get(s.eq.clone(), 4, EQ_HZ) == hz
+    assert eq_get(s.eq.clone(), 4, EQ_DB) == db
+    assert db == 9.6
+    // 40 points of the 820-point graph is a factor of 1000^(40/820), about 1.4.
+    assert hz == 1120.0
+}

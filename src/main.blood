@@ -175,6 +175,23 @@ pub struct BlockMenu {
     pub y: f32 = 0.0
 }
 
+/// A settings dropdown's list, open below its button (`x`, `y` and `w` in the window; a negative
+/// `x` centers it, for a press from the keyboard or VoiceOver).
+@derive(Copy, Eq, Show)
+pub struct Dropdown {
+    pub which: u64 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+}
+
+pub const DD_INPUT: u64 = 0
+pub const DD_OUTPUT: u64 = 1
+pub const DD_RATE: u64 = 2
+pub const DD_FRAMES: u64 = 3
+pub const DD_CHANNEL: u64 = 4
+pub const DD_ZOOM: u64 = 5
+
 pub const MENU_TOGGLE: u64 = 0
 pub const MENU_REPLACE: u64 = 1
 pub const MENU_LEFT: u64 = 2
@@ -248,6 +265,19 @@ pub struct App {
     pub tuner: Tuner = Tuner {}
     /// The open block menu, if any.
     pub menu: Option<BlockMenu> = .None
+    pub dd: Option<Dropdown> = .None
+    /// The parametric EQ: its forty values (four a band, see eq.blood), whether it is the
+    /// EQ in use, and its editor.
+    pub eq: Vec<f32> = []
+    pub eq_mode: bool = false
+    pub eq_open: bool = false
+    pub eq_sel: u64 = 4
+    /// What Cancel goes back to: the EQ as the editor opened.
+    pub eq_saved: Vec<f32> = []
+    pub eq_saved_mode: bool = false
+    /// A dragged point's frequency and gain when the drag began.
+    pub eq_grab_hz: f32 = 0.0
+    pub eq_grab_db: f32 = 0.0
     /// The metronome: on, its level (dB), and the beat of the bar it last clicked (-1 off).
     pub metro: bool = false
     pub metro_db: f32 = -6.0
@@ -370,6 +400,18 @@ pub enum Msg {
     /// A right-click on block `ix` at (x, y): its menu.
     BlockMenu { ix: u64, x: f32, y: f32 }
     CloseMenu
+    OpenDropdown { which: u64, x: f32, y: f32, w: f32 }
+    DropPick { which: u64, ix: u64 }
+    CloseDropdown
+    // The parametric EQ
+    EqMode { on: bool }
+    EqWindow { open: bool }
+    EqCancel
+    EqReset
+    EqSelect { band: u64 }
+    EqToggle { band: u64 }
+    EqDrag { band: u64, phase: u8, dx: f32, dy: f32, w: f32, h: f32 }
+    EqWheel { band: u64, dy: f32, precise: bool }
     /// The metronome on or off.
     Metronome
     /// The tempo by `by` BPM (the arrows), or by a scroll of `dy` points.
@@ -903,6 +945,12 @@ pub fn knob_range(id: u64) -> Range {
     if id == P_METRO_DB { return Range { min: -40.0, max: 6.0 } }
     if id == P_DRUM_LEVEL { return Range { min: -40.0, max: 6.0 } }
     if id == P_DRUM_SWING { return Range { min: 50.0, max: 75.0 } }
+    if is_eq_knob(id) {
+        let f = (id - K_EQ) % 4
+        if f == EQ_HZ { return Range { min: 20.0, max: 20000.0 } }
+        if f == EQ_DB { return Range { min: 0.0 - EQ_DB_MAX, max: EQ_DB_MAX } }
+        if f == EQ_Q { return Range { min: EQ_Q_MIN, max: EQ_Q_MAX } }
+    }
     Range { min: 0.0, max: 10.0 }
 }
 
@@ -959,7 +1007,12 @@ pub fn parse_knob(id: u64, text: str) -> Option<f32> {
 priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
 
 /// Frequency knobs turn on a log scale.
-pub fn is_freq(id: u64) -> bool { id == K_BLOCK_LOW_CUT || id == K_BLOCK_HIGH_CUT || id == K_XOVER || id == K_XOVER + 1 }
+pub fn is_freq(id: u64) -> bool {
+    id == K_BLOCK_LOW_CUT || id == K_BLOCK_HIGH_CUT || id == K_XOVER || id == K_XOVER + 1 || (is_eq_knob(id) && (id - K_EQ) % 4 == EQ_HZ)
+}
+
+/// One of the parametric EQ's knobs (`K_EQ + band * 4 + field`).
+pub fn is_eq_knob(id: u64) -> bool { id >= K_EQ && id < K_EQ + EQ_BANDS * 4 }
 
 /// Where `value` sits on knob `id`, 0..1.
 pub fn knob_pos(id: u64, value: f32) -> f32 {
@@ -2036,6 +2089,29 @@ priv fn mini_switch(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg) {
 
 
 /// The master strip: what acts on the whole rig, always in reach under the chain.
+/// The EQ's two modes, as a small two-part switch in its heading.
+priv fn eq_mode_pills(s: App, mut v: ui.View<Msg>) {
+    let wrap = v.style(ui.Style { bg: .Some(c_bg()), border_w: 1.0, border: .Some(c_line()), corners: .Capsule, pad: ui.Insets.all(2.0) })
+    v.row("mode", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 2.0, align: .Center, style: wrap }) { mut v =>
+        let names: Vec<str> = ["3-band", "Parametric"]
+        for i in 0..2 {
+            let on = (i == 1) == s.eq_mode
+            let st = v.style(ui.Style {
+                bg: .Some(if on { c_raised() } else { ui.Color.clear() })
+                hover_bg: .Some(if on { c_raised() } else { c_panel() })
+                corners: .Capsule
+                pad: ui.Insets.xy(8.0, 0.0)
+                animate: true
+            })
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center, style: st }) { mut v =>
+                v.on_click(Msg.EqMode { on: i == 1 })
+                v.describe_click_label(if i == 1 { "Parametric EQ" } else { "Bass, middle and treble" })
+                txt(mut v, "t", names[i].clone(), 9.5, ui.FACE_SEMIBOLD, if on { c_text() } else { c_muted() })
+            }
+        }
+    }
+}
+
 priv fn draw_master(s: App, mut v: ui.View<Msg>) {
     let r = s.rig
     let st = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets { left: 24.0, top: 10.0, right: 24.0, bottom: 8.0 } })
@@ -2055,14 +2131,21 @@ priv fn draw_master(s: App, mut v: ui.View<Msg>) {
         strip_rule(mut v, "r1")
         v.col("eq", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
             // The heading carries the EQ's on switch, like the other groups' headings.
-            v.row("hd", ui.Box { h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.row("hd", ui.Box { w: .Fixed { pt: 3.0 * (KNOB + 12.0) + 20.0 }, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
                 txt(mut v, "h", "EQ", 10.0, ui.FACE_SEMIBOLD, if r.tone_on { c_muted() } else { c_faint() })
                 mini_switch(mut v, "tone", r.tone_on, Msg.Flip { id: P_TONE_ON })
+                v.space()
+                eq_mode_pills(s, mut v)
             }
-            v.row("k", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                knob_with(mut v, s.kedit, "bass", "Bass", fixed1(r.bass), knob_ratio(r, P_BASS), P_BASS, r.tone_on, c_soft(), KNOB)
-                knob_with(mut v, s.kedit, "mid", "Middle", fixed1(r.mid), knob_ratio(r, P_MID), P_MID, r.tone_on, c_soft(), KNOB)
-                knob_with(mut v, s.kedit, "treble", "Treble", fixed1(r.treble), knob_ratio(r, P_TREBLE), P_TREBLE, r.tone_on, c_soft(), KNOB)
+            if s.eq_mode {
+                // The curve takes the knobs' place: their width, and their height with labels.
+                draw_eq_mini(s, mut v, 3.0 * (KNOB + 12.0) + 20.0, KNOB + 40.0)
+            } else {
+                v.row("k", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    knob_with(mut v, s.kedit, "bass", "Bass", fixed1(r.bass), knob_ratio(r, P_BASS), P_BASS, r.tone_on, c_soft(), KNOB)
+                    knob_with(mut v, s.kedit, "mid", "Middle", fixed1(r.mid), knob_ratio(r, P_MID), P_MID, r.tone_on, c_soft(), KNOB)
+                    knob_with(mut v, s.kedit, "treble", "Treble", fixed1(r.treble), knob_ratio(r, P_TREBLE), P_TREBLE, r.tone_on, c_soft(), KNOB)
+                }
             }
         }
         strip_rule(mut v, "r2")
@@ -2159,29 +2242,13 @@ priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
         v.row("cols", ui.Box { gap: 14.0, align: .Start }) { mut v =>
             v.col("a", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
                 if !s.linked { draw_io(s, mut v) }
-                settings_section(mut v, "ui", "Interface") { mut v =>
-                    settings_row(mut v, "zoom", "Size", "⌘+ and ⌘− change it, ⌘0 resets") { mut v => {} }
-                    let levels = zoom_levels()
-                    let labels: Vec<str> = []
-                    let at: u64 = 2
-                    for i in 0..levels.len() {
-                        labels.push("${levels[i]}%")
-                        if levels[i] == s.zoom { at = i }
-                    }
-                    ui.kit.segments(mut v, "levels", labels, at, 440.0, .Dark) { ix => Msg.SetZoom { pct: zoom_levels()[ix] } }
-                }
-                settings_section(mut v, "engine", "Engine") { mut v =>
-                    let info = if s.running {
-                        "Interface ${fixed1(s.meters.rate / 1000.0)} kHz  ·  ${s.meters.block.to_u64()}-sample buffer  ·  DSP ${fixed1(s.meters.cpu)}%"
-                    } else { "Models run at 48 kHz" }
-                    settings_row(mut v, "rate", "Processing", info) { mut v => {} }
-                    if s.linked {
+                if s.linked {
+                    settings_section(mut v, "audio", "Audio") { mut v =>
                         settings_row(mut v, "power", "Audio", "From the plugin in ${if s.link_host.is_empty() { "your DAW" } else { s.link_host.clone() }}") { mut v => {} }
-                    } else {
-                        settings_row(mut v, "power", "Audio", if s.running { "Running" } else { "Stopped" }) { mut v =>
-                            button(mut v, "toggle", if s.running { "Stop audio" } else { "Start audio" }, .Secondary, Msg.ToggleAudio)
-                        }
                     }
+                }
+                settings_section(mut v, "ui", "Interface") { mut v =>
+                    settings_row(mut v, "zoom", "Size", "⌘+ and ⌘− change it, ⌘0 resets") { mut v => dropdown(s, mut v, DD_ZOOM, 110.0) }
                 }
             }
             v.col("b", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
@@ -2240,50 +2307,169 @@ priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// What a settings dropdown lists, and which entry is picked.
+pub fn dropdown_options(s: App, which: u64) -> (Vec<str>, Option<u64>) {
+    let names: Vec<str> = []
+    let at: Option<u64> = .None
+    if which == DD_INPUT || which == DD_OUTPUT {
+        names.push("System default")
+        let list = if which == DD_INPUT { s.inputs.clone() } else { s.outputs.clone() }
+        for n in list { names.push(n.clone()) }
+        let sel = if which == DD_INPUT { s.in_sel } else { s.out_sel }
+        at = match sel {
+            .Some(i) => .Some(i + 1)
+            _ => .Some(0)
+        }
+    } else if which == DD_RATE {
+        let rate = audio_rate_shown(s)
+        for i in 0..s.rate_list.len() {
+            names.push(rate_label(s.rate_list[i]))
+            if s.rate_list[i] == rate { at = .Some(i) }
+        }
+    } else if which == DD_FRAMES {
+        let rate = audio_rate_shown(s)
+        for i in 0..s.frame_list.len() {
+            names.push(frames_label(s.frame_list[i], rate))
+            if s.frame_list[i] == s.audio_frames { at = .Some(i) }
+        }
+    } else if which == DD_CHANNEL {
+        names.push("Input 1")
+        names.push("Input 2")
+        at = .Some(s.rig.in_channel)
+    } else if which == DD_ZOOM {
+        let levels = zoom_levels()
+        for i in 0..levels.len() {
+            names.push("${levels[i]}%")
+            if levels[i] == s.zoom { at = .Some(i) }
+        }
+    }
+    (names, at)
+}
+
+/// What a dropdown's button shows: the picked entry, or what is in use when nothing is picked.
+pub fn dropdown_label(s: App, which: u64) -> str {
+    let (names, at) = dropdown_options(s, which)
+    if at is .Some(i) && i < names.len() { return names[i].clone() }
+    if which == DD_RATE && audio_rate_shown(s) > 0 { return rate_label(audio_rate_shown(s)) }
+    if which == DD_FRAMES { return frames_label(s.audio_frames, audio_rate_shown(s)) }
+    "—"
+}
+
+/// A settings dropdown's button: its list floats over the page (`draw_dropdown`).
+priv fn dropdown(s: App, mut v: ui.View<Msg>, which: u64, w: f32) {
+    let open = s.dd is .Some(d) && d.which == which
+    let st = v.style(ui.Style {
+        bg: .Some(if open { c_raised() } else { c_bg() })
+        border_w: 1.0
+        border: .Some(if open { c_line_strong() } else { c_line() })
+        radius: 7.0
+        corners: .Rounded
+        pad: ui.Insets.xy(10.0, 0.0)
+        hover_border: .Some(c_line_strong())
+        hover_bg: .Some(c_raised())
+    })
+    v.row_ix(which, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, align: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(Msg.OpenDropdown { which, x: 0.0 - 1.0, y: 0.0 - 1.0, w })
+        v.describe_click_label(dropdown_label(s, which))
+        txt(mut v, "v", shorten(dropdown_label(s, which), (w / 7.6).to_u64()), 12.0, ui.FACE_MEDIUM, c_text())
+        v.space()
+        v.system_symbol("chev", "chevron.up.chevron.down", 10.0, 9.0, 5u8, .Color { color: c_muted() })
+    }
+    // A press opens the list right under the button. (`on_input` belongs to the element before it.)
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.OpenDropdown { which, x: ev.rect.x, y: ev.rect.y + ev.rect.h + 4.0, w: ev.rect.w })
+            _ => .Pass
+        }
+    }
+}
+
+/// The open dropdown's list, over everything; a click anywhere else closes it.
+priv fn draw_dropdown(s: App, d: Dropdown, mut v: ui.View<Msg>) {
+    let (names, at) = dropdown_options(s, d.which)
+    let catcher = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack("dropdown", ui.Box { w: .Fill, h: .Fill, style: catcher }) { mut v =>
+        v.on_click(Msg.CloseDropdown)
+        v.key(.Escape, ui.Mods {}, Msg.CloseDropdown)
+        let row_h: f32 = 28.0
+        let h = std.f32.min(names.len().to_f32() * (row_h + 1.0) + 10.0, 330.0)
+        let w = std.f32.max(d.w, 160.0)
+        let x = if d.x < 0.0 { (v.width() - w) / 2.0 } else { std.f32.min(d.x, v.width() - w - 8.0) }
+        // Below the button, or above it when the window ends first.
+        let y = if d.y < 0.0 { 140.0 } else if d.y + h > v.height() - 8.0 { std.f32.max(8.0, d.y - h - 36.0) } else { d.y }
+        v.col("place", ui.Box { pad: ui.Insets { left: std.f32.max(x, 8.0), top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let st = v.style(ui.Style {
+                bg: .Some(c_raised())
+                border_w: 1.0
+                border: .Some(c_line_strong())
+                radius: 8.0
+                corners: .Rounded
+                pad: ui.Insets.all(5.0)
+                shadow_blur: 24.0
+                shadow_dy: 10.0
+                shadow_alpha: 0.5
+                clip_children: true
+                fade_enter: true
+                enter_dy: -4.0
+            })
+            v.col("menu", ui.Box { w: .Fixed { pt: w }, max_h: 330.0, style: st }) { mut v =>
+                v.describe_dialog()
+                v.scroll("list", ui.Box { h: .Fixed { pt: h - 10.0 }, gap: 1.0 }) { mut v =>
+                    for i in 0..names.len() {
+                        let picked = at is .Some(a) && a == i
+                        let ist = v.style(ui.Style {
+                            radius: 5.0
+                            corners: .Rounded
+                            pad: ui.Insets.xy(8.0, 0.0)
+                            bg: .Some(if picked { c_line() } else { ui.Color.clear() })
+                            hover_bg: .Some(c_line_strong())
+                        })
+                        v.row_ix(i, ui.Box { h: .Fixed { pt: row_h }, align: .Center, gap: 8.0, style: ist }) { mut v =>
+                            v.on_click(Msg.DropPick { which: d.which, ix: i })
+                            v.row("mark", ui.Box { w: .Fixed { pt: 12.0 }, align: .Center }) { mut v =>
+                                if picked { v.system_symbol("ok", "checkmark", 10.0, 9.0, 6u8, .Color { color: c_text() }) }
+                            }
+                            txt(mut v, "t", names[i].clone(), 12.0, ui.FACE_MEDIUM, if picked { c_text() } else { c_soft() })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Audio: where the guitar comes from, the devices, their rate and buffer, and whether it runs.
 priv fn draw_io(s: App, mut v: ui.View<Msg>) {
-    let st = v.style(panel(c_panel(), c_line(), 16.0))
-    v.col("io", ui.Box { gap: 10.0, style: st }) { mut v =>
-        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+    let st = v.style(panel(c_panel(), c_line(), 18.0))
+    let cw: f32 = 250.0
+    v.col("io", ui.Box { gap: 4.0, style: st }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0 } }) { mut v =>
             eyebrow(mut v, "h", "Audio", c_muted())
             v.space()
             link(mut v, "refresh", "Rescan", c_muted(), Msg.RefreshDevices)
         }
-        ui.kit.segments(mut v, "source", ["Guitar in", "DI file loop"], s.rig.source, 300.0, .Dark) { ix => Msg.Source { ix } }
+        settings_row(mut v, "src", "Source", "") { mut v =>
+            ui.kit.segments(mut v, "source", ["Guitar in", "DI loop"], s.rig.source, cw, .Dark) { ix => Msg.Source { ix } }
+        }
         if s.rig.source == 0 {
-            txt(mut v, "l", "Input", 11.0, ui.FACE_MEDIUM, c_muted())
-            ui.kit.select(mut v, "indev", "System default", s.inputs, s.in_sel, s.in_open, .Dark, Msg.OpenInputs) { ix => Msg.PickInput { ix } }
-            ui.kit.segments(mut v, "ch", ["Guitar on ch 1", "Guitar on ch 2"], s.rig.in_channel, 300.0, .Dark) { ix => Msg.Channel { ix } }
+            settings_row(mut v, "in", "Input", "") { mut v => dropdown(s, mut v, DD_INPUT, cw) }
+            settings_row(mut v, "ch", "Guitar on", "") { mut v => dropdown(s, mut v, DD_CHANNEL, cw) }
         } else {
-            v.row("di", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                txt(mut v, "name", if s.di_name.is_empty() { "No DI loaded" } else { s.di_name.clone() }, 13.0, ui.FACE_MEDIUM, c_text())
-                v.space()
+            settings_row(mut v, "di", "DI file", if s.di_name.is_empty() { "None loaded" } else { s.di_name.clone() }) { mut v =>
                 link(mut v, "render", "Render…", c_muted(), Msg.Render)
                 button(mut v, "load", "Open DI…", .Secondary, Msg.LoadDi)
             }
             if s.running && !s.di_name.is_empty() { ui.kit.progress_bar(mut v, "pos", s.meters.di_pos, 0.0, .Dark) }
         }
-        txt(mut v, "o", "Output", 11.0, ui.FACE_MEDIUM, c_muted())
-        ui.kit.select(mut v, "outdev", "System default", s.outputs, s.out_sel, s.out_open, .Dark, Msg.OpenOutputs) { ix => Msg.PickOutput { ix } }
-        // The interface's rate and buffer. The models always run at 48 kHz; other rates are
-        // converted on the way in and out.
-        let rate = audio_rate_shown(s)
-        let rates: Vec<str> = []
-        let rate_at: Option<u64> = .None
-        for i in 0..s.rate_list.len() {
-            rates.push(rate_label(s.rate_list[i]))
-            if s.rate_list[i] == rate { rate_at = .Some(i) }
+        settings_row(mut v, "out", "Output", "") { mut v => dropdown(s, mut v, DD_OUTPUT, cw) }
+        settings_row(mut v, "rate", "Sample rate", "The models run at 48 kHz") { mut v => dropdown(s, mut v, DD_RATE, cw) }
+        settings_row(mut v, "frames", "Buffer size", "Smaller is quicker, and works harder") { mut v => dropdown(s, mut v, DD_FRAMES, cw) }
+        let info = if s.running {
+            "${fixed1(s.meters.rate / 1000.0)} kHz  ·  ${s.meters.block.to_u64()} samples  ·  DSP ${fixed1(s.meters.cpu)}%"
+        } else { "Stopped" }
+        settings_row(mut v, "power", "Engine", info) { mut v =>
+            button(mut v, "toggle", if s.running { "Stop audio" } else { "Start audio" }, .Secondary, Msg.ToggleAudio)
         }
-        txt(mut v, "rl", "Sample rate", 11.0, ui.FACE_MEDIUM, c_muted())
-        ui.kit.select(mut v, "rate", if rate > 0 { rate_label(rate) } else { "Interface default" }, rates, rate_at, s.rate_open, .Dark, Msg.OpenRates) { ix => Msg.PickRate { ix } }
-        let sizes: Vec<str> = []
-        let size_at: Option<u64> = .None
-        for i in 0..s.frame_list.len() {
-            sizes.push(frames_label(s.frame_list[i], rate))
-            if s.frame_list[i] == s.audio_frames { size_at = .Some(i) }
-        }
-        txt(mut v, "bl", "Audio buffer size", 11.0, ui.FACE_MEDIUM, c_muted())
-        ui.kit.select(mut v, "frames", frames_label(s.audio_frames, rate), sizes, size_at, s.frames_open, .Dark, Msg.OpenFrames) { ix => Msg.PickFrames { ix } }
-        txt(mut v, "note", "Smaller buffers answer faster and work the computer harder. The models run at 48 kHz; other rates are converted.", 12.0, ui.FACE_REGULAR, c_muted())
         if s.output_only {
             txt(mut v, "warn", "No input (or microphone access denied): playing the DI loop.", 12.0, ui.FACE_REGULAR, c_warn())
         }
@@ -2336,8 +2522,10 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
         if s.picker && !s.settings { draw_picker(s, mut v) }
         if s.drums.open && !s.settings { draw_drums(s, mut v) }
         if s.tuner.open && !s.settings { draw_tuner(s, mut v) }
+        if s.eq_open && !s.settings { draw_eq_window(s, mut v) }
         if s.midi.open && !s.settings { draw_midi(s, mut v) }
         if s.menu is .Some(m) && m.ix < s.chain.len() && !s.settings { draw_block_menu(s, m.clone(), mut v) }
+        if s.dd is .Some(d) && s.settings { draw_dropdown(s, d, mut v) }
     }
 }
 
@@ -2789,6 +2977,11 @@ priv fn records_step(m: Msg) -> bool {
         Msg.WindowDrag { phase } => false
         Msg.BlockMenu { ix, x, y } => false
         Msg.CloseMenu => false
+        Msg.OpenDropdown { which, x, y, w } => false
+        Msg.CloseDropdown => false
+        Msg.EqWindow { open } => false
+        Msg.EqSelect { band } => false
+        Msg.EqDrag { band, phase, dx, dy, w, h } => phase == 2u8
         Msg.TempoWheel { dy, precise } => false
         Msg.MidiWindow { open } => false
         Msg.MidiLearn { target } => false
@@ -2876,7 +3069,20 @@ priv fn refresh_route(mut s: App) needs { Namb } {
 }
 
 /// Reads the global settings back after a preset changed them.
+/// Sets one value of one EQ band, here and in the engine.
+priv fn eq_set(mut s: App, band: u64, field: u64, value: f32) needs { Namb } {
+    if s.eq.len() != EQ_BANDS * 4 { s.eq = eq_defaults() }
+    let i = band * 4 + field
+    if i >= s.eq.len() { return }
+    s.eq[i] = value
+    set_param(P_EQ_BAND + i, value)
+}
+
 priv fn refresh_rig(mut s: App) needs { Namb } {
+    s.eq_mode = Namb.get_param(P_EQ_MODE.to_i32()) > 0.5
+    let eq: Vec<f32> = []
+    for i in 0..(EQ_BANDS * 4) { eq.push(Namb.get_param((P_EQ_BAND + i).to_i32()).to_f32()) }
+    s.eq = eq
     s.rig.input_db = Namb.get_param(P_INPUT.to_i32()).to_f32()
     s.rig.output_db = Namb.get_param(P_OUTPUT.to_i32()).to_f32()
     s.rig.gate_db = Namb.get_param(P_GATE.to_i32()).to_f32()
@@ -3068,6 +3274,7 @@ priv fn knob_value(s: App, id: u64) -> f32 {
     if id >= K_ROW_LEVEL && id < K_ROW_LEVEL + ROWS { return s.route.level[id - K_ROW_LEVEL] }
     if id == K_BALANCE || id == K_BALANCE + 1 { return s.route.balance[id - K_BALANCE] }
     if id == K_XOVER || id == K_XOVER + 1 { return s.route.xover_hz[id - K_XOVER] }
+    if is_eq_knob(id) { return eq_get(s.eq.clone(), (id - K_EQ) / 4, (id - K_EQ) % 4) }
     if id >= K_BLOCK_IN {
         if s.sel is .Some(i) && i < s.chain.len() { return block_value(s.chain[i].clone(), id) }
         return 0.0
@@ -3096,6 +3303,10 @@ priv fn knob_set(mut s: App, id: u64, value: f32) needs { Namb } {
     if id == K_XOVER || id == K_XOVER + 1 {
         s.route.xover_hz[id - K_XOVER] = value
         Namb.route_set((R_XOVER_HZ + id - K_XOVER).to_i32(), value.to_f64())
+        return
+    }
+    if is_eq_knob(id) {
+        eq_set(mut s, (id - K_EQ) / 4, (id - K_EQ) % 4, value)
         return
     }
     if id >= K_BLOCK_IN {
@@ -3670,6 +3881,7 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
         Msg.Heartbeat => {}
         Msg.ShowSettings { open } => {
             s.settings = open
+            s.dd = .None
             if open {
                 read_folders(mut s)
                 if !s.linked { read_audio_options(mut s) }
@@ -3709,6 +3921,111 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             s.menu = .Some(BlockMenu { ix, x, y })
         }
         Msg.CloseMenu => { s.menu = .None }
+        Msg.OpenDropdown { which, x, y, w } => {
+            commit_knob(mut s)
+            s.dd = if s.dd is .Some(d) && d.which == which { .None } else { .Some(Dropdown { which, x, y, w }) }
+        }
+        Msg.CloseDropdown => { s.dd = .None }
+        Msg.EqMode { on } => {
+            commit_knob(mut s)
+            // The first switch to parametric starts from what the three knobs were doing, so it
+            // sounds the same.
+            if on && eq_is_default(s.eq.clone()) {
+                let seed = eq_from_simple(s.rig.bass, s.rig.mid, s.rig.treble)
+                for i in 0..seed.len() { eq_set(mut s, i / 4, i % 4, seed[i]) }
+            }
+            s.eq_mode = on
+            set_param(P_EQ_MODE, bool_param(on))
+            if on && !s.rig.tone_on {
+                s.rig.tone_on = true
+                set_param(P_TONE_ON, 1.0)
+            }
+            say(mut s, if on { "Parametric EQ. Click the curve to edit it." } else { "Bass, middle and treble." })
+        }
+        Msg.EqWindow { open } => {
+            commit_knob(mut s)
+            if open {
+                s.eq_saved = if s.eq.len() == EQ_BANDS * 4 { s.eq.clone() } else { eq_defaults() }
+                s.eq_saved_mode = s.eq_mode
+                s.picker = false
+                s.drums.open = false
+                s.tuner.open = false
+                s.menu = .None
+            }
+            s.eq_open = open
+        }
+        Msg.EqCancel => {
+            commit_knob(mut s)
+            let back = s.eq_saved.clone()
+            if back.len() == EQ_BANDS * 4 {
+                for i in 0..back.len() { eq_set(mut s, i / 4, i % 4, back[i]) }
+            }
+            s.eq_mode = s.eq_saved_mode
+            set_param(P_EQ_MODE, bool_param(s.eq_mode))
+            s.eq_open = false
+            say(mut s, "EQ left as it was.")
+        }
+        Msg.EqReset => {
+            commit_knob(mut s)
+            let d = eq_defaults()
+            for i in 0..d.len() { eq_set(mut s, i / 4, i % 4, d[i]) }
+        }
+        Msg.EqSelect { band } => {
+            commit_knob(mut s)
+            s.eq_sel = band
+        }
+        Msg.EqToggle { band } => {
+            if band < EQ_BANDS {
+                s.eq_sel = band
+                eq_set(mut s, band, EQ_ON, if eq_on(s.eq.clone(), band) { 0.0 } else { 1.0 })
+            }
+        }
+        Msg.EqDrag { band, phase, dx, dy, w, h } => {
+            if band >= EQ_BANDS || w <= 0.0 || h <= 0.0 { return }
+            if phase == 0u8 {
+                commit_knob(mut s)
+                s.eq_sel = band
+                s.eq_grab_hz = eq_get(s.eq.clone(), band, EQ_HZ)
+                s.eq_grab_db = eq_get(s.eq.clone(), band, EQ_DB)
+                // Dragging a band that was off turns it on.
+                if !eq_on(s.eq.clone(), band) { eq_set(mut s, band, EQ_ON, 1.0) }
+                return
+            }
+            let (hz, db) = eq_dragged(s.eq_grab_hz, s.eq_grab_db, dx, dy, w, h)
+            eq_set(mut s, band, EQ_HZ, hz)
+            if !eq_is_cut(band) { eq_set(mut s, band, EQ_DB, db) }
+        }
+        Msg.EqWheel { band, dy, precise } => {
+            if band >= EQ_BANDS { return }
+            s.eq_sel = band
+            // Up narrows the band (a higher Q), a notch at a time.
+            let up = 0.0 - dy
+            let steps = if precise { up / 12.0 } else if up > 0.0 { 1.0 } else if up < 0.0 { 0.0 - 1.0 } else { 0.0 }
+            let q = eq_get(s.eq.clone(), band, EQ_Q)
+            let next = std.num.clamp<f32>(q * std.f32.exp(steps * 0.12), EQ_Q_MIN, EQ_Q_MAX)
+            eq_set(mut s, band, EQ_Q, std.f32.round(next * 100.0) / 100.0)
+        }
+        Msg.DropPick { which, ix } => {
+            s.dd = .None
+            if which == DD_INPUT || which == DD_OUTPUT {
+                // The first entry is the system's default device.
+                if ix > 0 {
+                    handle(mut s, if which == DD_INPUT { Msg.PickInput { ix: ix - 1 } } else { Msg.PickOutput { ix: ix - 1 } }, mut cmds)
+                } else {
+                    if which == DD_INPUT { s.in_sel = .None } else { s.out_sel = .None }
+                    restart_if_running(mut s, mut cmds)
+                    read_audio_options(mut s)
+                }
+            } else if which == DD_RATE {
+                handle(mut s, Msg.PickRate { ix }, mut cmds)
+            } else if which == DD_FRAMES {
+                handle(mut s, Msg.PickFrames { ix }, mut cmds)
+            } else if which == DD_CHANNEL {
+                handle(mut s, Msg.Channel { ix }, mut cmds)
+            } else if which == DD_ZOOM {
+                if zoom_levels().get_cloned(ix) is .Some(pct) { set_zoom(mut s, pct) }
+            }
+        }
         Msg.MidiWindow { open } => {
             commit_knob(mut s)
             s.midi.open = open

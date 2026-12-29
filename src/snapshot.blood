@@ -76,13 +76,35 @@ pub fn main() -> u8 {
             let b = s.chain[0].clone()
             s.drag = .Some(namblood.ChainDrag { from: 0, row: b.row, col: b.col, to_row: b.row, to_col: b.col, cell_w: 100.0, cell_h: 70.0, lift: -1, dy: -22.0 })
         }
+        if mode == "eq" || mode == "eqwin" {
+            s.eq_mode = true
+            let e = namblood.eq_defaults()
+            e[0] = 1.0
+            e[1] = 70.0
+            e[1 * 4 + 1] = 110.0
+            e[1 * 4 + 2] = 3.5
+            e[3 * 4 + 1] = 500.0
+            e[3 * 4 + 2] = -4.5
+            e[3 * 4 + 3] = 1.4
+            e[6 * 4 + 1] = 2600.0
+            e[6 * 4 + 2] = 5.0
+            e[6 * 4 + 3] = 2.0
+            e[8 * 4 + 2] = -3.0
+            e[9 * 4] = 1.0
+            e[9 * 4 + 1] = 9000.0
+            s.eq = e
+            s.eq_sel = 6
+            s.eq_open = mode == "eqwin"
+        }
         if mode == "settings" || mode == "rates" {
             s.settings = true
+            s.inputs = ["Scarlett 2i2 USB", "Studio Display Microphone", "MacBook Pro Microphone", "Cam Link 4K"]
+            s.in_sel = .Some(0)
             s.rate_list = [44100, 48000, 88200, 96000]
             s.frame_list = [32, 64, 128, 256, 512, 1024]
             s.device_rate = 44100
             s.audio_frames = 512
-            s.rate_open = mode == "rates"
+            if mode == "rates" { s.dd = .Some(namblood.Dropdown { which: namblood.DD_INPUT, x: 340.0, y: 190.0, w: 250.0 }) }
         }
         if mode == "metro" { s.metro = true; s.metro_beat = 0 }
         if mode == "midi" {

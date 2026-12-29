@@ -168,6 +168,84 @@ struct ToneStack
   }
 };
 
+// The parametric EQ: ten bands in a fixed order (see NAMB_EQ_BANDS). A band at 0 dB, or one
+// switched off, costs nothing.
+enum EqKind
+{
+  EqLowCut,
+  EqLowShelf,
+  EqBell,
+  EqHighShelf,
+  EqHighCut
+};
+constexpr EqKind kEqKind[NAMB_EQ_BANDS] = {EqLowCut, EqLowShelf, EqBell, EqBell, EqBell, EqBell, EqBell, EqBell, EqHighShelf, EqHighCut};
+// Each band's starting point: on, Hz, dB, Q.
+constexpr double kEqDefault[NAMB_EQ_BANDS][4] = {
+  {0, 40, 0, 0.71},  {1, 80, 0, 0.71},   {1, 200, 0, 1.0},    {1, 400, 0, 1.0},     {1, 800, 0, 1.0},
+  {1, 1600, 0, 1.0}, {1, 3200, 0, 1.0},  {1, 6400, 0, 1.0},   {1, 10000, 0, 0.71},  {0, 16000, 0, 0.71},
+};
+
+struct ParamEq
+{
+  Biquad f[NAMB_EQ_BANDS];
+  bool active[NAMB_EQ_BANDS] = {};
+  double last[NAMB_EQ_BANDS][4];
+
+  ParamEq()
+  {
+    for (auto& b : last)
+      for (auto& x : b)
+        x = -1e9;
+  }
+
+  // `v` holds the bands' parameters, four per band.
+  void update(double fs, const double* v)
+  {
+    for (int b = 0; b < NAMB_EQ_BANDS; ++b)
+    {
+      const double* p = v + b * 4;
+      const bool on = p[NAMB_EQ_ON] > 0.5;
+      const double hz = std::clamp(p[NAMB_EQ_HZ], 20.0, std::min(20000.0, fs * 0.45));
+      const double db = std::clamp(p[NAMB_EQ_DB], -18.0, 18.0);
+      const double q = std::clamp(p[NAMB_EQ_Q], 0.1, 18.0);
+      const EqKind k = kEqKind[b];
+      const bool cut = k == EqLowCut || k == EqHighCut;
+      const bool want = on && (cut || std::fabs(db) > 0.01);
+      double* l = last[b];
+      if (want && (l[0] != (on ? 1 : 0) || l[1] != hz || l[2] != db || l[3] != q))
+      {
+        switch (k)
+        {
+          case EqLowCut: f[b].set_highpass(fs, hz, q); break;
+          case EqLowShelf: f[b].set_low_shelf(fs, hz, db, std::min(q, 2.0)); break;
+          case EqBell: f[b].set_peak(fs, hz, db, q); break;
+          case EqHighShelf: f[b].set_high_shelf(fs, hz, db, std::min(q, 2.0)); break;
+          case EqHighCut: f[b].set_lowpass(fs, hz, q); break;
+        }
+        l[0] = on ? 1 : 0;
+        l[1] = hz;
+        l[2] = db;
+        l[3] = q;
+      }
+      if (want && !active[b])
+        f[b].reset();
+      active[b] = want;
+    }
+  }
+  inline double tick(double x)
+  {
+    for (int b = 0; b < NAMB_EQ_BANDS; ++b)
+      if (active[b])
+        x = f[b].tick(x);
+    return x;
+  }
+  void reset()
+  {
+    for (auto& b : f)
+      b.reset();
+  }
+};
+
 // A block's voicing on its wet signal, one filter set per channel. Coefficients are
 // recomputed on the audio thread only when a setting changes, and a flat setting costs nothing.
 struct Voice
@@ -511,6 +589,7 @@ struct Engine
   // Audio-thread state.
   Gate gate;
   ToneStack tone, tone_r;
+  ParamEq peq, peq_r;
   std::vector<double> buf_in, buf_amp, buf_l, buf_r, buf_gate;
   std::vector<double> lane_l[kLanes], lane_r[kLanes];
   bool lane_st[kLanes] = {};
@@ -562,6 +641,9 @@ struct Engine
     params[NAMB_P_TREBLE] = 5.0;
     params[NAMB_P_GATE_DB] = -100.0;
     params[NAMB_P_TONE_ON] = 1.0;
+    for (int b = 0; b < NAMB_EQ_BANDS; ++b)
+      for (int f = 0; f < 4; ++f)
+        params[NAMB_EQ_PARAM(b, f)] = kEqDefault[b][f];
     params[NAMB_P_DRUM_LEVEL] = 0.0;
     params[NAMB_P_TUNER_MUTE] = 1.0;
     params[NAMB_P_TUNER_REF] = 440.0;
@@ -965,7 +1047,23 @@ struct Engine
     }
 
     // EQ (a second set of filters runs the right side of a stereo IR).
-    if (tone_on)
+    if (tone_on && p(NAMB_P_EQ_MODE) > 0.5)
+    {
+      double v[NAMB_EQ_BANDS * 4];
+      for (int i = 0; i < NAMB_EQ_BANDS * 4; ++i)
+        v[i] = p(NAMB_P_EQ_BAND + i);
+      peq.update(fs, v);
+      double* first = stereo ? buf_l.data() : cur;
+      for (int i = 0; i < n; ++i)
+        first[i] = peq.tick(first[i]);
+      if (stereo)
+      {
+        peq_r.update(fs, v);
+        for (int i = 0; i < n; ++i)
+          buf_r[i] = peq_r.tick(buf_r[i]);
+      }
+    }
+    else if (tone_on)
     {
       tone.update(fs, p(NAMB_P_BASS), p(NAMB_P_MID), p(NAMB_P_TREBLE));
       double* first = stereo ? buf_l.data() : cur;
@@ -1098,6 +1196,8 @@ struct Engine
     gate = Gate{};
     tone.reset();
     tone_r.reset();
+    peq.reset();
+    peq_r.reset();
     di_pos = 0;
     in_gain_smooth = db_to_gain(p(NAMB_P_INPUT_DB));
     out_gain_smooth = db_to_gain(p(NAMB_P_OUTPUT_DB));
@@ -1894,15 +1994,30 @@ Preset parse_t3k_preset(const std::string& path)
   return out;
 }
 
-const struct
+struct PresetParam
 {
-  const char* key;
+  std::string key;
   int id;
-} kPresetParams[] = {
-  {"input_db", NAMB_P_INPUT_DB}, {"output_db", NAMB_P_OUTPUT_DB}, {"gate_db", NAMB_P_GATE_DB},
-  {"bass", NAMB_P_BASS},         {"mid", NAMB_P_MID},             {"treble", NAMB_P_TREBLE},
-  {"tone_on", NAMB_P_TONE_ON},   {"bypass", NAMB_P_BYPASS},
+  double fallback; // what a preset without it gets (NAN keeps the current value)
 };
+
+// The rig's settings a preset keeps. The EQ's are named eq_mode and eq1_on .. eq10_q.
+const std::vector<PresetParam>& preset_params()
+{
+  static const std::vector<PresetParam> list = [] {
+    std::vector<PresetParam> v = {
+      {"input_db", NAMB_P_INPUT_DB, NAN}, {"output_db", NAMB_P_OUTPUT_DB, NAN}, {"gate_db", NAMB_P_GATE_DB, NAN},
+      {"bass", NAMB_P_BASS, NAN},         {"mid", NAMB_P_MID, NAN},             {"treble", NAMB_P_TREBLE, NAN},
+      {"tone_on", NAMB_P_TONE_ON, NAN},   {"bypass", NAMB_P_BYPASS, NAN},       {"eq_mode", NAMB_P_EQ_MODE, 0.0},
+    };
+    const char* fields[4] = {"on", "hz", "db", "q"};
+    for (int b = 0; b < NAMB_EQ_BANDS; ++b)
+      for (int f = 0; f < 4; ++f)
+        v.push_back({"eq" + std::to_string(b + 1) + "_" + fields[f], NAMB_EQ_PARAM(b, f), kEqDefault[b][f]});
+    return v;
+  }();
+  return list;
+}
 
 const struct
 {
@@ -1949,10 +2064,12 @@ Preset parse_json_text(const std::string& text, const std::string& fallback_name
     throw std::runtime_error("not a NAM Blood preset");
   Preset out;
   out.name = j.value("name", fallback_name);
-  if (j.contains("params") && j["params"].is_object())
-    for (const auto& kp : kPresetParams)
-      if (j["params"].contains(kp.key) && j["params"][kp.key].is_number())
-        out.params.push_back({kp.id, j["params"][kp.key].get<double>()});
+  const bool has = j.contains("params") && j["params"].is_object();
+  for (const auto& kp : preset_params())
+    if (has && j["params"].contains(kp.key) && j["params"][kp.key].is_number())
+      out.params.push_back({kp.id, j["params"][kp.key].get<double>()});
+    else if (!std::isnan(kp.fallback))
+      out.params.push_back({kp.id, kp.fallback}); // an older preset: the EQ starts flat
   if (j.contains("blocks") && j["blocks"].is_array())
     for (const auto& jb : j["blocks"])
     {
@@ -2276,7 +2393,7 @@ std::string state_json(const std::string& name, bool rig_only)
     j["format"] = "namblood-preset";
     j["version"] = 1;
     j["name"] = name;
-    for (const auto& kp : kPresetParams)
+    for (const auto& kp : preset_params())
       j["params"][kp.key] = g->p(kp.id);
     j["blocks"] = nlohmann::json::array();
     for (const auto& b : g->blocks)
@@ -3155,6 +3272,8 @@ void namb_host_reset(void* inst)
     e->gate = Gate{};
     e->tone.reset();
     e->tone_r.reset();
+    e->peq.reset();
+    e->peq_r.reset();
   }
 }
 
