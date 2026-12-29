@@ -2699,7 +2699,7 @@ priv fn picker_search(s: App, mut v: ui.View<Msg>) {
             font: ui.Font.sized(18.0, ui.FACE_REGULAR)
             pad: ui.Insets.xy(2.0, 0.0)
         })
-        v.field("q", "Search amps, pedals, cabs for ${where}…", s.lib.query_draft, ui.FieldSpec { h: .Fixed { pt: 40.0 }, style: bare }) { move text => Msg.SearchDraft { text: move text } }
+        v.field("q", "Search amps, pedals, cabs for ${where}…", s.lib.query_draft, ui.FieldSpec { h: .Fixed { pt: 24.0 }, style: bare }) { move text => Msg.SearchDraft { text: move text } }
         if s.lib.job == Job.List { ui.kit.spinner(mut v, "spin", 14.0, c_muted()) }
         if !s.lib.query_draft.is_empty() { link(mut v, "clear", "✕", c_muted(), Msg.ClearSearch) }
     }
