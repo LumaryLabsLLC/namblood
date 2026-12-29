@@ -18,6 +18,29 @@
 
 #include "namb.h"
 
+#ifdef _WIN32
+// The plugin and its link are macOS and Linux for now: on Windows the app is never linked.
+#include <cstring>
+extern "C" {
+int32_t namb_link_connect(const uint8_t*, size_t) { return -1; }
+int32_t namb_linked(void) { return 0; }
+uint64_t namb_link_arg(uint8_t*, size_t) { return 0; }
+int32_t namb_link_poll(void) { return 0; }
+void namb_link_note(int32_t, int32_t, int32_t, double) {}
+int32_t namb_link_remote_meter(int32_t, double*) { return 0; }
+uint64_t namb_link_host(uint8_t*, size_t) { return 0; }
+void* namb_link_serve(void*, void (*)(void*), void*, const char*) { return nullptr; }
+void namb_link_close(void*) {}
+uint64_t namb_link_path(void*, uint8_t*, size_t) { return 0; }
+int32_t namb_link_clients(void*) { return 0; }
+int32_t namb_link_pump(void*) { return 0; }
+void namb_link_push_state(void*) {}
+void namb_link_push_param(void*, int32_t, double) {}
+void namb_link_push_preset(void*, int32_t) {}
+void namb_link_front(void*) {}
+}
+#else
+
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -34,13 +57,25 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <cerrno>
+#include <fstream>
+#ifdef __APPLE__
 #include <crt_externs.h>
+#endif
 
 #include "json.hpp"
 
 namespace
 {
 using nlohmann::json;
+
+ssize_t sock_write(int fd, const void* p, size_t n)
+{
+#ifdef MSG_NOSIGNAL
+  return ::send(fd, p, n, MSG_NOSIGNAL);
+#else
+  return ::write(fd, p, n);
+#endif
+}
 
 bool write_line(int fd, const std::string& line)
 {
@@ -51,7 +86,7 @@ bool write_line(int fd, const std::string& line)
   size_t off = 0;
   while (off < out.size())
   {
-    const ssize_t n = ::write(fd, out.data() + off, out.size() - off);
+    const ssize_t n = sock_write(fd, out.data() + off, out.size() - off);
     if (n <= 0)
       return false;
     off += size_t(n);
@@ -59,10 +94,15 @@ bool write_line(int fd, const std::string& line)
   return true;
 }
 
+// A peer that went away must not kill the DAW with SIGPIPE.
 void quiet_pipe(int fd)
 {
+#ifdef SO_NOSIGPIPE
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+  (void)fd; // sock_write sends with MSG_NOSIGNAL
+#endif
 }
 
 // Splits what arrived into lines; returns false when the peer closed.
@@ -184,7 +224,7 @@ struct Server
     size_t off = 0;
     while (fd >= 0 && off < outbuf.size())
     {
-      const ssize_t n = ::write(fd, outbuf.data() + off, outbuf.size() - off);
+      const ssize_t n = sock_write(fd, outbuf.data() + off, outbuf.size() - off);
       if (n > 0)
         off += size_t(n);
       else if (n < 0 && errno == EINTR)
@@ -404,12 +444,21 @@ int32_t namb_linked(void) { return client != nullptr ? 1 : 0; }
 uint64_t namb_link_arg(uint8_t* buf, size_t cap)
 {
   // The plugin opens its editor as: NAM Blood --link <socket path>
+  std::vector<std::string> args;
+#ifdef __APPLE__
   const int argc = *_NSGetArgc();
   char** argv = *_NSGetArgv();
-  for (int i = 1; i + 1 < argc; ++i)
-    if (std::strcmp(argv[i], "--link") == 0)
+  for (int i = 0; i < argc; ++i)
+    args.emplace_back(argv[i]);
+#else
+  std::ifstream cmdline("/proc/self/cmdline", std::ios::binary);
+  for (std::string a; std::getline(cmdline, a, '\0');)
+    args.push_back(a);
+#endif
+  for (size_t i = 1; i + 1 < args.size(); ++i)
+    if (args[i] == "--link")
     {
-      const std::string p = argv[i + 1];
+      const std::string p = args[i + 1];
       if (buf != nullptr && cap > 0)
         std::memcpy(buf, p.data(), std::min(cap, p.size()));
       return p.size();
@@ -685,3 +734,5 @@ void namb_link_front(void* srv)
 }
 
 } // extern "C"
+
+#endif // _WIN32

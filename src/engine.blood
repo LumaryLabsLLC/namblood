@@ -30,6 +30,7 @@ pub extern service Namb {
     fn link_poll() -> i32 = "namb_link_poll"
     fn link_host(mut buf: [u8]) -> u64 = "namb_link_host"
     fn window_size(w: f64, h: f64) -> i32 = "namb_window_size"
+    fn file_dialog(mode: i32, title: [u8], exts: [u8], dir: [u8], name: [u8], mut buf: [u8]) -> i64 = "namb_file_dialog"
     fn ui_zoom() -> i32 = "namb_ui_zoom"
     fn set_ui_zoom(pct: i32) = "namb_set_ui_zoom"
     fn chain_clear() = "namb_chain_clear"
@@ -189,6 +190,21 @@ priv fn read_text(fill: |mut [u8]| -> u64) -> str {
     let n = fill(mut buf)
     let len = std.num.min<u64>(n, TEXT_CAP)
     std.text.from_utf8(buf.slice(0, len)) ?? ""
+}
+
+/// Paths from the native file picker (Linux), one per line: `.None` when cancelled or when
+/// there is no picker.
+pub fn native_dialog(mode: i32, title: str, exts: [str], dir: str, name: str) -> Option<Vec<str>> needs { Namb } {
+    let joined = ""
+    for e in exts { joined = if joined.is_empty() { e.clone() } else { "${joined}\n${e}" } }
+    let buf = Vec.filled<u8>(TEXT_CAP, 0u8)
+    let n = Namb.file_dialog(mode, std.bytes.of_str(title), std.bytes.of_str(joined), std.bytes.of_str(dir), std.bytes.of_str(name), mut buf)
+    if n <= 0i64 { return .None }
+    let len = std.num.min<u64>(n.to_u64(), TEXT_CAP)
+    let text = std.text.from_utf8(buf.slice(0, len)) ?? ""
+    let paths: Vec<str> = []
+    for line in text.split("\n") { if !line.is_empty() { paths.push(line.clone()) } }
+    if paths.is_empty() { .None } else { .Some(paths) }
 }
 
 /// The engine's last error message.

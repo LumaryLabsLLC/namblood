@@ -17,7 +17,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -102,9 +106,32 @@ inline std::string find_kit_dir()
   namespace fs = std::filesystem;
   std::error_code ec;
   std::vector<std::string> tries;
+  // The binary (or plugin) this code is in: the kit sits in its bundle's Resources on macOS,
+  // beside it on Windows and in Linux's portable folder, or in ../share/nam-blood when installed.
+  fs::path bin;
+#ifdef _WIN32
+  HMODULE mod = nullptr;
+  wchar_t wpath[MAX_PATH] = {};
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCWSTR>(&kit_anchor), &mod) &&
+      GetModuleFileNameW(mod, wpath, MAX_PATH) > 0)
+    bin = fs::path(wpath);
+#else
   Dl_info info{};
   if (dladdr(reinterpret_cast<void*>(&kit_anchor), &info) != 0 && info.dli_fname != nullptr)
-    tries.push_back((fs::path(info.dli_fname).parent_path().parent_path() / "Resources" / "drums").string());
+    bin = fs::path(info.dli_fname);
+#endif
+  if (!bin.empty())
+  {
+    const fs::path dir = bin.parent_path();
+#if defined(__APPLE__)
+    tries.push_back((dir.parent_path() / "Resources" / "drums").string());
+#else
+    tries.push_back((dir / "drums").string());
+    tries.push_back((dir.parent_path() / "share" / "nam-blood" / "drums").string());
+    tries.push_back((dir.parent_path() / "Resources" / "drums").string()); // a VST3 bundle's Contents/Resources
+#endif
+  }
   if (const char* env = std::getenv("NAMB_DRUMS_DIR"))
     tries.push_back(env);
 #ifdef NAMB_ASSETS_DIR

@@ -19,5 +19,15 @@ Package {
             lib_dirs: ["vendor/lib"]
             frameworks: ["AppKit", "Foundation", "Security", "CoreAudio", "AudioToolbox", "AudioUnit", "CoreFoundation", "CoreMIDI"]
         }
+        linux: Link {
+            libs: ["namb", "stdc++", "asound", "curl", "secret-1", "gio-2.0", "gobject-2.0", "glib-2.0", "namb_jpeg", "namb_png", "z", "dl", "m"]
+            lib_dirs: ["vendor/lib"]
+            ld_flags: ["-pthread"]
+        }
+        windows: Link {
+            libs: ["namb", "winhttp", "crypt32", "advapi32", "bcrypt", "ws2_32", "winmm", "ole32", "windowscodecs", "shell32", "user32"]
+            lib_dirs: ["vendor/lib"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
     }
 }

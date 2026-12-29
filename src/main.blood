@@ -1122,7 +1122,9 @@ pub fn list_needs_sign_in(tab: u64, query: str) -> bool { tab_needs_sign_in(tab)
 
 priv fn draw_topbar(s: App, mut v: ui.View<Msg>) {
     // macOS draws the traffic-light buttons over the window's top-left corner, so the bar leaves room for them.
-    let st = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets { left: TRAFFIC_LIGHTS_W, top: 10.0, right: 20.0, bottom: 10.0 } })
+    // Elsewhere the system's title bar sits above the window, so the bar starts at the edge.
+    let lead: f32 = if std.os.macos() { TRAFFIC_LIGHTS_W } else { 20.0 }
+    let st = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets { left: lead, top: 10.0, right: 20.0, bottom: 10.0 } })
     v.row("top", ui.Box { align: .Center, gap: 14.0, style: st }) { mut v =>
         // It moves the window, as the title bar it covers would; its buttons keep their clicks.
         v.on_drag { ev =>
@@ -1697,7 +1699,7 @@ priv fn arrow(mut v: ui.View<Msg>, key: str, symbol: str, on: bool, move msg: Ms
     let st = v.style(ui.Style { radius: 6.0, corners: .Rounded, hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, if on { 0.08 } else { 0.0 })) })
     v.row(key, ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         if on { v.on_click(move msg) }
-        v.system_symbol("s", symbol, 12.0, 10.0, 6u8, .Color { color: if on { c_cream() } else { c_muted().with_alpha(0.35) } })
+        sf_icon(mut v, "s", symbol, 12.0, 10.0, 6u8, .Color { color: if on { c_cream() } else { c_muted().with_alpha(0.35) } })
     }
 }
 
@@ -1923,7 +1925,7 @@ priv fn draw_chain(s: App, mut v: ui.View<Msg>) {
                     v.row("dfx", ui.Box { w: .Fixed { pt: 166.0 } }) { mut v =>
                         ui.kit.switch_compact(mut v, "dfx", "Drum effects", shows_drum_chain(s), Msg.ShowDrumChain { open: !shows_drum_chain(s) }, .Dark)
                     }
-                    button(mut v, "addblock", "+ Add block  ⌘K", .Secondary, Msg.OpenPicker { replace: false })
+                    button(mut v, "addblock", "+ Add block  ${shortcut("K")}", .Secondary, Msg.OpenPicker { replace: false })
                 }
                 if hint != "" {
                     v.row("hint", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
@@ -2253,7 +2255,7 @@ priv fn tuner_button(s: App, mut v: ui.View<Msg>) {
     v.row("tuner", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(Msg.TunerWindow { open: true })
         v.describe_click_label("Tuner")
-        v.system_symbol("fork", "tuningfork", 18.0, 15.0, 5u8, .Color { color: if open { c_text() } else { c_soft() } })
+        sf_icon(mut v, "fork", "tuningfork", 18.0, 15.0, 5u8, .Color { color: if open { c_text() } else { c_soft() } })
     }
 }
 
@@ -2269,7 +2271,7 @@ priv fn settings_button(s: App, mut v: ui.View<Msg>) {
     })
     v.row("settings", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(Msg.ShowSettings { open: !s.settings })
-        v.system_symbol("gear", "gearshape", 18.0, 15.0, 5u8, .Color { color: if s.settings { c_text() } else { c_soft() } })
+        sf_icon(mut v, "gear", "gearshape", 18.0, 15.0, 5u8, .Color { color: if s.settings { c_text() } else { c_soft() } })
     }
 }
 
@@ -2319,7 +2321,7 @@ priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
                     }
                 }
                 settings_section(mut v, "ui", "Interface") { mut v =>
-                    settings_row(mut v, "zoom", "Size", "⌘+ and ⌘− change it, ⌘0 resets") { mut v => dropdown(s, mut v, DD_ZOOM, 110.0) }
+                    settings_row(mut v, "zoom", "Size", "${shortcut("+")} and ${shortcut("−")} change it, ${shortcut("0")} resets") { mut v => dropdown(s, mut v, DD_ZOOM, 110.0) }
                 }
             }
             v.col("b", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
@@ -2458,7 +2460,7 @@ priv fn dropdown(s: App, mut v: ui.View<Msg>, which: u64, w: f32) {
         v.describe_click_label(dropdown_label(s, which))
         txt(mut v, "v", shorten(dropdown_label(s, which), (w / 7.6).to_u64()), 12.0, ui.FACE_MEDIUM, c_text())
         v.space()
-        v.system_symbol("chev", "chevron.up.chevron.down", 10.0, 9.0, 5u8, .Color { color: c_muted() })
+        sf_icon(mut v, "chev", "chevron.up.chevron.down", 10.0, 9.0, 5u8, .Color { color: c_muted() })
     }
     // A press opens the list right under the button. (`on_input` belongs to the element before it.)
     v.on_input { move ev =>
@@ -2512,7 +2514,7 @@ priv fn draw_dropdown(s: App, d: Dropdown, mut v: ui.View<Msg>) {
                         v.row_ix(i, ui.Box { h: .Fixed { pt: row_h }, align: .Center, gap: 8.0, style: ist }) { mut v =>
                             v.on_click(Msg.DropPick { which: d.which, ix: i })
                             v.row("mark", ui.Box { w: .Fixed { pt: 12.0 }, align: .Center }) { mut v =>
-                                if picked { v.system_symbol("ok", "checkmark", 10.0, 9.0, 6u8, .Color { color: c_text() }) }
+                                if picked { sf_icon(mut v, "ok", "checkmark", 10.0, 9.0, 6u8, .Color { color: c_text() }) }
                             }
                             txt(mut v, "t", names[i].clone(), 12.0, ui.FACE_MEDIUM, if picked { c_text() } else { c_soft() })
                         }
@@ -2688,7 +2690,7 @@ priv fn creator_chip(s: App, mut v: ui.View<Msg>) {
 priv fn picker_search(s: App, mut v: ui.View<Msg>) {
     v.row("search", ui.Box { align: .Center, gap: 10.0, h: .Fixed { pt: 56.0 }, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
         v.on_key(.Enter, ui.Mods {}, Msg.SearchNow)
-        v.system_symbol("glass", "magnifyingglass", 20.0, 16.0, 5u8, .Color { color: c_muted() })
+        sf_icon(mut v, "glass", "magnifyingglass", 20.0, 16.0, 5u8, .Color { color: c_muted() })
         let where = if s.pick_replace { "this block" } else if s.slot is .Some(sl) { slot_name(sl.row, sl.col) } else { "the chain" }
         let bare = v.style(ui.Style {
             bg: .Some(ui.Color.clear())
@@ -2828,21 +2830,46 @@ priv fn complain(mut s: App, text: str) {
     s.status_bad = true
 }
 
-/// Opens a file picker for one file. `.None` when cancelled or unsupported.
-priv fn pick_file(title: str, move exts: Vec<str>) -> Option<str> needs { ui.desktop.Host } {
-    let opts = ui.desktop.OpenFileOptions { title: .Some(title.clone()), allowed_extensions: move exts }
+/// The system's file picker, or the native one where the UI toolkit has none (Linux).
+/// `.None` when cancelled or when there is no picker.
+priv fn open_dialog(move opts: ui.desktop.OpenFileOptions) -> Option<Vec<str>> needs { ui.desktop.Host, Namb } {
+    let mode: i32 = if opts.can_choose_directories { 2 } else if opts.allows_multiple { 1 } else { 0 }
+    let title = opts.title.clone() ?? ""
+    let dir = opts.directory.clone() ?? ""
+    let exts = opts.allowed_extensions.clone()
     let r = try ui.desktop.open_files(opts)
-    let .Ok(o) = move r else { return .None }
-    let .Some(paths) = move o else { return .None }
+    match move r {
+        .Ok(o) => o
+        .Err(_) => native_dialog(mode, title, exts, dir, "")
+    }
+}
+
+priv fn save_dialog(move opts: ui.desktop.SaveFileOptions) -> Option<str> needs { ui.desktop.Host, Namb } {
+    let title = opts.title.clone() ?? ""
+    let dir = opts.directory.clone() ?? ""
+    let name = opts.default_name.clone() ?? ""
+    let exts = opts.allowed_extensions.clone()
+    let r = try ui.desktop.save_file(opts)
+    match move r {
+        .Ok(o) => o
+        .Err(_) => {
+            let .Some(paths) = native_dialog(3, title, exts, dir, name) else { return .None }
+            paths.get_cloned(0)
+        }
+    }
+}
+
+/// Opens a file picker for one file. `.None` when cancelled or unsupported.
+priv fn pick_file(title: str, move exts: Vec<str>) -> Option<str> needs { ui.desktop.Host, Namb } {
+    let opts = ui.desktop.OpenFileOptions { title: .Some(title.clone()), allowed_extensions: move exts }
+    let .Some(paths) = open_dialog(move opts) else { return .None }
     paths.get_cloned(0)
 }
 
-priv fn pick_save(title: str, name: str, dir: str, move exts: Vec<str>) -> Option<str> needs { ui.desktop.Host } {
+priv fn pick_save(title: str, name: str, dir: str, move exts: Vec<str>) -> Option<str> needs { ui.desktop.Host, Namb } {
     let folder: Option<str> = if dir.is_empty() { .None } else { .Some(dir.clone()) }
     let opts = ui.desktop.SaveFileOptions { title: .Some(title.clone()), directory: folder, default_name: .Some(name.clone()), allowed_extensions: move exts }
-    let r = try ui.desktop.save_file(opts)
-    let .Ok(o) = move r else { return .None }
-    o
+    save_dialog(move opts)
 }
 
 /// Pushes every knob to the engine.
@@ -3847,8 +3874,7 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
                 allows_multiple: true
                 allowed_extensions: ["wav", "aif", "aiff", "flac", "mp3"]
             }
-            let r = try ui.desktop.open_files(opts)
-            if r is .Ok(o) && o is .Some(paths) && !paths.is_empty() {
+            if open_dialog(move opts) is .Some(paths) && !paths.is_empty() {
                 let joined = ""
                 for p in paths { joined = if joined.is_empty() { p.clone() } else { "${joined}\n${p}" } }
                 if Namb.drum_sound_set(lane.to_i32(), std.bytes.of_str(joined)) != 0i32 { complain(mut s, engine_error()) }
@@ -3862,8 +3888,7 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
         }
         Msg.DrumSoundFolder => {
             let opts = ui.desktop.OpenFileOptions { title: .Some("A folder of drum sounds"), prompt: .Some("Use"), can_choose_files: false, can_choose_directories: true }
-            let r = try ui.desktop.open_files(opts)
-            if r is .Ok(o) && o is .Some(paths) && paths.get_cloned(0) is .Some(dir) {
+            if open_dialog(move opts) is .Some(paths) && paths.get_cloned(0) is .Some(dir) {
                 if Namb.drum_sound_folder(std.bytes.of_str(dir)) == 0i32 { complain(mut s, engine_error()) }
                 s.drums.sounds = parse_drum_sounds(drum_sounds_text())
             }
@@ -4785,7 +4810,7 @@ priv fn tempo_arrow(mut v: ui.View<Msg>, key: str, symbol: str, by: i64) {
     v.row(key, ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 11.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(Msg.TempoStep { by })
         v.describe_click_label(if by > 0 { "Faster" } else { "Slower" })
-        v.system_symbol("s", symbol, 9.0, 8.0, 6u8, .Color { color: c_soft() })
+        sf_icon(mut v, "s", symbol, 9.0, 8.0, 6u8, .Color { color: c_soft() })
     }
 }
 
@@ -4800,7 +4825,7 @@ priv fn metro_button(s: App, mut v: ui.View<Msg>) {
     v.row("mplay", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(Msg.Metronome)
         v.describe_click_label(if on { "Stop the metronome" } else { "Start the metronome" })
-        v.system_symbol("s", if on { "stop.fill" } else { "play.fill" }, 10.0, 9.0, 6u8, .Color { color: c_text() })
+        sf_icon(mut v, "s", if on { "stop.fill" } else { "play.fill" }, 10.0, 9.0, 6u8, .Color { color: c_text() })
     }
 }
 

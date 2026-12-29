@@ -5,6 +5,8 @@
 #   make app        build build/NAM Blood.app (needed for microphone permission)
 #   make cli        build the engine test tool (build/namb_cli)
 #   make test       run Blood tests and an offline render through a sample model
+#   make release    signed, notarized app and plugins, published as a GitHub release
+#                   (tools/release.sh; DRY_RUN=1 builds and notarizes without publishing)
 #   make clean
 
 BLOOD    ?= $(HOME)/.blood/bin/blood
@@ -18,20 +20,38 @@ LIB      := $(LIBDIR)/libnamb.a
 APP_BIN  := build/namblood
 APP      := build/NAM Blood.app
 
-OPT      := -O3 -DNDEBUG -fno-math-errno -mmacosx-version-min=15.0
-CXXFLAGS := -std=c++20 -stdlib=libc++ $(OPT) -DNAM_ENABLE_A2_FAST \
+UNAME    := $(shell uname -s)
+ifeq ($(UNAME),Darwin)
+  OPT      := -O3 -DNDEBUG -fno-math-errno -mmacosx-version-min=15.0
+  STDLIB   := -stdlib=libc++
+  T3K_PLAT := $(OBJDIR)/t3k_plat_mac.o
+else
+  # Linux: x86-64-v3 (AVX2), as Blood itself; libstdc++; -fPIC so the plugin can use the library.
+  OPT      := -O3 -DNDEBUG -fno-math-errno -march=x86-64-v3 -fPIC
+  STDLIB   :=
+  IMG_LIBS := vendor/lib/libnamb_jpeg.a vendor/lib/libnamb_png.a
+  T3K_PLAT := $(OBJDIR)/t3k_plat_linux.o
+endif
+CXXFLAGS := -std=c++20 $(STDLIB) $(OPT) -DNAM_ENABLE_A2_FAST \
             -isystem $(NAM)/Dependencies/eigen -I$(NAM)/Dependencies/nlohmann -I$(NAM) -Inative \
             -Wno-deprecated-declarations -DNAMB_ASSETS_DIR='"$(CURDIR)/assets"'
 CFLAGS   := -std=c11 $(OPT) -Inative
 
 NAM_SRC  := $(wildcard $(NAM)/NAM/*.cpp) $(wildcard $(NAM)/NAM/*/*.cpp) $(wildcard $(NAM)/NAM/*/*/*.cpp)
 NAM_OBJ  := $(patsubst $(NAM)/NAM/%.cpp,$(OBJDIR)/nam/%.o,$(NAM_SRC))
-ENG_OBJ  := $(OBJDIR)/namb_engine.o $(OBJDIR)/namb_link.o $(OBJDIR)/miniaudio_impl.o $(OBJDIR)/t3k_mac.o
+ENG_OBJ  := $(OBJDIR)/namb_engine.o $(OBJDIR)/namb_dialog.o $(OBJDIR)/namb_link.o $(OBJDIR)/miniaudio_impl.o $(OBJDIR)/t3k.o $(T3K_PLAT)
 # Signing: an Apple Development identity when this Mac has one, so every build keeps the same
 # code identity and the Keychain remembers "Always Allow". Ad hoc (-) otherwise, which the
 # Keychain treats as a new app on each build. Override with make SIGN_ID=...
 SIGN_ID ?= $(or $(shell security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development/ {print $$2; exit}'),-)
-FRAMEWORKS := -framework AppKit -framework Foundation -framework Security -framework CoreAudio -framework AudioToolbox -framework AudioUnit -framework CoreFoundation -framework CoreMIDI
+# Extra codesign flags; a release adds the hardened runtime and a secure timestamp.
+SIGN_FLAGS ?=
+ifeq ($(UNAME),Darwin)
+  FRAMEWORKS := -framework AppKit -framework Foundation -framework Security -framework CoreAudio -framework AudioToolbox -framework AudioUnit -framework CoreFoundation -framework CoreMIDI
+else
+  # What a C program linking libnamb.a needs on Linux (the CLI).
+  FRAMEWORKS := $(IMG_LIBS) $(shell pkg-config --libs libsecret-1 libcurl 2>/dev/null) -lasound -lz -lm -ldl -pthread
+endif
 
 BLOOD_SRC := $(wildcard src/*.blood) package.blood
 
@@ -39,7 +59,10 @@ BLOOD_SRC := $(wildcard src/*.blood) package.blood
 drumkit:
 	python3 -I tools/build_drumkit.py third_party/bigrusty assets/drums
 
-.PHONY: drumkit plugin-deps plugin plugin-install plugin-test link-test all lib run app cli test clean deps
+release:
+	sh tools/release.sh
+
+.PHONY: release drumkit plugin-deps plugin plugin-install plugin-test link-test all lib run app cli test clean deps
 
 all: $(APP_BIN)
 
@@ -56,13 +79,28 @@ plugin-deps:
 	@test -d third_party/vst3sdk/pluginterfaces || (git clone --depth 1 --branch v3.8.0_build_66 https://github.com/steinbergmedia/vst3sdk third_party/vst3sdk && cd third_party/vst3sdk && git submodule update --init --depth 1 base pluginterfaces public.sdk cmake)
 	@test -d third_party/AudioUnitSDK/include || git clone --depth 1 --branch AudioUnitSDK-1.1.0 https://github.com/apple/AudioUnitSDK third_party/AudioUnitSDK
 
-lib: $(LIB)
+lib: $(LIB) $(IMG_LIBS)
+
+# On Linux the photo decoders are linked in statically: distributions name libjpeg differently
+# (libjpeg.so.8 on Debian and Arch, libjpeg.so.62 on Fedora), so a shared link would not start
+# everywhere. They are copied under their own names so the linker cannot pick the .so instead.
+vendor/lib/libnamb_jpeg.a:
+	@mkdir -p vendor/lib
+	cp "$$(pkg-config --variable=libdir libjpeg)/libjpeg.a" $@
+
+vendor/lib/libnamb_png.a:
+	@mkdir -p vendor/lib
+	cp "$$(pkg-config --variable=libdir libpng16)/libpng16.a" $@
 
 $(OBJDIR)/nam/%.o: $(NAM)/NAM/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(OBJDIR)/namb_engine.o: native/namb_engine.cpp native/namb.h native/namb_drums.h
+$(OBJDIR)/namb_engine.o: native/namb_engine.cpp native/namb.h native/namb_drums.h native/namb_paths.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJDIR)/namb_dialog.o: native/namb_dialog.cpp native/namb.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -72,9 +110,17 @@ $(OBJDIR)/namb_link.o: native/namb_link.cpp native/namb.h
 
 # Bake in a TONE3000 publishable key with: make T3K_CLIENT_ID=t3k_pub_...
 T3K_CLIENT_ID ?=
-$(OBJDIR)/t3k_mac.o: native/t3k_mac.mm native/t3k.h
+$(OBJDIR)/t3k.o: native/t3k.cpp native/t3k.h native/t3k_plat.h native/namb_paths.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -fobjc-arc -DT3K_DEFAULT_CLIENT_ID='"$(T3K_CLIENT_ID)"' -c $< -o $@
+	$(CXX) $(CXXFLAGS) -DT3K_DEFAULT_CLIENT_ID='"$(T3K_CLIENT_ID)"' -c $< -o $@
+
+$(OBJDIR)/t3k_plat_mac.o: native/t3k_plat_mac.mm native/t3k_plat.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -fobjc-arc -c $< -o $@
+
+$(OBJDIR)/t3k_plat_linux.o: native/t3k_plat_linux.cpp native/t3k_plat.h native/namb_paths.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags libsecret-1 libcurl) -c $< -o $@
 
 $(OBJDIR)/miniaudio_impl.o: native/miniaudio_impl.c
 	@mkdir -p $(dir $@)
@@ -90,7 +136,7 @@ $(LIB): $(NAM_OBJ) $(ENG_OBJ)
 
 cli: build/namb_cli
 build/namb_cli: native/namb_cli.c $(LIB)
-	$(CXX) -stdlib=libc++ -x c native/namb_cli.c -x none -Inative $(LIB) $(FRAMEWORKS) -o $@
+	$(CXX) $(STDLIB) -x c native/namb_cli.c -x none -Inative $(LIB) $(FRAMEWORKS) -o $@
 
 $(APP_BIN): $(LIB) $(BLOOD_SRC)
 	@mkdir -p build
@@ -107,7 +153,7 @@ app: $(APP_BIN)
 	cp icon/NAM-Blood-icon.icns "$(APP)/Contents/Resources/NAMBlood.icns"
 	cp icon/NAM-Blood-icon.png "$(APP)/Contents/Resources/NAMBlood-icon.png"
 	cp -R assets/drums "$(APP)/Contents/Resources/drums"
-	codesign --force --sign "$(SIGN_ID)" --entitlements assets/namblood.entitlements "$(APP)"
+	codesign --force $(SIGN_FLAGS) --sign "$(SIGN_ID)" --entitlements assets/namblood.entitlements "$(APP)"
 	@echo "built $(APP)"
 
 # The plugin: CLAP, VST3 and AU (build/plugin/plugins). Needs make plugin-deps once.
@@ -120,7 +166,7 @@ plugin: $(LIB)
 	@for p in "NAM Blood.clap" "NAM Blood.vst3" "NAM Blood.component"; do rm -rf "build/plugin/plugins/$$p/Contents/Resources/drums"; mkdir -p "build/plugin/plugins/$$p/Contents/Resources"; cp -R assets/drums "build/plugin/plugins/$$p/Contents/Resources/drums"; done
 	@# The AU's component list comes from clap-wrapper's build helper; a relink can drop it.
 	cp build/plugin/nam-blood_auv2-build-helper-output/auv2_Info.plist "build/plugin/plugins/NAM Blood.component/Contents/Info.plist"
-	@for p in "NAM Blood.clap" "NAM Blood.vst3" "NAM Blood.component"; do codesign --force --sign "$(SIGN_ID)" "build/plugin/plugins/$$p"; done
+	@for p in "NAM Blood.clap" "NAM Blood.vst3" "NAM Blood.component"; do codesign --force $(SIGN_FLAGS) --sign "$(SIGN_ID)" "build/plugin/plugins/$$p"; done
 	@echo "built build/plugin/plugins"
 
 # Copies the plugins to ~/Library/Audio/Plug-Ins, where DAWs look for them.

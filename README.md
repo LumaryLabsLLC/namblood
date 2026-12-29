@@ -4,7 +4,7 @@
 
 <h1 align="center">NAM Blood</h1>
 
-A macOS amp sim that runs [Neural Amp Modeler](https://github.com/sdatkinson/NeuralAmpModelerCore) captures, with a built-in browser for [TONE3000](https://www.tone3000.com) uploads. The UI is written in [Blood](https://blood-lang.org); the audio engine is C++ (NAM Core + miniaudio).
+An amp sim for macOS, Windows and Linux that runs [Neural Amp Modeler](https://github.com/sdatkinson/NeuralAmpModelerCore) captures, with a built-in browser for [TONE3000](https://www.tone3000.com) uploads. The UI is written in [Blood](https://blood-lang.org); the audio engine is C++ (NAM Core + miniaudio).
 
 ![A bass rig on the grid: pedal, amp and cab on row 1, a plate reverb split off to row 2, the amp's knobs open below, the master strip along the bottom and the footer with the metronome playing](docs/images/demo.png)
 
@@ -17,26 +17,62 @@ A macOS amp sim that runs [Neural Amp Modeler](https://github.com/sdatkinson/Neu
 | ![The drum window: grooves by style on the left, the Classic rock pattern on a 13-lane step grid](docs/images/drums.png) | ![The drum window's Sounds view: each piece of the kit on the built-in sound or the player's own files](docs/images/sounds.png) |
 | **Effects on the drums** | **MIDI control** |
 | ![The drums' own panel under the signal chain, with a plate reverb on it and its knobs open](docs/images/drumfx.png) | ![The MIDI window: four mappings, learning a control for Tap tempo, and the targets that can be mapped](docs/images/midi.png) |
-| **Tuner** | |
-| ![The tuner's needle on A, in tune](docs/images/tuner.png) | |
+| **Tuner** | **Parametric EQ** |
+| ![The tuner's needle on A, in tune](docs/images/tuner.png) | ![The parametric EQ editor: twelve bands on a live curve, band 7 selected with its frequency, gain and width knobs, and the Mix ready preset edited](docs/images/eq.png) |
+
+## Download
+
+Get the latest build from [Releases](https://github.com/LumaryLabsLLC/namblood/releases):
+
+| System | File | |
+| --- | --- | --- |
+| macOS 15+ (Apple silicon) | `NAM-Blood-X.Y.Z-macOS.dmg` | Open it and drag NAM Blood to Applications. Signed and notarized. |
+| macOS plugins | `NAM-Blood-Plugins-X.Y.Z-macOS.zip` | CLAP, VST3 and Audio Unit; `Install.txt` says where each goes. |
+| Windows 10/11 (x64) | `NAM-Blood-X.Y.Z-Windows-x64.zip` | Unzip anywhere and run `NAM Blood.exe`. It isn't code-signed yet, so SmartScreen may ask: **More info → Run anyway**. |
+| Linux (x86-64) | `NAM-Blood-X.Y.Z-Linux-x64.tar.gz` | Unpack and run `./namblood`, or `./install.sh` to add it to your app menu. Needs Vulkan graphics; built on Ubuntu 24.04, so it runs there and on newer systems. |
+
+The Windows and Linux builds need a CPU with AVX2 (Intel since 2013, AMD since 2015). The plugins are macOS-only for now.
+
+`SHA256SUMS.txt` in each release lists the files' checksums.
 
 ## Build and run
+
+All three need [Blood 0.0.25](https://blood-lang.org).
+
+**macOS** (15+, Xcode command line tools):
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 make run          # build and launch build/namblood
 make app          # build "build/NAM Blood.app" (asks for microphone access properly)
 make test         # Blood tests + an offline render through a sample model
+sh tools/release.sh   # sign, notarize and publish a release (DRY_RUN=1 to only build it)
 ```
 
-Requires macOS 15+, Xcode command line tools and Blood 0.0.25.
+**Linux** (x86-64, with Docker): `sh tools/build_linux.sh wgpu-linux-x86_64-release.zip` builds in an Ubuntu 24.04 container and packs `build/release/NAM-Blood-X.Y.Z-Linux-x64.tar.gz`. The zip is [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29, needed the first time. To build without the container, install clang, the X11, Wayland, Vulkan, ALSA, libcurl, libsecret, libjpeg and libpng development packages and wgpu-native in `/usr/local`, then `make lib` and `blood build namblood.main -o build/namblood`.
+
+**Windows** (x64): install Visual Studio Build Tools 2022 with the C++ workload, its **C++ Clang tools** component and the Windows SDK, then run `powershell -ExecutionPolicy Bypass -File tools\build_windows.ps1`. It writes `build\release\NAM-Blood-X.Y.Z-Windows-x64.zip`.
+
+### Platform differences
+
+| | macOS | Windows | Linux |
+| --- | --- | --- | --- |
+| Audio | Core Audio | WASAPI | PipeWire, PulseAudio or ALSA |
+| MIDI | Core MIDI | Windows MIDI (WinMM) | ALSA sequencer |
+| Settings and presets data | `~/Library/Application Support/NAM Blood` | `%APPDATA%\NAM Blood` | `~/.config/nam-blood` |
+| Photo cache | `~/Library/Caches/NAM Blood` | `%LOCALAPPDATA%\NAM Blood\Cache` | `~/.cache/nam-blood` |
+| TONE3000 sign-in and key | Keychain | Credential Manager | Secret Service (GNOME Keyring, KWallet), else a private file |
+| File dialogs | native | native | zenity or kdialog |
+| Shortcuts | ⌘ | Ctrl | Ctrl |
+
+Downloads, grooves and your presets go to `~/Music/NAM Blood/` on every system. The paths below are written for macOS. On Windows and Linux the app doesn't set the device's sample rate; it runs at the device's rate and converts to and from the models' 48 kHz.
 
 ## TONE3000
 
 - **Hot** (trending) works without an account, and so do its gear chips: All, Amp + Cab, Amp Head, Cabinet, Pedal, Outboard, Spaces, Experimental.
 - **Any / Guitar / Bass** narrows a list to one instrument. TONE3000 has no instrument field, so it goes by the `bass` tag: **Bass** asks TONE3000 for tones tagged bass, **Guitar** keeps the tones that aren't.
 - The search box searches the whole TONE3000 catalog on Hot (best match) and New (newest first), and searches by title on Liked, Saved and Mine. Results update when you stop typing; the gear chips narrow every list. Search needs you to sign in.
-- New, Liked, Saved, Mine, downloads and **Browse tone3000.com** (in the search window) need you to sign in, which needs a TONE3000 **publishable key** (`t3k_pub_…`, from TONE3000 → Settings → API keys). Paste it in Settings (stored in your Keychain), set `T3K_CLIENT_ID` in the environment, or bake it in with `make T3K_CLIENT_ID=t3k_pub_…`. Never use a `t3k_cs_` secret key.
+- New, Liked, Saved, Mine, downloads and **Browse tone3000.com** (in the search window) need you to sign in, which needs a TONE3000 **publishable key** (`t3k_pub_…`, from TONE3000 → Settings → API keys). Paste it in Settings (stored in your Keychain, or your system's credential store), set `T3K_CLIENT_ID` in the environment, or bake it in with `make T3K_CLIENT_ID=t3k_pub_…`. Never use a `t3k_cs_` secret key.
 - Sign-in uses OAuth with PKCE in your browser and a loopback redirect to `127.0.0.1`.
 - Tone photos show in the search window and on the chain blocks made from them (also after a preset is reopened). They are downloaded in the background and cached in `~/Library/Caches/NAM Blood/images/`.
 - NAM Blood talks to tone3000.com directly. It does not use the TONE3000 app or read any of its files.
@@ -145,6 +181,7 @@ The first build fetches the plugin SDKs (`make plugin-deps`: CLAP, clap-wrapper,
 ## Layout
 
 - `src/` — Blood UI (`main.blood`, `drums.blood`, `tuner.blood`, `midi.blood`, `widgets.blood`, `t3k.blood`, `engine.blood`), tests, and `snapshot.blood` (renders the window to PNG: `./build/snapshot out.png [demo|live|picker|split|menu|in|drums|sounds|drumfx|midi|tuner|metro]`; the README's pictures come from it, with made-up data).
-- `native/` — engine (`namb_engine.cpp`, drum machine in `namb_drums.h`, metronome in `namb_metro.h`, MIDI mappings in `namb_midi.h`, pitch detection in `namb_tuner.h`), TONE3000 client (`t3k_mac.mm`), CLI renderer (`namb_cli.c`: `namb_cli IN.wav OUT.wav BLOCK...`, `--preset`, `--presets`, `--devices`).
+- `native/` — engine (`namb_engine.cpp`, drum machine in `namb_drums.h`, metronome in `namb_metro.h`, MIDI mappings in `namb_midi.h`, pitch detection in `namb_tuner.h`, per-system folders in `namb_paths.h`, Linux file dialogs in `namb_dialog.cpp`), TONE3000 client (`t3k.cpp`, with each system's HTTPS, credential store and image decoding in `t3k_plat_mac.mm`, `t3k_plat_win.cpp` and `t3k_plat_linux.cpp`), CLI renderer (`namb_cli.c`: `namb_cli IN.wav OUT.wav BLOCK...`, `--preset`, `--presets`, `--devices`).
 - `assets/drums/` — the drum kit's samples and its license.
+- `tools/` — `release.sh` (macOS release), `build_linux.sh` and `linux/Dockerfile`, `build_windows.ps1`, the drum kit builder and test helpers.
 - `third_party/` — NeuralAmpModelerCore, miniaudio, Blood sources.

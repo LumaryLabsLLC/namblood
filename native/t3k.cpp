@@ -1,17 +1,31 @@
-// t3k_mac.mm: TONE3000 API client behind t3k.h (macOS: NSURLSession, Keychain, NSWorkspace).
+// t3k.cpp: TONE3000 API client behind t3k.h. The operating system's part (password store,
+// HTTPS, the browser, image decoding) is in t3k_plat_*.
 
 #include "t3k.h"
+#include "namb_paths.h"
+#include "t3k_plat.h"
 
-#import <AppKit/AppKit.h>
-#import <CommonCrypto/CommonDigest.h>
-#import <Foundation/Foundation.h>
-#import <Security/Security.h>
-
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+using sock_t = SOCKET;
+#define T3K_BAD_SOCK INVALID_SOCKET
+inline int sock_close(sock_t s) { return closesocket(s); }
+inline int sock_poll(pollfd* p, unsigned long n, int ms) { return WSAPoll(p, n, ms); }
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+using sock_t = int;
+#define T3K_BAD_SOCK (-1)
+inline int sock_close(sock_t s) { return close(s); }
+inline int sock_poll(pollfd* p, unsigned long n, int ms) { return poll(p, nfds_t(n), ms); }
+#endif
+
+#include <array>
+#include <cstring>
 
 #include <atomic>
 #include <condition_variable>
@@ -33,7 +47,6 @@ namespace
 {
 
 const std::string kApi = "https://www.tone3000.com/api/v1";
-const char* kService = "org.namblood.tone3000";
 #ifndef T3K_DEFAULT_CLIENT_ID
   #define T3K_DEFAULT_CLIENT_ID ""
 #endif
@@ -49,52 +62,18 @@ struct State
   std::atomic<bool> cancel{false};
 };
 
+// Never destroyed: detached worker threads may still hold it while the process exits.
 State& st()
 {
-  static State s;
+  static State& s = *new State;
   return s;
 }
 
 // ---------------------------------------------------------------------------
-// Keychain
+// The password store
 
-void kc_put(const std::string& account, const std::string& value)
-{
-  @autoreleasepool
-  {
-    NSDictionary* query = @{
-      (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
-      (__bridge id)kSecAttrService : @(kService),
-      (__bridge id)kSecAttrAccount : @(account.c_str()),
-    };
-    SecItemDelete((__bridge CFDictionaryRef)query);
-    if (value.empty())
-      return;
-    NSMutableDictionary* add = [query mutableCopy];
-    add[(__bridge id)kSecValueData] = [NSData dataWithBytes:value.data() length:value.size()];
-    add[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlock;
-    SecItemAdd((__bridge CFDictionaryRef)add, nullptr);
-  }
-}
-
-std::string kc_get(const std::string& account)
-{
-  @autoreleasepool
-  {
-    NSDictionary* query = @{
-      (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
-      (__bridge id)kSecAttrService : @(kService),
-      (__bridge id)kSecAttrAccount : @(account.c_str()),
-      (__bridge id)kSecReturnData : @YES,
-      (__bridge id)kSecMatchLimit : (__bridge id)kSecMatchLimitOne,
-    };
-    CFTypeRef out = nullptr;
-    if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &out) != errSecSuccess || out == nullptr)
-      return "";
-    NSData* data = (__bridge_transfer NSData*)out;
-    return std::string(static_cast<const char*>(data.bytes), data.length);
-  }
-}
+void kc_put(const std::string& account, const std::string& value) { t3k_plat::secret_put(account, value); }
+std::string kc_get(const std::string& account) { return t3k_plat::secret_get(account); }
 
 void save_session_locked(State& s)
 {
@@ -146,33 +125,87 @@ std::string url_decode(const std::string& in)
 
 std::string b64url(const unsigned char* p, size_t n)
 {
-  NSData* d = [NSData dataWithBytes:p length:n];
-  std::string s = [[d base64EncodedStringWithOptions:0] UTF8String];
-  for (auto& c : s)
+  static const char* abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  std::string s;
+  for (size_t i = 0; i < n; i += 3)
   {
-    if (c == '+')
-      c = '-';
-    else if (c == '/')
-      c = '_';
+    const uint32_t v = uint32_t(p[i]) << 16 | (i + 1 < n ? uint32_t(p[i + 1]) << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+    s += abc[(v >> 18) & 63];
+    s += abc[(v >> 12) & 63];
+    if (i + 1 < n)
+      s += abc[(v >> 6) & 63];
+    if (i + 2 < n)
+      s += abc[v & 63];
   }
-  while (!s.empty() && s.back() == '=')
-    s.pop_back();
   return s;
+}
+
+// SHA-256 (FIPS 180-4), for the PKCE challenge and cache file names.
+std::array<unsigned char, 32> sha256(const std::string& msg)
+{
+  static const uint32_t k[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+    0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+    0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+  uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  std::string m = msg;
+  const uint64_t bits = uint64_t(msg.size()) * 8;
+  m += char(0x80);
+  while (m.size() % 64 != 56)
+    m += char(0);
+  for (int i = 7; i >= 0; --i)
+    m += char((bits >> (i * 8)) & 0xff);
+  auto rotr = [](uint32_t x, int n) { return (x >> n) | (x << (32 - n)); };
+  for (size_t off = 0; off < m.size(); off += 64)
+  {
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i)
+      w[i] = uint32_t(uint8_t(m[off + i * 4])) << 24 | uint32_t(uint8_t(m[off + i * 4 + 1])) << 16 |
+             uint32_t(uint8_t(m[off + i * 4 + 2])) << 8 | uint32_t(uint8_t(m[off + i * 4 + 3]));
+    for (int i = 16; i < 64; ++i)
+    {
+      const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; ++i)
+    {
+      const uint32_t t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i];
+      const uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+      hh = g;
+      g = f;
+      f = e;
+      e = d + t1;
+      d = c;
+      c = b;
+      b = a;
+      a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+  }
+  std::array<unsigned char, 32> out{};
+  for (int i = 0; i < 8; ++i)
+    for (int j = 0; j < 4; ++j)
+      out[size_t(i * 4 + j)] = (h[i] >> (24 - j * 8)) & 0xff;
+  return out;
 }
 
 std::string random_token(size_t bytes)
 {
   std::string buf(bytes, '\0');
-  if (SecRandomCopyBytes(kSecRandomDefault, bytes, reinterpret_cast<uint8_t*>(buf.data())) != errSecSuccess)
-    arc4random_buf(buf.data(), bytes);
+  t3k_plat::random_bytes(buf.data(), bytes);
   return b64url(reinterpret_cast<const unsigned char*>(buf.data()), bytes);
 }
 
 std::string pkce_challenge(const std::string& verifier)
 {
-  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-  CC_SHA256(verifier.data(), CC_LONG(verifier.size()), digest);
-  return b64url(digest, sizeof digest);
+  const auto digest = sha256(verifier);
+  return b64url(digest.data(), digest.size());
 }
 
 // One field of a record: no tabs or newlines.
@@ -218,61 +251,12 @@ std::string jlist(const json& j, const char* key)
   return out;
 }
 
-struct Response
-{
-  long status = 0;
-  std::string body;
-  std::string error;
-};
+using Response = t3k_plat::Response;
 
 Response http(const std::string& method, const std::string& url, const std::string& body = "",
               const std::string& content_type = "", const std::string& bearer = "", double timeout = 30.0)
 {
-  Response r;
-  @autoreleasepool
-  {
-    NSURL* u = [NSURL URLWithString:@(url.c_str())];
-    if (u == nil)
-    {
-      r.error = "bad URL";
-      return r;
-    }
-    NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:u
-                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                   timeoutInterval:timeout];
-    req.HTTPMethod = @(method.c_str());
-    [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [req setValue:@"NAM-Blood/0.1" forHTTPHeaderField:@"User-Agent"];
-    if (!bearer.empty())
-      [req setValue:[NSString stringWithFormat:@"Bearer %s", bearer.c_str()] forHTTPHeaderField:@"Authorization"];
-    if (!content_type.empty())
-      [req setValue:@(content_type.c_str()) forHTTPHeaderField:@"Content-Type"];
-    if (!body.empty())
-      req.HTTPBody = [NSData dataWithBytes:body.data() length:body.size()];
-
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    __block long status = 0;
-    __block NSData* data = nil;
-    __block NSString* err = nil;
-    NSURLSessionDataTask* task =
-      [[NSURLSession sharedSession] dataTaskWithRequest:req
-                                      completionHandler:^(NSData* d, NSURLResponse* resp, NSError* e) {
-                                        if (e != nil)
-                                          err = e.localizedDescription;
-                                        if ([resp isKindOfClass:[NSHTTPURLResponse class]])
-                                          status = ((NSHTTPURLResponse*)resp).statusCode;
-                                        data = d;
-                                        dispatch_semaphore_signal(done);
-                                      }];
-    [task resume];
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    r.status = status;
-    if (data != nil)
-      r.body.assign(static_cast<const char*>(data.bytes), data.length);
-    if (err != nil)
-      r.error = [err UTF8String];
-  }
-  return r;
+  return t3k_plat::http(method, url, body, content_type, bearer, timeout);
 }
 
 std::string api_message(const Response& r)
@@ -476,7 +460,7 @@ std::string query_param(const std::string& query, const std::string& key)
   return "";
 }
 
-void reply(int fd, int code, const std::string& title, const std::string& text)
+void reply(sock_t fd, int code, const std::string& title, const std::string& text)
 {
   std::string html =
     "<!doctype html><meta charset=utf-8><title>NAM Blood</title>"
@@ -486,10 +470,10 @@ void reply(int fd, int code, const std::string& title, const std::string& text)
   std::string resp = "HTTP/1.1 " + std::to_string(code) + (code == 200 ? " OK" : " Not Found") +
                      "\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: " +
                      std::to_string(html.size()) + "\r\n\r\n" + html;
-  (void)write(fd, resp.data(), resp.size());
+  (void)send(fd, resp.data(), int(resp.size()), 0);
 }
 
-Callback wait_for_callback(int listener)
+Callback wait_for_callback(sock_t listener)
 {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(10);
   while (std::chrono::steady_clock::now() < deadline)
@@ -497,15 +481,20 @@ Callback wait_for_callback(int listener)
     if (st().cancel.load())
       throw Fail("Sign-in cancelled");
     pollfd p{listener, POLLIN, 0};
-    if (poll(&p, 1, 250) <= 0)
+    if (sock_poll(&p, 1, 250) <= 0)
       continue;
-    int fd = accept(listener, nullptr, nullptr);
-    if (fd < 0)
+    sock_t fd = accept(listener, nullptr, nullptr);
+    if (fd == T3K_BAD_SOCK)
       continue;
+#ifdef _WIN32
+    DWORD tv = 5000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof tv);
+#else
     timeval tv{5, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
     char buf[8192];
-    ssize_t n = read(fd, buf, sizeof buf - 1);
+    const int n = int(recv(fd, buf, sizeof buf - 1, 0));
     std::string req(buf, n > 0 ? size_t(n) : 0);
     // "GET /callback?code=...&state=... HTTP/1.1"
     size_t sp1 = req.find(' ');
@@ -514,7 +503,7 @@ Callback wait_for_callback(int listener)
     if (target.rfind("/callback", 0) != 0)
     {
       reply(fd, 404, "Not here", "");
-      close(fd);
+      sock_close(fd);
       continue;
     }
     size_t q = target.find('?');
@@ -531,7 +520,7 @@ Callback wait_for_callback(int listener)
       reply(fd, 200, "Cancelled", "No tone picked. You can close this tab and go back to NAM Blood.");
     else
       reply(fd, 200, "All set", "You can close this tab and go back to NAM Blood.");
-    close(fd);
+    sock_close(fd);
     return cb;
   }
   throw Fail("Timed out waiting for the browser");
@@ -539,12 +528,8 @@ Callback wait_for_callback(int listener)
 
 void open_in_browser(const std::string& url)
 {
-  @autoreleasepool
-  {
-    NSURL* u = [NSURL URLWithString:@(url.c_str())];
-    if (u == nil || ![[NSWorkspace sharedWorkspace] openURL:u])
-      throw Fail("Could not open the browser");
-  }
+  if (!t3k_plat::open_url(url))
+    throw Fail("Could not open the browser");
 }
 
 std::string sign_in(int prompt)
@@ -553,11 +538,15 @@ std::string sign_in(int prompt)
   if (cid.empty())
     throw Fail("Add your TONE3000 publishable key (t3k_pub_…) first");
 
-  int listener = socket(AF_INET, SOCK_STREAM, 0);
-  if (listener < 0)
+#ifdef _WIN32
+  static const bool wsa = [] { WSADATA d; return WSAStartup(MAKEWORD(2, 2), &d) == 0; }();
+  (void)wsa;
+#endif
+  sock_t listener = socket(AF_INET, SOCK_STREAM, 0);
+  if (listener == T3K_BAD_SOCK)
     throw Fail("Could not open a local port for sign-in");
   int yes = 1;
-  setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+  setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof yes);
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -566,7 +555,7 @@ std::string sign_in(int prompt)
   if (bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || listen(listener, 4) != 0 ||
       getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) != 0)
   {
-    close(listener);
+    sock_close(listener);
     throw Fail("Could not listen on a local port for sign-in");
   }
   const std::string redirect = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port)) + "/callback";
@@ -587,10 +576,10 @@ std::string sign_in(int prompt)
   }
   catch (...)
   {
-    close(listener);
+    sock_close(listener);
     throw;
   }
-  close(listener);
+  sock_close(listener);
 
   if (!cb.error.empty())
     throw Fail("TONE3000 sign-in failed: " + cb.error);
@@ -700,7 +689,8 @@ std::string list_tones(int which, int page, const std::string& raw_query, const 
 std::string safe_name(std::string s)
 {
   for (auto& c : s)
-    if (c == '/' || c == ':' || c == '\\' || c == '\0' || c == '\n' || c == '\t')
+    if (c == '/' || c == ':' || c == '\\' || c == '\0' || c == '\n' || c == '\t' || c == '<' || c == '>' || c == '"' ||
+        c == '|' || c == '?' || c == '*' || c == '\r')
       c = '-';
   while (!s.empty() && (s.front() == '.' || s.front() == ' '))
     s.erase(s.begin());
@@ -724,8 +714,7 @@ std::string download(const std::string& url, const std::string& folder, const st
     if (e.size() <= 6)
       ext = e;
   }
-  const char* home = getenv("HOME");
-  std::filesystem::path dir = std::filesystem::path(home ? home : "/tmp") / "Music" / "NAM Blood" / "TONE3000" / safe_name(folder);
+  std::filesystem::path dir = std::filesystem::path(namb_paths::music()) / "TONE3000" / safe_name(folder);
   std::filesystem::create_directories(dir);
   std::string base = safe_name(name);
   if (base.size() >= ext.size() && base.compare(base.size() - ext.size(), ext.size(), ext) == 0)
@@ -857,7 +846,7 @@ int32_t t3k_begin_sign_in(int32_t prompt)
 
 // ---------------------------------------------------------------------------
 // Tone photos: fetched on a worker thread, cropped to a square thumbnail and kept in memory.
-// Downloads are cached on disk under ~/Library/Caches/NAM Blood/images.
+// Downloads are cached on disk in the cache folder's images (see namb_paths.h).
 
 namespace images
 {
@@ -866,58 +855,28 @@ struct Entry
   int state = 0; // 0 queued, 1 ready, -1 failed
   std::vector<uint8_t> rgba;
 };
-std::mutex mu;
-std::condition_variable cv;
-std::map<std::string, Entry> cache;
-std::deque<std::string> queue;
+// Never destroyed: the worker waits on cv until the process ends, and glibc blocks destroying a
+// condition variable that has a waiter.
+std::mutex& mu = *new std::mutex;
+std::condition_variable& cv = *new std::condition_variable;
+std::map<std::string, Entry>& cache = *new std::map<std::string, Entry>;
+std::deque<std::string>& queue = *new std::deque<std::string>;
 bool started = false;
 
 std::string cache_path(const std::string& url)
 {
-  unsigned char d[CC_SHA1_DIGEST_LENGTH];
-  CC_SHA1(url.data(), CC_LONG(url.size()), d);
+  const auto d = sha256(url);
   static const char* hex = "0123456789abcdef";
   std::string name;
-  for (unsigned char c : d)
+  for (size_t i = 0; i < 20; ++i)
   {
-    name += hex[c >> 4];
-    name += hex[c & 15];
+    name += hex[d[i] >> 4];
+    name += hex[d[i] & 15];
   }
-  const char* home = std::getenv("HOME");
-  return std::string(home ? home : "/tmp") + "/Library/Caches/NAM Blood/images/" + name;
+  return namb_paths::cache() + "/images/" + name;
 }
 
-// Center-crops to a square and scales to side x side RGBA.
-bool decode(const std::string& bytes, std::vector<uint8_t>& out)
-{
-  @autoreleasepool
-  {
-    NSData* data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
-    NSImage* img = [[NSImage alloc] initWithData:data];
-    if (img == nil)
-      return false;
-    CGImageRef cg = [img CGImageForProposedRect:nil context:nil hints:nil];
-    if (cg == nullptr)
-      return false;
-    const double w = double(CGImageGetWidth(cg)), h = double(CGImageGetHeight(cg));
-    if (w < 1 || h < 1)
-      return false;
-    const int side = T3K_IMAGE_SIDE;
-    out.assign(size_t(side) * side * 4, 0);
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(out.data(), side, side, 8, size_t(side) * 4, space,
-                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(space);
-    if (ctx == nullptr)
-      return false;
-    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-    const double scale = std::max(side / w, side / h);
-    const double dw = w * scale, dh = h * scale;
-    CGContextDrawImage(ctx, CGRectMake((side - dw) / 2, (side - dh) / 2, dw, dh), cg);
-    CGContextRelease(ctx);
-    return true;
-  }
-}
+bool decode(const std::string& bytes, std::vector<uint8_t>& out) { return t3k_plat::decode_square(bytes, T3K_IMAGE_SIDE, out); }
 
 void work()
 {
@@ -996,21 +955,15 @@ int64_t t3k_image(const uint8_t* url, size_t url_len, uint8_t* buf, size_t cap)
 
 namespace
 {
-std::string home_path()
-{
-  const char* home = std::getenv("HOME");
-  return home ? home : "/tmp";
-}
-
 // The folders the app writes to, by number (see t3k.h).
 std::string app_folder(int32_t which)
 {
   switch (which)
   {
-  case 0: return home_path() + "/Music/NAM Blood/Presets";
-  case 1: return home_path() + "/Music/NAM Blood/TONE3000";
-  case 2: return home_path() + "/Music/NAM Blood/Imported";
-  case 3: return home_path() + "/Library/Caches/NAM Blood/images";
+  case 0: return namb_paths::music() + "/Presets";
+  case 1: return namb_paths::music() + "/TONE3000";
+  case 2: return namb_paths::music() + "/Imported";
+  case 3: return namb_paths::cache() + "/images";
   default: return "";
   }
 }
@@ -1031,11 +984,7 @@ int32_t t3k_reveal_folder(int32_t which)
     return -1;
   std::error_code ec;
   std::filesystem::create_directories(p, ec);
-  @autoreleasepool
-  {
-    NSURL* u = [NSURL fileURLWithPath:@(p.c_str()) isDirectory:YES];
-    return [[NSWorkspace sharedWorkspace] openURL:u] ? 0 : -1;
-  }
+  return t3k_plat::open_folder(p) ? 0 : -1;
 }
 
 int64_t t3k_folder_bytes(int32_t which)
@@ -1065,13 +1014,7 @@ int32_t t3k_clear_photo_cache(void)
 
 int64_t t3k_app_icon(uint8_t* buf, size_t cap)
 {
-  std::string path;
-  @autoreleasepool
-  {
-    NSString* p = [[NSBundle mainBundle] pathForResource:@"NAMBlood-icon" ofType:@"png"];
-    if (p != nil)
-      path = p.UTF8String;
-  }
+  std::string path = t3k_plat::app_icon_path();
   if (path.empty())
     path = "icon/NAM-Blood-icon.png"; // running from the source tree
   std::ifstream in(path, std::ios::binary);

@@ -321,6 +321,14 @@ int32_t namb_window_min_size(double min_w, double min_h);
 int32_t namb_window_drag(int32_t phase);
 // Resizes the window's content to w x h points (within its screen) and centers it. Main thread.
 int32_t namb_window_size(double w, double h);
+
+// A file picker where the UI toolkit has none (Linux: zenity or kdialog). Mode is one of
+// NAMB_DIALOG_*; exts are extensions without dots, one per line. Writes the chosen paths, one
+// per line, and returns their length (more than cap: call again with room), 0 when cancelled,
+// or -1 when no picker is available.
+enum { NAMB_DIALOG_OPEN = 0, NAMB_DIALOG_OPEN_MANY = 1, NAMB_DIALOG_FOLDER = 2, NAMB_DIALOG_SAVE = 3 };
+int64_t namb_file_dialog(int32_t mode, const uint8_t* title, size_t title_len, const uint8_t* exts, size_t exts_len,
+                         const uint8_t* dir, size_t dir_len, const uint8_t* name, size_t name_len, uint8_t* buf, size_t cap);
 // The interface zoom, in percent (50..200), kept across launches.
 /* Audio settings: the rate to set the interface to (0 leaves it), and the buffer size in frames.
    Saved in audio.json; they apply the next time audio starts. */

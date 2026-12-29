@@ -38,10 +38,37 @@
 #include "namb_drums.h"
 #include "namb_metro.h"
 #include "namb_midi.h"
+#include "namb_paths.h"
 #include "namb_tuner.h"
 
-#include <CoreMIDI/CoreMIDI.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
+#if defined(__APPLE__)
 #include <CoreAudio/CoreAudio.h>
+#include <CoreMIDI/CoreMIDI.h>
+#elif defined(__linux__)
+#include <alsa/asoundlib.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#include <mmsystem.h>
+#endif
+
+#ifdef _WIN32
+#include "NAM/container.h"
+#include "NAM/convnet.h"
+#include "NAM/linear.h"
+#include "NAM/lstm.h"
+#include "NAM/sequential.h"
+#include "NAM/wavenet/model.h"
+// A Windows static library brings in only the objects something refers to, and NAM's model
+// types register themselves from their own objects: these references keep every one.
+[[maybe_unused]] __attribute__((used)) static const void* const kKeepNamModels[] = {
+  reinterpret_cast<const void*>(&nam::linear::create_config),    reinterpret_cast<const void*>(&nam::lstm::create_config),
+  reinterpret_cast<const void*>(&nam::convnet::create_config),   reinterpret_cast<const void*>(&nam::wavenet::create_config),
+  reinterpret_cast<const void*>(&nam::container::create_config), reinterpret_cast<const void*>(&nam::sequential::create_config),
+};
+#endif
 
 namespace
 {
@@ -1465,6 +1492,8 @@ void enable_ftz()
   __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
   fpcr |= (1ull << 24);
   __asm__ __volatile__("msr fpcr, %0" : : "r"(fpcr));
+#elif defined(__x86_64__) || defined(_M_X64)
+  _mm_setcsr(_mm_getcsr() | 0x8040); // flush to zero, denormals are zero
 #endif
 }
 
@@ -1581,11 +1610,7 @@ bool ends_with(const std::string& s, const std::string& tail)
   return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
 }
 
-std::string home_dir()
-{
-  const char* h = std::getenv("HOME");
-  return h ? h : "/tmp";
-}
+std::string home_dir() { return namb_paths::home(); }
 
 // Loads a .nam capture or a .wav IR into a ready block.
 BlockPtr make_block(const std::string& file)
@@ -1893,7 +1918,7 @@ Preset parse_t3k_preset(const std::string& path)
   out.name = root.text("name");
   if (out.name.empty())
     out.name = base_name(path);
-  const std::string dir = home_dir() + "/Music/NAM Blood/Imported/" + safe_name(out.name);
+  const std::string dir = namb_paths::music() + "/Imported/" + safe_name(out.name);
   std::filesystem::create_directories(dir);
 
   // The plugin's chain: head blocks, then (when branched) a left and a right branch that meet
@@ -2644,6 +2669,7 @@ void namb_history_commit(void) { history_commit(); }
 
 } // extern "C"
 
+#if defined(__APPLE__)
 // The Objective-C runtime, declared here: its headers define YES and NO, which NAM uses as names.
 extern "C" void* objc_getClass(const char* name);
 extern "C" void* sel_registerName(const char* name);
@@ -2797,10 +2823,18 @@ int32_t namb_window_size(double w, double h)
   }
   return done;
 }
+#else
+extern "C" {
+// Elsewhere the window keeps the system's title bar, which moves and sizes it.
+int32_t namb_window_drag(int32_t) { return 0; }
+int32_t namb_window_min_size(double, double) { return 0; }
+void namb_window_front(void) {}
+int32_t namb_window_size(double, double) { return 0; }
+#endif
 
 namespace
 {
-std::string zoom_file() { return home_dir() + "/Library/Application Support/NAM Blood/ui-zoom"; }
+std::string zoom_file() { return namb_paths::config() + "/ui-zoom"; }
 } // namespace
 
 int32_t namb_ui_zoom(void)
@@ -2815,7 +2849,7 @@ int32_t namb_ui_zoom(void)
 void namb_set_ui_zoom(int32_t pct)
 {
   std::error_code ec;
-  std::filesystem::create_directories(home_dir() + "/Library/Application Support/NAM Blood", ec);
+  std::filesystem::create_directories(namb_paths::config(), ec);
   std::ofstream f(zoom_file(), std::ios::trunc);
   f << std::clamp(int(pct), 50, 200) << "\n";
 }
@@ -2829,7 +2863,7 @@ uint64_t namb_preset_name(uint8_t* buf, size_t cap) { return g ? copy_out(g->pre
 
 uint64_t namb_presets_dir(uint8_t* buf, size_t cap)
 {
-  const std::string dir = home_dir() + "/Music/NAM Blood/Presets";
+  const std::string dir = namb_paths::music() + "/Presets";
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
   return copy_out(dir, buf, cap);
@@ -2838,7 +2872,7 @@ uint64_t namb_presets_dir(uint8_t* buf, size_t cap)
 uint64_t namb_presets(uint8_t* buf, size_t cap)
 {
   std::vector<std::pair<std::string, std::string>> found;
-  find_presets(home_dir() + "/Music/NAM Blood/Presets", found);
+  find_presets(namb_paths::music() + "/Presets", found);
   std::sort(found.begin(), found.end());
   std::string s;
   for (const auto& [name, path] : found)
@@ -2893,7 +2927,7 @@ uint64_t namb_device_name(int32_t capture, int32_t index, uint8_t* buf, size_t c
 
 namespace
 {
-std::string audio_file() { return home_dir() + "/Library/Application Support/NAM Blood/audio.json"; }
+std::string audio_file() { return namb_paths::config() + "/audio.json"; }
 
 void audio_prefs_load(Engine& e)
 {
@@ -2911,6 +2945,9 @@ void audio_prefs_load(Engine& e)
   {
   }
 }
+
+#if defined(__APPLE__)
+const AudioObjectID kNoDevice = kAudioObjectUnknown;
 
 // A Core Audio device for an index in the device lists, or the system default for -1.
 AudioObjectID ca_device(int32_t index, bool capture)
@@ -2993,6 +3030,63 @@ std::vector<int> ca_frames(AudioObjectID dev)
   return out;
 }
 
+#else
+// Elsewhere the interface runs at its own rate (set in the system's sound settings) and
+// miniaudio converts; these report what the device offers.
+struct DevRef
+{
+  bool capture = false;
+  int32_t index = -1;
+  bool operator==(const DevRef& o) const { return capture == o.capture && index == o.index; }
+  bool operator!=(const DevRef& o) const { return !(*this == o); }
+};
+const DevRef kNoDevice{false, -2};
+
+DevRef ca_device(int32_t index, bool capture) { return DevRef{capture, index}; }
+
+// The device's native rates; a device that takes any rate reports 0.
+std::vector<int> native_rates(DevRef d)
+{
+  std::vector<int> out;
+  if (g == nullptr)
+    return out;
+  const auto& list = d.capture ? g->inputs : g->outputs;
+  ma_device_info info{};
+  const ma_device_id* id = nullptr;
+  if (d.index >= 0 && size_t(d.index) < list.size())
+    id = &list[size_t(d.index)].id;
+  if (ma_context_get_device_info(&g->context, d.capture ? ma_device_type_capture : ma_device_type_playback, id, &info) != MA_SUCCESS)
+    return out;
+  for (ma_uint32 i = 0; i < info.nativeDataFormatCount; ++i)
+  {
+    const int r = int(info.nativeDataFormats[i].sampleRate);
+    if (std::find(out.begin(), out.end(), r) == out.end())
+      out.push_back(r);
+  }
+  return out;
+}
+
+double ca_rate(DevRef d)
+{
+  for (int r : native_rates(d))
+    if (r > 0)
+      return double(r);
+  return 0;
+}
+
+void ca_set_rate(DevRef, double) {}
+
+// Only the rate the device runs at: it is set in the system's sound settings.
+std::vector<int> ca_rates(DevRef d)
+{
+  const double r = ca_rate(d);
+  return r > 0 ? std::vector<int>{int(r)} : std::vector<int>{};
+}
+
+std::vector<int> ca_frames(DevRef) { return {64, 128, 256, 512, 1024, 2048}; }
+
+#endif
+
 std::string join_ints(const std::vector<int>& v)
 {
   std::string s;
@@ -3015,7 +3109,7 @@ void namb_set_audio_prefs(int32_t rate, int32_t frames)
   g->want_rate = std::clamp(int(rate), 0, 384000);
   g->want_frames = std::clamp(int(frames), 16, 4096);
   std::error_code ec;
-  std::filesystem::create_directories(home_dir() + "/Library/Application Support/NAM Blood", ec);
+  std::filesystem::create_directories(namb_paths::config(), ec);
   nlohmann::json j{{"rate", g->want_rate}, {"frames", g->want_frames}};
   const std::string tmp = audio_file() + ".tmp";
   {
@@ -3025,7 +3119,7 @@ void namb_set_audio_prefs(int32_t rate, int32_t frames)
   std::filesystem::rename(tmp, audio_file(), ec);
 }
 
-static std::string eq_presets_file() { return home_dir() + "/Library/Application Support/NAM Blood/eq-presets.json"; }
+static std::string eq_presets_file() { return namb_paths::config() + "/eq-presets.json"; }
 
 static nlohmann::json eq_presets_read()
 {
@@ -3048,7 +3142,7 @@ static nlohmann::json eq_presets_read()
 static bool eq_presets_write(const nlohmann::json& list)
 {
   std::error_code ec;
-  std::filesystem::create_directories(home_dir() + "/Library/Application Support/NAM Blood", ec);
+  std::filesystem::create_directories(namb_paths::config(), ec);
   const std::string tmp = eq_presets_file() + ".tmp";
   {
     std::ofstream f(tmp, std::ios::trunc);
@@ -3133,9 +3227,9 @@ uint64_t namb_audio_rates(int32_t in_index, int32_t out_index, uint8_t* buf, siz
 {
   if (!g)
     return 0;
-  const AudioObjectID out_dev = ca_device(out_index, false), in_dev = ca_device(in_index, true);
+  const auto out_dev = ca_device(out_index, false), in_dev = ca_device(in_index, true);
   std::vector<int> rates = ca_rates(out_dev);
-  if (in_dev != kAudioObjectUnknown && in_dev != out_dev)
+  if (in_dev != kNoDevice && in_dev != out_dev)
   {
     const std::vector<int> ins = ca_rates(in_dev);
     std::vector<int> both;
@@ -3143,6 +3237,10 @@ uint64_t namb_audio_rates(int32_t in_index, int32_t out_index, uint8_t* buf, siz
       if (std::find(ins.begin(), ins.end(), r) != ins.end())
         both.push_back(r);
     rates = both;
+#if !defined(__APPLE__)
+    if (rates.empty())
+      rates = ca_rates(out_dev); // the input's rate is the system's business here
+#endif
   }
   return copy_out(join_ints(rates), buf, cap);
 }
@@ -3166,8 +3264,8 @@ int32_t namb_audio_start(int32_t in_index, int32_t out_index)
   // The interface runs at the player's rate; miniaudio converts to and from the engine's rate.
   if (g->want_rate > 0)
   {
-    const AudioObjectID out_dev = ca_device(out_index, false);
-    const AudioObjectID in_dev = ca_device(in_index, true);
+    const auto out_dev = ca_device(out_index, false);
+    const auto in_dev = ca_device(in_index, true);
     ca_set_rate(out_dev, double(g->want_rate));
     if (in_dev != out_dev)
       ca_set_rate(in_dev, double(g->want_rate));
@@ -3598,8 +3696,8 @@ namespace
 std::vector<namb_drums::Groove> grooves;
 bool grooves_loaded = false;
 
-std::string grooves_dir() { return home_dir() + "/Music/NAM Blood/Grooves"; }
-std::string drums_file() { return home_dir() + "/Library/Application Support/NAM Blood/drums.json"; }
+std::string grooves_dir() { return namb_paths::music() + "/Grooves"; }
+std::string drums_file() { return namb_paths::config() + "/drums.json"; }
 
 void load_grooves()
 {
@@ -3693,7 +3791,7 @@ void save_drums_if_dirty()
   if (!drums_standalone())
     return;
   std::error_code ec;
-  std::filesystem::create_directories(home_dir() + "/Library/Application Support/NAM Blood", ec);
+  std::filesystem::create_directories(namb_paths::config(), ec);
   std::ofstream(drums_file()) << drum_json(false).dump(2);
 }
 
@@ -3960,7 +4058,7 @@ void namb_host_transport(void* inst, int32_t state, double beats, double bpm)
 
 namespace {
 
-std::string midi_file() { return home_dir() + "/Library/Application Support/NAM Blood/midi.json"; }
+std::string midi_file() { return namb_paths::config() + "/midi.json"; }
 
 void midi_save(Engine& e)
 {
@@ -4096,10 +4194,12 @@ int midi_act(Engine& e, int status, int d1, int d2)
 }
 
 // The app listens to every MIDI source there is, and to new ones as they come.
-MIDIClientRef midi_client = 0;
-MIDIPortRef midi_port = 0;
 std::mutex midi_src_mu;
 std::vector<std::string> midi_src_names;
+
+#if defined(__APPLE__)
+MIDIClientRef midi_client = 0;
+MIDIPortRef midi_port = 0;
 
 void midi_connect_all()
 {
@@ -4156,6 +4256,178 @@ void midi_notify(const MIDINotification* n, void*)
     midi_connect_all();
 }
 
+int32_t midi_platform_open()
+{
+  if (midi_client != 0)
+    return 0;
+  if (MIDIClientCreate(CFSTR("NAM Blood"), midi_notify, nullptr, &midi_client) != noErr)
+    return -1;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  if (MIDIInputPortCreate(midi_client, CFSTR("in"), midi_read, nullptr, &midi_port) != noErr)
+    return -1;
+#pragma clang diagnostic pop
+  midi_connect_all();
+  return 0;
+}
+
+#elif defined(__linux__)
+// ALSA sequencer: one input port, connected to every readable port there is and to new ones
+// as the system announces them.
+snd_seq_t* midi_seq = nullptr;
+int midi_port = -1;
+
+void midi_connect_all()
+{
+  std::vector<std::string> names;
+  snd_seq_client_info_t* ci;
+  snd_seq_port_info_t* pi;
+  snd_seq_client_info_alloca(&ci);
+  snd_seq_port_info_alloca(&pi);
+  const int me = snd_seq_client_id(midi_seq);
+  snd_seq_client_info_set_client(ci, -1);
+  while (snd_seq_query_next_client(midi_seq, ci) >= 0)
+  {
+    const int client = snd_seq_client_info_get_client(ci);
+    if (client == me || client == SND_SEQ_CLIENT_SYSTEM)
+      continue;
+    snd_seq_port_info_set_client(pi, client);
+    snd_seq_port_info_set_port(pi, -1);
+    while (snd_seq_query_next_port(midi_seq, pi) >= 0)
+    {
+      const unsigned caps = snd_seq_port_info_get_capability(pi);
+      const unsigned want = SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ;
+      if ((caps & want) != want || (snd_seq_port_info_get_type(pi) & SND_SEQ_PORT_TYPE_MIDI_GENERIC) == 0)
+        continue;
+      snd_seq_connect_from(midi_seq, midi_port, client, snd_seq_port_info_get_port(pi)); // fails harmlessly when connected
+      names.push_back(snd_seq_port_info_get_name(pi));
+    }
+  }
+  std::lock_guard<std::mutex> lock(midi_src_mu);
+  midi_src_names = std::move(names);
+}
+
+void midi_thread()
+{
+  for (;;)
+  {
+    snd_seq_event_t* ev = nullptr;
+    if (snd_seq_event_input(midi_seq, &ev) < 0 || ev == nullptr)
+      continue;
+    if (g == nullptr)
+      continue;
+    switch (ev->type)
+    {
+    case SND_SEQ_EVENT_CONTROLLER:
+      midi_act(*g, 0xB0 | (ev->data.control.channel & 15), int(ev->data.control.param) & 127, int(ev->data.control.value) & 127);
+      break;
+    case SND_SEQ_EVENT_PGMCHANGE:
+      midi_act(*g, 0xC0 | (ev->data.control.channel & 15), int(ev->data.control.value) & 127, 0);
+      break;
+    case SND_SEQ_EVENT_NOTEON:
+      midi_act(*g, 0x90 | (ev->data.note.channel & 15), ev->data.note.note & 127, ev->data.note.velocity & 127);
+      break;
+    case SND_SEQ_EVENT_NOTEOFF:
+      midi_act(*g, 0x80 | (ev->data.note.channel & 15), ev->data.note.note & 127, ev->data.note.velocity & 127);
+      break;
+    case SND_SEQ_EVENT_PORT_START:
+    case SND_SEQ_EVENT_PORT_EXIT:
+    case SND_SEQ_EVENT_CLIENT_START:
+    case SND_SEQ_EVENT_CLIENT_EXIT:
+      midi_connect_all();
+      break;
+    default:
+      break;
+    }
+  }
+}
+
+int32_t midi_platform_open()
+{
+  if (midi_seq != nullptr)
+    return 0;
+  if (snd_seq_open(&midi_seq, "default", SND_SEQ_OPEN_INPUT, 0) < 0)
+  {
+    midi_seq = nullptr;
+    return -1;
+  }
+  snd_seq_set_client_name(midi_seq, "NAM Blood");
+  midi_port = snd_seq_create_simple_port(midi_seq, "in", SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE,
+                                         SND_SEQ_PORT_TYPE_MIDI_GENERIC | SND_SEQ_PORT_TYPE_APPLICATION);
+  if (midi_port < 0)
+    return -1;
+  snd_seq_connect_from(midi_seq, midi_port, SND_SEQ_CLIENT_SYSTEM, SND_SEQ_PORT_SYSTEM_ANNOUNCE);
+  midi_connect_all();
+  std::thread(midi_thread).detach();
+  return 0;
+}
+
+#elif defined(_WIN32)
+// WinMM: every MIDI input there is, looked for again every few seconds.
+std::mutex midi_dev_mu;
+std::vector<HMIDIIN> midi_ins;
+bool midi_started = false;
+
+void CALLBACK midi_in_proc(HMIDIIN, UINT msg, DWORD_PTR, DWORD_PTR p1, DWORD_PTR)
+{
+  if (msg != MIM_DATA || g == nullptr)
+    return;
+  const int status = int(p1 & 0xFF), d1 = int((p1 >> 8) & 0x7F), d2 = int((p1 >> 16) & 0x7F);
+  if (status >= 0x80 && status < 0xF0)
+    midi_act(*g, status, d1, d2);
+}
+
+void midi_connect_all()
+{
+  std::lock_guard<std::mutex> dev(midi_dev_mu);
+  const UINT n = midiInGetNumDevs();
+  if (n == midi_ins.size())
+    return;
+  for (HMIDIIN h : midi_ins)
+  {
+    midiInStop(h);
+    midiInClose(h);
+  }
+  midi_ins.clear();
+  std::vector<std::string> names;
+  for (UINT i = 0; i < n; ++i)
+  {
+    MIDIINCAPSW caps{};
+    if (midiInGetDevCapsW(i, &caps, sizeof caps) != MMSYSERR_NOERROR)
+      continue;
+    char name[128] = {};
+    WideCharToMultiByte(CP_UTF8, 0, caps.szPname, -1, name, sizeof name, nullptr, nullptr);
+    HMIDIIN h = nullptr;
+    if (midiInOpen(&h, i, DWORD_PTR(&midi_in_proc), 0, CALLBACK_FUNCTION) != MMSYSERR_NOERROR)
+      continue;
+    midiInStart(h);
+    midi_ins.push_back(h);
+    names.push_back(name);
+  }
+  std::lock_guard<std::mutex> lock(midi_src_mu);
+  midi_src_names = std::move(names);
+}
+
+int32_t midi_platform_open()
+{
+  if (midi_started)
+    return 0;
+  midi_started = true;
+  midi_connect_all();
+  std::thread([] {
+    for (;;)
+    {
+      std::this_thread::sleep_for(std::chrono::seconds(3));
+      midi_connect_all();
+    }
+  }).detach();
+  return 0;
+}
+
+#else
+int32_t midi_platform_open() { return -1; }
+#endif
+
 void midi_load(Engine& e)
 {
   try
@@ -4187,20 +4459,7 @@ void midi_load(Engine& e)
 
 extern "C" {
 
-int32_t namb_midi_open(void)
-{
-  if (midi_client != 0)
-    return 0;
-  if (MIDIClientCreate(CFSTR("NAM Blood"), midi_notify, nullptr, &midi_client) != noErr)
-    return -1;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  if (MIDIInputPortCreate(midi_client, CFSTR("in"), midi_read, nullptr, &midi_port) != noErr)
-    return -1;
-#pragma clang diagnostic pop
-  midi_connect_all();
-  return 0;
-}
+int32_t namb_midi_open(void) { return midi_platform_open(); }
 
 uint64_t namb_midi_sources(uint8_t* buf, size_t cap)
 {
@@ -4333,7 +4592,7 @@ void namb_midi_reload(void)
 
 namespace {
 
-std::string sounds_file() { return home_dir() + "/Library/Application Support/NAM Blood/sounds.json"; }
+std::string sounds_file() { return namb_paths::config() + "/sounds.json"; }
 
 void sounds_save()
 {

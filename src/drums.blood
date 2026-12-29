@@ -246,7 +246,7 @@ priv fn drum_play_button(s: App, mut v: ui.View<Msg>, size: f32) {
     v.col("play", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(Msg.DrumPlay)
         v.describe_click_label(if on { "Stop the drums" } else { "Play the drums" })
-        v.system_symbol("icon", if on { "stop.fill" } else { "play.fill" }, size * 0.5, size * 0.36, 6u8, .Color { color: c_text() })
+        sf_icon(mut v, "icon", if on { "stop.fill" } else { "play.fill" }, size * 0.5, size * 0.36, 6u8, .Color { color: c_text() })
     }
 }
 
@@ -302,7 +302,7 @@ pub fn draw_drum_strip(s: App, mut v: ui.View<Msg>) {
                     txt(mut v, "name", shorten(d.name, 18), 12.0, ui.FACE_SEMIBOLD, c_text())
                     txt(mut v, "tempo", drum_tempo_text(s), 10.0, ui.FACE_MEDIUM, c_muted())
                 }
-                v.system_symbol("more", "chevron.up.chevron.down", 14.0, 10.0, 5u8, .Color { color: c_muted() })
+                sf_icon(mut v, "more", "chevron.up.chevron.down", 14.0, 10.0, 5u8, .Color { color: c_muted() })
             }
             // Fill: the drums play the groove's fill through the next bar, then carry on.
             let lit = drum_fill_waiting(d) || drum_in_fill(d)
@@ -457,7 +457,7 @@ priv fn drum_action(mut v: ui.View<Msg>, key: str, label: str, symbol: str, lit:
     })
     v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, style: st }) { mut v =>
         v.on_click(move msg)
-        if !symbol.is_empty() { v.system_symbol("i", symbol, 13.0, 13.0, 5u8, .Color { color: if lit { c_text() } else { c_soft() } }) }
+        if !symbol.is_empty() { sf_icon(mut v, "i", symbol, 13.0, 13.0, 5u8, .Color { color: if lit { c_text() } else { c_soft() } }) }
         txt(mut v, "t", label, 13.0, ui.FACE_SEMIBOLD, if lit { c_text() } else { c_soft() })
     }
 }
@@ -472,7 +472,7 @@ priv fn drum_close(mut v: ui.View<Msg>) {
     v.col("close", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(Msg.DrumWindow { open: false })
         v.describe_click_label("Close the drums")
-        v.system_symbol("x", "xmark", 13.0, 13.0, 5u8, .Color { color: c_muted() })
+        sf_icon(mut v, "x", "xmark", 13.0, 13.0, 5u8, .Color { color: c_muted() })
     }
 }
 

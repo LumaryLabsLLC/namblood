@@ -135,7 +135,7 @@ pub fn main() -> u8 {
             s.drums.sounds_open = true
             s.drums.sounds = namblood.parse_drum_sounds("/Samples/Studio Kit/Kick Sub 01.wav\n/Samples/Studio Kit/Snare Tight 01.wav\t/Samples/Studio Kit/Snare Tight 02.wav\t/Samples/Studio Kit/Snare Tight 03.wav\n\n\n/Samples/Studio Kit/HH Closed.wav\n")
         }
-        if mode == "menu" { s.sel = .Some(1); s.menu = .Some(namblood.BlockMenu { ix: 1, x: 380.0, y: 210.0 }) }
+        if mode == "menu" { s.sel = .Some(1); s.menu = .Some(namblood.BlockMenu { ix: 1, x: 262.0, y: 172.0 }) }
         if mode == "tuner" || mode == "tunerdig" || mode == "tunerflat" {
             s.tuner.open = true
             s.tuner.style = if mode == "tunerdig" { namblood.TUNER_DIGITAL } else { namblood.TUNER_NEEDLE }
