@@ -70,7 +70,7 @@ then: EQ → output gain → limiter
 - **Footer:** **TUNER**, **MIDI**, **TAP** with the tempo, and **METRONOME** (see below). Errors show at its right end; routine changes don't need a message.
 - The window opens at 1280 × 900 (at 100%) and resizes down to 1180 × 720, the smallest that still fits the grid, the block editor and the master strip. Drag the top bar to move it; double-click it to zoom. **⌘+ / ⌘− / ⌘0** (or the − 100% + control in the top bar, or Settings → Interface) zoom the whole interface from 80% to 200%; the window grows with it, up to the size of the screen.
 - **Typing values:** click the number under any knob, type a value and press Return (Esc cancels). Units are optional: `-6`, `-6 dB`, `2.5k`, `80%`, `L30` / `R30` / `C` for pan, `off` for the gate and the cuts.
-- **Presets** are in the chain's header: pick one from the menu, **Save…** or **Open…**. An **Edited** dot shows a preset changed since it was loaded or saved. Audio devices are in Settings (⌘,).
+- **Presets** are in the chain's header: pick one from the menu, **Save…** or **Open…**. An **Edited** dot shows a preset changed since it was loaded or saved. Audio devices, the **sample rate** and the **audio buffer size** are in Settings (⌘,). The rate and buffer lists show what your interface supports, and the choice is kept for next time.
 - **Undo:** ⌘Z undoes and ⇧⌘Z redoes any change to the rig (up to 50 steps), also from the arrows in the chain's header.
 - Each block has on/off, input and output gain (±24 dB), wet mix, and (for captures) loudness normalize to −18 dB. Output gain applies after the wet/dry blend.
 - Each block shows the controls that suit what it is. They are real DSP on the block's processed signal, not knobs inside the capture (a NAM capture is a fixed snapshot of the gear):
@@ -81,7 +81,7 @@ then: EQ → output gain → limiter
   - **Outboard / experimental**: Input, Low cut, High cut, Mix, Output.
 - IRs are scaled to unit energy; a cab-length IR (≤ 1 s, or a TONE3000 "cab" tone) gets a further −18 dB.
 - The gate listens to the clean input and applies after the last capture on each signal path, where amp hiss appears. Bass/mid/treble use the TONE3000 plugin's voicing.
-- 48 kHz, 128-frame buffers. Blocks are swapped without the audio thread allocating or locking.
+- The models run at 48 kHz. The interface runs at the sample rate you pick (it is set on the device), and audio is converted between the two. The buffer size is yours to pick, from 16 to 2048 samples. Blocks are swapped without the audio thread allocating or locking.
 
 
 ## Tempo and metronome

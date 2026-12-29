@@ -47,6 +47,12 @@ pub extern service Namb {
     fn load_di(path: [u8]) -> i32 = "namb_load_di"
     fn device_count(capture: i32) -> i32 = "namb_device_count"
     fn device_name(capture: i32, index: i32, mut buf: [u8]) -> u64 = "namb_device_name"
+    fn audio_pref_rate() -> i32 = "namb_audio_pref_rate"
+    fn audio_pref_frames() -> i32 = "namb_audio_pref_frames"
+    fn set_audio_prefs(rate: i32, frames: i32) = "namb_set_audio_prefs"
+    fn audio_rates(in_index: i32, out_index: i32, mut buf: [u8]) -> u64 = "namb_audio_rates"
+    fn audio_buffer_sizes(out_index: i32, mut buf: [u8]) -> u64 = "namb_audio_buffer_sizes"
+    fn audio_device_rate(out_index: i32) -> i32 = "namb_audio_device_rate"
     fn refresh_devices() -> i32 = "namb_refresh_devices"
     fn audio_start(in_index: i32, out_index: i32) -> i32 = "namb_audio_start"
     fn audio_stop() = "namb_audio_stop"
@@ -202,6 +208,26 @@ pub fn device_names(capture: bool) -> Vec<str> needs { Namb } {
 pub fn block_info_text(ix: u64) -> str needs { Namb } {
     let i = ix.to_i32()
     read_text { mut b => Namb.block_info(i, mut b) }
+}
+
+/// Numbers the engine lists one per line.
+pub fn number_lines(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for line in text.split("\n") {
+        let n = std.num.parse_u64(line) ?? 0
+        if n > 0 { out.push(n) }
+    }
+    out
+}
+
+/// The sample rates both chosen devices offer (-1 is the system default).
+pub fn audio_rate_list(in_index: i32, out_index: i32) -> Vec<u64> needs { Namb } {
+    number_lines(read_text { mut b => Namb.audio_rates(in_index, out_index, mut b) })
+}
+
+/// The buffer sizes the chosen output allows.
+pub fn audio_frame_list(out_index: i32) -> Vec<u64> needs { Namb } {
+    number_lines(read_text { mut b => Namb.audio_buffer_sizes(out_index, mut b) })
 }
 
 pub fn drum_sounds_text() -> str needs { Namb } { read_text { mut b => Namb.drum_sounds(mut b) } }

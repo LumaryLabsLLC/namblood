@@ -40,6 +40,7 @@
 #include "namb_tuner.h"
 
 #include <CoreMIDI/CoreMIDI.h>
+#include <CoreAudio/CoreAudio.h>
 
 namespace
 {
@@ -489,6 +490,9 @@ struct Engine
   bool running = false;
   bool output_only = false;
   int32_t last_in = -1, last_out = -1;
+  // The player's audio settings (audio.json): the rate to set the interface to (0 leaves it as
+  // it is) and the buffer size in frames. The engine itself always runs at kRate.
+  int32_t want_rate = 0, want_frames = 128;
 
   std::vector<ma_device_info> inputs, outputs;
 
@@ -1327,6 +1331,7 @@ struct Engine
 Engine* g = nullptr;
 
 void midi_load(Engine& e);
+void audio_prefs_load(Engine& e);
 
 void set_error(const std::string& msg)
 {
@@ -2002,6 +2007,7 @@ int32_t namb_init(void)
   g = new Engine();
   load_drums();
   midi_load(*g);
+  audio_prefs_load(*g);
   namb_drum_sounds_reload();
   g->context_ok = ma_context_init(nullptr, 0, nullptr, &g->context) == MA_SUCCESS;
   if (!g->context_ok)
@@ -2730,6 +2736,170 @@ uint64_t namb_device_name(int32_t capture, int32_t index, uint8_t* buf, size_t c
   return copy_out(list[size_t(index)].name, buf, cap);
 }
 
+} // extern "C"
+
+namespace
+{
+std::string audio_file() { return home_dir() + "/Library/Application Support/NAM Blood/audio.json"; }
+
+void audio_prefs_load(Engine& e)
+{
+  std::ifstream f(audio_file());
+  if (!f)
+    return;
+  try
+  {
+    nlohmann::json j;
+    f >> j;
+    e.want_rate = std::clamp(j.value("rate", 0), 0, 384000);
+    e.want_frames = std::clamp(j.value("frames", 128), 16, 4096);
+  }
+  catch (...)
+  {
+  }
+}
+
+// A Core Audio device for an index in the device lists, or the system default for -1.
+AudioObjectID ca_device(int32_t index, bool capture)
+{
+  const auto& list = capture ? g->inputs : g->outputs;
+  if (index >= 0 && size_t(index) < list.size())
+  {
+    CFStringRef uid = CFStringCreateWithCString(nullptr, list[size_t(index)].id.coreaudio, kCFStringEncodingUTF8);
+    AudioObjectID dev = kAudioObjectUnknown;
+    UInt32 size = sizeof dev;
+    AudioObjectPropertyAddress a{kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof uid, &uid, &size, &dev);
+    CFRelease(uid);
+    return dev;
+  }
+  AudioObjectID dev = kAudioObjectUnknown;
+  UInt32 size = sizeof dev;
+  AudioObjectPropertyAddress a{capture ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
+                               kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, 0, nullptr, &size, &dev);
+  return dev;
+}
+
+double ca_rate(AudioObjectID dev)
+{
+  Float64 rate = 0;
+  UInt32 size = sizeof rate;
+  AudioObjectPropertyAddress a{kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  if (dev == kAudioObjectUnknown || AudioObjectGetPropertyData(dev, &a, 0, nullptr, &size, &rate) != noErr)
+    return 0;
+  return rate;
+}
+
+// Sets the interface's rate and waits (up to a second) for it to take.
+void ca_set_rate(AudioObjectID dev, double rate)
+{
+  if (dev == kAudioObjectUnknown || std::fabs(ca_rate(dev) - rate) < 0.5)
+    return;
+  Float64 r = rate;
+  AudioObjectPropertyAddress a{kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  if (AudioObjectSetPropertyData(dev, &a, 0, nullptr, sizeof r, &r) != noErr)
+    return;
+  for (int i = 0; i < 100 && std::fabs(ca_rate(dev) - rate) > 0.5; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+}
+
+// The rates a device offers, from the common ones.
+std::vector<int> ca_rates(AudioObjectID dev)
+{
+  std::vector<int> out;
+  AudioObjectPropertyAddress a{kAudioDevicePropertyAvailableNominalSampleRates, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  UInt32 size = 0;
+  if (dev == kAudioObjectUnknown || AudioObjectGetPropertyDataSize(dev, &a, 0, nullptr, &size) != noErr || size == 0)
+    return out;
+  std::vector<AudioValueRange> ranges(size / sizeof(AudioValueRange));
+  if (AudioObjectGetPropertyData(dev, &a, 0, nullptr, &size, ranges.data()) != noErr)
+    return out;
+  for (int r : {44100, 48000, 88200, 96000, 176400, 192000})
+    for (const auto& v : ranges)
+      if (r >= v.mMinimum - 0.5 && r <= v.mMaximum + 0.5)
+      {
+        out.push_back(r);
+        break;
+      }
+  return out;
+}
+
+// The buffer sizes a device allows, from the powers of two.
+std::vector<int> ca_frames(AudioObjectID dev)
+{
+  std::vector<int> out;
+  AudioValueRange range{16, 4096};
+  UInt32 size = sizeof range;
+  AudioObjectPropertyAddress a{kAudioDevicePropertyBufferFrameSizeRange, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  if (dev != kAudioObjectUnknown)
+    AudioObjectGetPropertyData(dev, &a, 0, nullptr, &size, &range);
+  for (int f : {16, 32, 64, 128, 256, 512, 1024, 2048})
+    if (f >= range.mMinimum && f <= range.mMaximum)
+      out.push_back(f);
+  return out;
+}
+
+std::string join_ints(const std::vector<int>& v)
+{
+  std::string s;
+  for (int x : v)
+    s += std::to_string(x) + "\n";
+  return s;
+}
+} // namespace
+
+extern "C" {
+
+// The player's audio settings: rate 0 leaves the interface's rate as it is.
+int32_t namb_audio_pref_rate(void) { return g ? g->want_rate : 0; }
+int32_t namb_audio_pref_frames(void) { return g ? g->want_frames : 128; }
+
+void namb_set_audio_prefs(int32_t rate, int32_t frames)
+{
+  if (!g)
+    return;
+  g->want_rate = std::clamp(int(rate), 0, 384000);
+  g->want_frames = std::clamp(int(frames), 16, 4096);
+  std::error_code ec;
+  std::filesystem::create_directories(home_dir() + "/Library/Application Support/NAM Blood", ec);
+  nlohmann::json j{{"rate", g->want_rate}, {"frames", g->want_frames}};
+  const std::string tmp = audio_file() + ".tmp";
+  {
+    std::ofstream f(tmp, std::ios::trunc);
+    f << j.dump(2) << "\n";
+  }
+  std::filesystem::rename(tmp, audio_file(), ec);
+}
+
+// One per line: the rates the chosen output (and input, when it is another device) both offer.
+uint64_t namb_audio_rates(int32_t in_index, int32_t out_index, uint8_t* buf, size_t cap)
+{
+  if (!g)
+    return 0;
+  const AudioObjectID out_dev = ca_device(out_index, false), in_dev = ca_device(in_index, true);
+  std::vector<int> rates = ca_rates(out_dev);
+  if (in_dev != kAudioObjectUnknown && in_dev != out_dev)
+  {
+    const std::vector<int> ins = ca_rates(in_dev);
+    std::vector<int> both;
+    for (int r : rates)
+      if (std::find(ins.begin(), ins.end(), r) != ins.end())
+        both.push_back(r);
+    rates = both;
+  }
+  return copy_out(join_ints(rates), buf, cap);
+}
+
+// One per line: the buffer sizes the chosen output allows.
+uint64_t namb_audio_buffer_sizes(int32_t out_index, uint8_t* buf, size_t cap)
+{
+  return g ? copy_out(join_ints(ca_frames(ca_device(out_index, false))), buf, cap) : 0;
+}
+
+// The chosen output's rate right now, whether or not audio runs.
+int32_t namb_audio_device_rate(int32_t out_index) { return g ? int32_t(std::lround(ca_rate(ca_device(out_index, false)))) : 0; }
+
 int32_t namb_audio_start(int32_t in_index, int32_t out_index)
 {
   if (namb_init() != 0 && g == nullptr)
@@ -2737,11 +2907,20 @@ int32_t namb_audio_start(int32_t in_index, int32_t out_index)
   namb_audio_stop();
   g->last_in = in_index;
   g->last_out = out_index;
+  // The interface runs at the player's rate; miniaudio converts to and from the engine's rate.
+  if (g->want_rate > 0)
+  {
+    const AudioObjectID out_dev = ca_device(out_index, false);
+    const AudioObjectID in_dev = ca_device(in_index, true);
+    ca_set_rate(out_dev, double(g->want_rate));
+    if (in_dev != out_dev)
+      ca_set_rate(in_dev, double(g->want_rate));
+  }
 
   auto make = [&](ma_device_type type) {
     ma_device_config cfg = ma_device_config_init(type);
     cfg.sampleRate = ma_uint32(kRate);
-    cfg.periodSizeInFrames = 128;
+    cfg.periodSizeInFrames = ma_uint32(std::clamp(g->want_frames, 16, 4096));
     cfg.performanceProfile = ma_performance_profile_low_latency;
     cfg.dataCallback = data_callback;
     cfg.pUserData = g;
@@ -2843,8 +3022,8 @@ double namb_meter(int32_t id)
     case NAMB_M_OUT_DB: return g->m_out.load();
     case NAMB_M_GATE_DB: return g->m_gate.load();
     case NAMB_M_CPU: return g->m_cpu.load();
-    case NAMB_M_RATE: return g->hosted ? (g->running ? g->io.rate : 0.0) : (g->running ? kRate : 0.0);
-    case NAMB_M_BLOCK: return g->running ? double(g->period.load()) : 0.0;
+    case NAMB_M_RATE: return g->hosted ? (g->running ? g->io.rate : 0.0) : (g->running ? double(g->device.playback.internalSampleRate) : 0.0);
+    case NAMB_M_BLOCK: return g->hosted ? (g->running ? double(g->period.load()) : 0.0) : (g->running ? double(g->device.playback.internalPeriodSizeInFrames) : 0.0);
     case NAMB_M_DI_POS: return g->m_di.load();
     case NAMB_M_XRUNS: return double(g->xruns.load());
     case NAMB_M_DRUM_POS: return g->running ? double(g->drums.pos_meter.load()) : -1.0;

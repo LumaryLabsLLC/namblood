@@ -795,3 +795,15 @@ test "dragging a block up a little turns it off, and back down turns it on" {
     assert s.chain[1].row == 0
     assert s.chain[1].enabled
 }
+
+test "audio settings label buffers in samples and milliseconds" {
+    assert frames_label(512, 44100) == "512 samples (11.6 ms)"
+    assert frames_label(128, 48000) == "128 samples (2.7 ms)"
+    assert frames_label(256, 0) == "256 samples"
+    assert rate_label(96000) == "96000 Hz"
+    assert number_lines("44100\n48000\n\nx\n96000\n") == [44100, 48000, 96000]
+    let s = App { device_rate: 44100 }
+    assert audio_rate_shown(s) == 44100
+    s.audio_rate = 96000
+    assert audio_rate_shown(s) == 96000
+}

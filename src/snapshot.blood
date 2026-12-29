@@ -76,6 +76,14 @@ pub fn main() -> u8 {
             let b = s.chain[0].clone()
             s.drag = .Some(namblood.ChainDrag { from: 0, row: b.row, col: b.col, to_row: b.row, to_col: b.col, cell_w: 100.0, cell_h: 70.0, lift: -1, dy: -22.0 })
         }
+        if mode == "settings" || mode == "rates" {
+            s.settings = true
+            s.rate_list = [44100, 48000, 88200, 96000]
+            s.frame_list = [32, 64, 128, 256, 512, 1024]
+            s.device_rate = 44100
+            s.audio_frames = 512
+            s.rate_open = mode == "rates"
+        }
         if mode == "metro" { s.metro = true; s.metro_beat = 0 }
         if mode == "midi" {
             s.sel = .None

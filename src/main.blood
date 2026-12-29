@@ -281,6 +281,15 @@ pub struct App {
     pub out_sel: Option<u64> = .None
     pub in_open: bool = false
     pub out_open: bool = false
+    /// The audio settings: the rate to run the interface at (0 keeps its own) and the buffer
+    /// size, with what the chosen devices offer.
+    pub audio_rate: u64 = 0
+    pub audio_frames: u64 = 128
+    pub rate_list: Vec<u64> = []
+    pub frame_list: Vec<u64> = []
+    pub device_rate: u64 = 0
+    pub rate_open: bool = false
+    pub frames_open: bool = false
     pub meters: Meters = Meters {}
     pub lib: Library = Library {}
     pub drums: Drums = Drums {}
@@ -323,6 +332,10 @@ pub enum Msg {
     PickInput { ix: u64 }
     PickOutput { ix: u64 }
     RefreshDevices
+    OpenRates
+    OpenFrames
+    PickRate { ix: u64 }
+    PickFrames { ix: u64 }
     // TONE3000
     LibTab { ix: u64 }
     LibPage { next: bool }
@@ -2159,8 +2172,8 @@ priv fn draw_settings(s: App, mut v: ui.View<Msg>) {
                 }
                 settings_section(mut v, "engine", "Engine") { mut v =>
                     let info = if s.running {
-                        "${fixed1(s.meters.rate / 1000.0)} kHz  ·  ${s.meters.block.to_u64()} frames  ·  DSP ${fixed1(s.meters.cpu)}%"
-                    } else { "48 kHz  ·  128-frame blocks" }
+                        "Interface ${fixed1(s.meters.rate / 1000.0)} kHz  ·  ${s.meters.block.to_u64()}-sample buffer  ·  DSP ${fixed1(s.meters.cpu)}%"
+                    } else { "Models run at 48 kHz" }
                     settings_row(mut v, "rate", "Processing", info) { mut v => {} }
                     if s.linked {
                         settings_row(mut v, "power", "Audio", "From the plugin in ${if s.link_host.is_empty() { "your DAW" } else { s.link_host.clone() }}") { mut v => {} }
@@ -2251,6 +2264,26 @@ priv fn draw_io(s: App, mut v: ui.View<Msg>) {
         }
         txt(mut v, "o", "Output", 11.0, ui.FACE_MEDIUM, c_muted())
         ui.kit.select(mut v, "outdev", "System default", s.outputs, s.out_sel, s.out_open, .Dark, Msg.OpenOutputs) { ix => Msg.PickOutput { ix } }
+        // The interface's rate and buffer. The models always run at 48 kHz; other rates are
+        // converted on the way in and out.
+        let rate = audio_rate_shown(s)
+        let rates: Vec<str> = []
+        let rate_at: Option<u64> = .None
+        for i in 0..s.rate_list.len() {
+            rates.push(rate_label(s.rate_list[i]))
+            if s.rate_list[i] == rate { rate_at = .Some(i) }
+        }
+        txt(mut v, "rl", "Sample rate", 11.0, ui.FACE_MEDIUM, c_muted())
+        ui.kit.select(mut v, "rate", if rate > 0 { rate_label(rate) } else { "Interface default" }, rates, rate_at, s.rate_open, .Dark, Msg.OpenRates) { ix => Msg.PickRate { ix } }
+        let sizes: Vec<str> = []
+        let size_at: Option<u64> = .None
+        for i in 0..s.frame_list.len() {
+            sizes.push(frames_label(s.frame_list[i], rate))
+            if s.frame_list[i] == s.audio_frames { size_at = .Some(i) }
+        }
+        txt(mut v, "bl", "Audio buffer size", 11.0, ui.FACE_MEDIUM, c_muted())
+        ui.kit.select(mut v, "frames", frames_label(s.audio_frames, rate), sizes, size_at, s.frames_open, .Dark, Msg.OpenFrames) { ix => Msg.PickFrames { ix } }
+        txt(mut v, "note", "Smaller buffers answer faster and work the computer harder. The models run at 48 kHz; other rates are converted.", 12.0, ui.FACE_REGULAR, c_muted())
         if s.output_only {
             txt(mut v, "warn", "No input (or microphone access denied): playing the DI loop.", 12.0, ui.FACE_REGULAR, c_warn())
         }
@@ -2580,6 +2613,26 @@ priv fn link_poll(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
     if (bits & 4i32) != 0i32 { Namb.window_front() }
     if s.link_host.is_empty() { s.link_host = link_host_text() }
     if (bits & 2i32) != 0i32 { cmds.quit() }
+}
+
+/// What the chosen devices offer, and the output's rate now.
+priv fn read_audio_options(mut s: App) needs { Namb } {
+    let i = device_index(s.in_sel)
+    let o = device_index(s.out_sel)
+    s.rate_list = audio_rate_list(i, o)
+    s.frame_list = audio_frame_list(o)
+    s.device_rate = std.num.max<i32>(Namb.audio_device_rate(o), 0i32).to_u64()
+}
+
+/// The rate the interface runs at: the player's choice, or its own.
+pub fn audio_rate_shown(s: App) -> u64 { if s.audio_rate > 0 { s.audio_rate } else { s.device_rate } }
+
+pub fn rate_label(rate: u64) -> str { "${rate} Hz" }
+
+/// "512 samples (11.6 ms)": the buffer, and how long it lasts at `rate`.
+pub fn frames_label(frames: u64, rate: u64) -> str {
+    if rate == 0 { return "${frames} samples" }
+    "${frames} samples (${fixed1(frames.to_f32() * 1000.0 / rate.to_f32())} ms)"
 }
 
 priv fn restart_if_running(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
@@ -3548,20 +3601,53 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
         Msg.OpenInputs => {
             s.in_open = !s.in_open
             s.out_open = false
+            s.rate_open = false
+            s.frames_open = false
+        }
+        Msg.OpenRates => {
+            s.rate_open = !s.rate_open
+            s.frames_open = false
+            s.in_open = false
+            s.out_open = false
+        }
+        Msg.OpenFrames => {
+            s.frames_open = !s.frames_open
+            s.rate_open = false
+            s.in_open = false
+            s.out_open = false
+        }
+        Msg.PickRate { ix } => {
+            s.rate_open = false
+            let .Some(r) = s.rate_list.get_cloned(ix) else { return }
+            s.audio_rate = r
+            Namb.set_audio_prefs(s.audio_rate.to_i32(), s.audio_frames.to_i32())
+            restart_if_running(mut s, mut cmds)
+            read_audio_options(mut s)
+        }
+        Msg.PickFrames { ix } => {
+            s.frames_open = false
+            let .Some(f) = s.frame_list.get_cloned(ix) else { return }
+            s.audio_frames = f
+            Namb.set_audio_prefs(s.audio_rate.to_i32(), s.audio_frames.to_i32())
+            restart_if_running(mut s, mut cmds)
         }
         Msg.OpenOutputs => {
             s.out_open = !s.out_open
             s.in_open = false
+            s.rate_open = false
+            s.frames_open = false
         }
         Msg.PickInput { ix } => {
             s.in_sel = .Some(ix)
             s.in_open = false
             restart_if_running(mut s, mut cmds)
+            read_audio_options(mut s)
         }
         Msg.PickOutput { ix } => {
             s.out_sel = .Some(ix)
             s.out_open = false
             restart_if_running(mut s, mut cmds)
+            read_audio_options(mut s)
         }
         Msg.RefreshDevices => {
             let _ = Namb.refresh_devices()
@@ -3569,6 +3655,7 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             s.outputs = device_names(false)
             s.in_sel = .None
             s.out_sel = .None
+            read_audio_options(mut s)
             say(mut s, "Found ${s.inputs.len()} inputs and ${s.outputs.len()} outputs.")
         }
         Msg.SearchDraft { text } => {
@@ -3583,7 +3670,10 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
         Msg.Heartbeat => {}
         Msg.ShowSettings { open } => {
             s.settings = open
-            if open { read_folders(mut s) }
+            if open {
+                read_folders(mut s)
+                if !s.linked { read_audio_options(mut s) }
+            }
         }
         Msg.RevealFolder { which } => {
             if T3k.reveal_folder(which.to_i32()) != 0i32 { complain(mut s, "Could not open the folder.") }
@@ -3791,6 +3881,8 @@ pub fn initial_state() -> App needs { Namb, T3k } {
     if Namb.init() != 0i32 { complain(mut s, engine_error()) }
     s.inputs = device_names(true)
     s.outputs = device_names(false)
+    s.audio_rate = std.num.max<i32>(Namb.audio_pref_rate(), 0i32).to_u64()
+    s.audio_frames = std.num.max<i32>(Namb.audio_pref_frames(), 16i32).to_u64()
     s.zoom = Namb.ui_zoom().to_u64()
     let link = link_arg_text()
     if !link.is_empty() {

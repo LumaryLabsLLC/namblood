@@ -301,6 +301,17 @@ int32_t namb_window_drag(int32_t phase);
 // Resizes the window's content to w x h points (within its screen) and centers it. Main thread.
 int32_t namb_window_size(double w, double h);
 // The interface zoom, in percent (50..200), kept across launches.
+/* Audio settings: the rate to set the interface to (0 leaves it), and the buffer size in frames.
+   Saved in audio.json; they apply the next time audio starts. */
+int32_t namb_audio_pref_rate(void);
+int32_t namb_audio_pref_frames(void);
+void namb_set_audio_prefs(int32_t rate, int32_t frames);
+/* One per line: the rates both chosen devices offer, and the buffer sizes the output allows
+   (-1 is the system default device). */
+uint64_t namb_audio_rates(int32_t in_index, int32_t out_index, uint8_t* buf, size_t cap);
+uint64_t namb_audio_buffer_sizes(int32_t out_index, uint8_t* buf, size_t cap);
+/* The output's rate right now. */
+int32_t namb_audio_device_rate(int32_t out_index);
 int32_t namb_ui_zoom(void);
 void namb_set_ui_zoom(int32_t pct);
 
