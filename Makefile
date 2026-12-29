@@ -21,7 +21,7 @@ APP      := build/NAM Blood.app
 OPT      := -O3 -DNDEBUG -fno-math-errno -mmacosx-version-min=15.0
 CXXFLAGS := -std=c++20 -stdlib=libc++ $(OPT) -DNAM_ENABLE_A2_FAST \
             -isystem $(NAM)/Dependencies/eigen -I$(NAM)/Dependencies/nlohmann -I$(NAM) -Inative \
-            -Wno-deprecated-declarations
+            -Wno-deprecated-declarations -DNAMB_ASSETS_DIR='"$(CURDIR)/assets"'
 CFLAGS   := -std=c11 $(OPT) -Inative
 
 NAM_SRC  := $(wildcard $(NAM)/NAM/*.cpp) $(wildcard $(NAM)/NAM/*/*.cpp) $(wildcard $(NAM)/NAM/*/*/*.cpp)
@@ -35,7 +35,11 @@ FRAMEWORKS := -framework AppKit -framework Foundation -framework Security -frame
 
 BLOOD_SRC := $(wildcard src/*.blood) package.blood
 
-.PHONY: plugin-deps plugin plugin-install plugin-test link-test all lib run app cli test clean deps
+# The drum kit (assets/drums) from Karoryfer's Big Rusty Drums (CC0); needs ffmpeg.
+drumkit:
+	python3 -I tools/build_drumkit.py third_party/bigrusty assets/drums
+
+.PHONY: drumkit plugin-deps plugin plugin-install plugin-test link-test all lib run app cli test clean deps
 
 all: $(APP_BIN)
 
@@ -58,7 +62,7 @@ $(OBJDIR)/nam/%.o: $(NAM)/NAM/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(OBJDIR)/namb_engine.o: native/namb_engine.cpp native/namb.h
+$(OBJDIR)/namb_engine.o: native/namb_engine.cpp native/namb.h native/namb_drums.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -102,6 +106,7 @@ app: $(APP_BIN)
 	cp $(APP_BIN) "$(APP)/Contents/MacOS/namblood"
 	cp icon/NAM-Blood-icon.icns "$(APP)/Contents/Resources/NAMBlood.icns"
 	cp icon/NAM-Blood-icon.png "$(APP)/Contents/Resources/NAMBlood-icon.png"
+	cp -R assets/drums "$(APP)/Contents/Resources/drums"
 	codesign --force --sign "$(SIGN_ID)" --entitlements assets/namblood.entitlements "$(APP)"
 	@echo "built $(APP)"
 
@@ -112,6 +117,7 @@ plugin: $(LIB)
 	cmake --build build/plugin -j 10
 	@mkdir -p "build/plugin/plugins/NAM Blood.component/Contents/Resources"
 	cp plugin/resources/NAMBlood-icon.png "build/plugin/plugins/NAM Blood.component/Contents/Resources/"
+	@for p in "NAM Blood.clap" "NAM Blood.vst3" "NAM Blood.component"; do rm -rf "build/plugin/plugins/$$p/Contents/Resources/drums"; mkdir -p "build/plugin/plugins/$$p/Contents/Resources"; cp -R assets/drums "build/plugin/plugins/$$p/Contents/Resources/drums"; done
 	@# The AU's component list comes from clap-wrapper's build helper; a relink can drop it.
 	cp build/plugin/nam-blood_auv2-build-helper-output/auv2_Info.plist "build/plugin/plugins/NAM Blood.component/Contents/Info.plist"
 	@for p in "NAM Blood.clap" "NAM Blood.vst3" "NAM Blood.component"; do codesign --force --sign "$(SIGN_ID)" "build/plugin/plugins/$$p"; done

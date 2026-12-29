@@ -252,6 +252,7 @@ test "dragging a card with the pointer moves it to another row" {
         chain: [BlockView { name: "A", uid: 1, row: 0, col: 0 }, BlockView { name: "B", uid: 2, row: 0, col: 1 }]
         inputs: ["In"]
         outputs: ["Out"]
+        rows: 2
     }
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     // Card A sits right after the IN jack; drag it down a row and two slots right.
@@ -282,11 +283,11 @@ test "file sizes read naturally" {
 test "clicking an empty slot picks it" {
     let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
     let sh = ui.FakeShell {}
-    let s = App { inputs: ["In"], outputs: ["Out"] }
+    let s = App { inputs: ["In"], outputs: ["Out"], rows: 2 }
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     // Row 2, slot 3 (the grid starts after the IN jack).
     let x: f32 = 38.0 + 46.0 + 2.5 * grid_stride(1220.0) + 9.0
-    let y: f32 = 242.0
+    let y: f32 = 254.0
     let path: Vec<ui.Input> = [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }]
     for ev in path {
         w.input_with(mut s, ev, draw) { mut a, move m, move c =>
@@ -326,30 +327,21 @@ test "dropping a card on another block swaps the two" {
     assert s.chain[1].col == 0
 }
 
-test "the grid starts with two rows and adds rows 3-4 on request" {
-    let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
-    let sh = ui.FakeShell {}
+test "the grid starts with one row and grows on request" {
     let s = App { inputs: ["In"], outputs: ["Out"] }
+    assert rows_shown(s) == 1
     assert !shows_b(s)
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let x: f32 = 600.0
-    let y: f32 = 336.0
-    let path: Vec<ui.Input> = [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }]
-    for ev in path {
-        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
-            match move m {
-                Msg.ShowPathB { open } => { a.show_b = open }
-                _ => {}
-            }
-            c
-        }
-        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    }
+    s.rows = 3
     assert shows_b(s)
-    // A block on row 3 keeps rows 3-4 shown even when asked to hide them.
-    s.show_b = false
-    s.chain = [BlockView { name: "A", uid: 1, row: 2, col: 0 }]
-    assert shows_b(s)
+    // A block on row 4 keeps all four rows shown even when asked for fewer.
+    s.rows = 1
+    s.chain = [BlockView { name: "A", uid: 1, row: 3, col: 0 }]
+    assert rows_shown(s) == 4
+    s.chain = [BlockView { name: "A", uid: 1, row: 1, col: 0 }]
+    assert rows_shown(s) == 2
+    // The drums' row is not a grid row.
+    s.chain = [BlockView { name: "D", uid: 2, row: DRUM_ROW, col: 0 }]
+    assert rows_shown(s) == 1
 }
 
 test "a dragged marker previews its new place, and stays before the join" {
@@ -381,7 +373,7 @@ test "dragging the S marker two slots right reports two strides" {
     // The S marker sits in the cable cell before slot 3 of row 2.
     let stride = grid_stride(1220.0)
     let x0: f32 = 38.0 + 46.0 + 2.0 * stride + 9.0
-    let y0: f32 = 263.0
+    let y0: f32 = 254.0
     let path: Vec<ui.Input> = [ui.Input.Move { x: x0, y: y0 }, ui.Input.Down { x: x0, y: y0 }, ui.Input.Move { x: x0 + 40.0, y: y0 }, ui.Input.Move { x: x0 + 2.0 * stride, y: y0 }, ui.Input.Up { x: x0 + 2.0 * stride, y: y0 }]
     for ev in path {
         w.input_with(mut s, ev, draw) { mut a, move m, move c =>
@@ -516,4 +508,116 @@ test "zoom steps through the offered sizes and stops at the ends" {
     assert zoom_step(200, 1) == 200
     assert zoom_step(80, -1) == 80
     assert zoom_step(105, -1) == 100
+}
+
+test "drum patterns read lane letters and velocities" {
+    let c = parse_drum_pattern("K:X.x.9 S:..g.1 H:xxxxxxxxxxxxxxxxxxxx Q:XXXX")
+    assert c.len() == DRUM_PART
+    assert c[0] == 127u8
+    assert c[1] == 0u8
+    assert c[2] == 100u8
+    assert c[4] == 127u8
+    assert c[DRUM_STEPS + 2] == 44u8
+    assert c[DRUM_STEPS + 4] == 16u8
+    // The hi-hat lane is 4; steps past 16 are dropped, and an unknown lane is skipped.
+    assert c[4 * DRUM_STEPS + 15] == 100u8
+    assert c[3 * DRUM_STEPS] == 0u8
+}
+
+test "drum cells cycle and the playhead follows the part" {
+    assert next_vel(0u8) == VEL_ON
+    assert next_vel(VEL_ON) == VEL_ACCENT
+    assert next_vel(VEL_ACCENT) == VEL_GHOST
+    assert next_vel(VEL_GHOST) == 0u8
+    // A factory velocity steps on from the state it is closest to.
+    assert next_vel(72u8) == VEL_ACCENT
+    assert next_vel(30u8) == 0u8
+    assert next_vel(114u8) == VEL_GHOST
+    assert part_of_tab(tab_of_part(PART_BAR2)) == PART_BAR2
+    assert part_of_tab(2) == PART_FILL
+    let d = Drums { pos: 5 }
+    assert drum_playhead(d) == .Some(5)
+    assert !drum_fill_waiting(d)
+    d.pos = 37
+    assert drum_playhead(d) is .None
+    assert drum_in_fill(d)
+    d.part = PART_FILL
+    assert drum_playhead(d) == .Some(5)
+    d.pos = 70
+    assert drum_fill_waiting(d)
+    assert !drum_in_fill(d)
+    // Bar 2 playing: its own tab shows the playhead, bar 1's does not.
+    d.pos = 128 + 9
+    assert drum_playhead(d) is .None
+    d.part = PART_BAR2
+    assert drum_playhead(d) == .Some(9)
+    d.part = PART_BAR1
+    assert drum_playhead(d) is .None
+    d.pos = -1
+    assert drum_playhead(d) is .None
+}
+
+test "groove info and drum labels" {
+    let g = parse_groove_info("Mine\tVerse groove\t1")
+    assert g.style == "Mine"
+    assert g.name == "Verse groove"
+    assert g.user
+    assert !parse_groove_info("Rock\tHalf-time\t0").user
+    assert parse_groove_info("Solo").name == "Solo"
+    assert tempo_label(119.6) == "120 BPM"
+    assert swing_label(50.0) == "Straight"
+    assert swing_label(58.0) == "58%"
+    assert fill_every_of(fill_every_ix(8)) == 8
+    assert fill_every_of(fill_every_ix(0)) == 0
+    assert drum_lane_name(12) == "Crash"
+    assert typable(P_DRUM_TEMPO, "120")
+    assert !typable(P_DRUM_TEMPO, "300")
+    assert !typable(P_DRUM_TEMPO, "-5")
+    assert edit_text(P_DRUM_TEMPO, 118.4) == "118"
+}
+
+test "the tuner names notes and offsets" {
+    assert note_name(69i64) == "A"
+    assert note_name(40i64) == "E"
+    assert note_name(61i64) == "C♯"
+    assert note_octave(40i64) == 2i64
+    assert note_octave(60i64) == 4i64
+    let t = Tuner {}
+    for i in 0..20u64 { tuner_read(mut t, 110.0) }
+    assert t.note == 45i64
+    assert std.f32.abs(t.target) < 0.1
+    assert cents_label(t) == "In tune"
+    for i in 0..20u64 { tuner_read(mut t, 80.2) }
+    assert note_name(t.note) == "E"
+    assert cents_label(t) == "47 cents flat"
+    // A432 tuning: 432 Hz reads as an A in tune.
+    let u = Tuner { ref_hz: 432.0 }
+    for i in 0..5u64 { tuner_read(mut u, 432.0) }
+    assert cents_label(u) == "In tune"
+    // Silence lets the note go after a moment, not at once.
+    for i in 0..3u64 { tuner_read(mut u, 0.0) }
+    assert tuner_has_note(u)
+    for i in 0..30u64 { tuner_read(mut u, 0.0) }
+    assert !tuner_has_note(u)
+}
+
+test "clicking the IN jack opens the input's settings" {
+    let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
+    let sh = ui.FakeShell {}
+    let s = App { inputs: ["In"], outputs: ["Out"] }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let x: f32 = 38.0 + 23.0
+    let y: f32 = 178.0
+    let path: Vec<ui.Input> = [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }]
+    for ev in path {
+        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
+            match move m {
+                Msg.SelectIo { which } => { a.io = which }
+                _ => {}
+            }
+            c
+        }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    assert s.io == IO_IN
 }

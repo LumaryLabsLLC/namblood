@@ -34,6 +34,8 @@
 #include "json.hpp"
 
 #include "../third_party/miniaudio/miniaudio.h"
+#include "namb_drums.h"
+#include "namb_tuner.h"
 
 namespace
 {
@@ -354,11 +356,13 @@ using BlockPtr = std::shared_ptr<Block>;
 //   Pan   lane a = row a's level and pan applied (becomes stereo)
 //   Mix   lane b = lane b and lane a, each with its row's level and pan (a merge)
 //   Sum   lane b += lane a (two parallel paths meeting at the output)
+//   Drums lane a = the drum machine (stereo), for the drums' own chain
 struct Op
 {
   enum Kind
   {
     In,
+    Drums,
     Copy,
     Run,
     Gate,
@@ -378,10 +382,14 @@ struct Chain
   std::vector<BlockPtr> blocks;                // keeps every block alive while this plan runs
   std::vector<std::shared_ptr<nam::DSP>> keep; // and the right-channel instances it uses
   std::vector<Op> ops;
-  int out = 0; // the lane that reaches the output
+  int out = 0;       // the lane that reaches the output
+  int drum_out = -1; // the lane that carries the drums back after their chain, or -1
 };
 
-constexpr int kLanes = NAMB_ROWS;
+constexpr int kLanes = NAMB_ROWS + 1; // the grid's rows, then the drums' chain
+constexpr int kDrumLane = NAMB_DRUM_ROW;
+
+bool valid_slot(int row, int col) { return row >= 0 && row <= NAMB_DRUM_ROW && col >= 0 && col < NAMB_COLS; }
 
 // ---------------------------------------------------------------------------
 // Hand-off of heavy objects from the UI thread to the audio thread.
@@ -499,7 +507,7 @@ struct Engine
   std::vector<double> lane_l[kLanes], lane_r[kLanes];
   bool lane_st[kLanes] = {};
   std::vector<double> g_in, g_wet, g_dry, g_out; // per-sample block gains
-  double row_l_s[kLanes] = {1, 1, 1, 1}, row_r_s[kLanes] = {1, 1, 1, 1};
+  double row_l_s[kLanes] = {1, 1, 1, 1, 1}, row_r_s[kLanes] = {1, 1, 1, 1, 1};
   // Splits, per row pair: smoothed balance gains, and Linkwitz-Riley crossovers ([pair][channel][stage]).
   double split_ga_s[2] = {1, 1}, split_gb_s[2] = {1, 1};
   Biquad xo_lp[2][2][2], xo_hp[2][2][2];
@@ -517,7 +525,15 @@ struct Engine
   // Undo history: whole-rig snapshots; `h_committed` is the state after the last change.
   std::vector<std::string> h_undo, h_redo;
   std::string h_committed, h_saved;
+  std::string h_saved_rig; // the rig as saved, without the drums' chain (what "Edited" compares)
+  bool h_dirty = false;
   bool h_started = false;
+
+  // The drum machine; its output joins after the output stage.
+  namb_drums::Machine drums;
+  std::vector<double> drum_l, drum_r;
+  namb_tuner::Tuner tuner;
+  double tuner_mute_s = 1.0; // the guitar's gain, faded in and out as the tuner mutes it
 
   // Plugin hosting (namb_host_*): the host's audio thread renders; edits swap under a light lock.
   bool hosted = false;
@@ -533,6 +549,17 @@ struct Engine
     params[NAMB_P_TREBLE] = 5.0;
     params[NAMB_P_GATE_DB] = -100.0;
     params[NAMB_P_TONE_ON] = 1.0;
+    params[NAMB_P_DRUM_LEVEL] = 0.0;
+    params[NAMB_P_TUNER_MUTE] = 1.0;
+    params[NAMB_P_TUNER_REF] = 440.0;
+    drum_l.assign(kMaxBlock, 0.0);
+    drum_r.assign(kMaxBlock, 0.0);
+    {
+      const auto first = namb_drums::from_def(namb_drums::kBuiltin[0]);
+      drums.load(first);
+      params[NAMB_P_DRUM_TEMPO] = first.tempo;
+      params[NAMB_P_DRUM_SWING] = first.swing;
+    }
     buf_in.assign(kMaxBlock, 0.0);
     buf_amp.assign(kMaxBlock, 0.0);
     buf_gate.assign(kMaxBlock, 0.0);
@@ -759,6 +786,11 @@ struct Engine
       std::copy(buf_in.begin(), buf_in.begin() + n, lane_l[op.a].begin());
       lane_st[op.a] = false;
       break;
+    case Op::Drums:
+      std::copy(drum_l.begin(), drum_l.begin() + n, lane_l[op.a].begin());
+      std::copy(drum_r.begin(), drum_r.begin() + n, lane_r[op.a].begin());
+      lane_st[op.a] = true;
+      break;
     case Op::Copy:
       std::copy(lane_l[op.a].begin(), lane_l[op.a].begin() + n, lane_l[op.b].begin());
       if (lane_st[op.a])
@@ -875,10 +907,18 @@ struct Engine
     for (int i = 0; i < n; ++i)
       peak_in = std::max(peak_in, std::abs(buf_in[i]));
 
+    // The tuner listens to the input before anything else touches it.
+    const bool tuning = p(NAMB_P_TUNER) > 0.5;
+    tuner.process(buf_in.data(), n, tuning);
+
     // Gate detector, on the clean input.
     for (int i = 0; i < n; ++i)
       buf_gate[i] = gate.trigger(buf_in[i], fs, gate_db);
     gate.reduction_db = gain_to_db(gate.gain);
+
+    // The drums first: path B may be their effects.
+    drums.process(drum_l.data(), drum_r.data(), n, p(NAMB_P_DRUM_PLAY) > 0.5, p(NAMB_P_DRUM_TEMPO),
+                  p(NAMB_P_DRUM_SWING), int(p(NAMB_P_DRUM_FILL_EVERY)));
 
     // The routing plan. With no plan (bypass, or an empty grid) the gated input goes straight out.
     Chain* c = bypass ? nullptr : chain.active;
@@ -893,6 +933,15 @@ struct Engine
     {
       for (const Op& op : c->ops)
         run_op(op, n, smooth);
+      if (c->drum_out >= 0)
+      {
+        const int dl = c->drum_out;
+        std::copy(lane_l[dl].begin(), lane_l[dl].begin() + n, drum_l.begin());
+        if (lane_st[dl])
+          std::copy(lane_r[dl].begin(), lane_r[dl].begin() + n, drum_r.begin());
+        else
+          std::copy(lane_l[dl].begin(), lane_l[dl].begin() + n, drum_r.begin());
+      }
       cur = lane_l[c->out].data();
       stereo = lane_st[c->out];
       if (stereo)
@@ -916,16 +965,22 @@ struct Engine
       }
     }
 
-    // Output.
+    // The drums' level, after their effects; they join after the output gain (the master volume
+    // is the guitar's).
+    drums.apply_level(drum_l.data(), drum_r.data(), n, p(NAMB_P_DRUM_LEVEL));
+
+    // Output. While tuning, the guitar can fade out (about 10 ms) and the drums play on.
     const double* L = stereo ? buf_l.data() : cur;
     const double* R = stereo ? buf_r.data() : cur;
+    const double mute_target = tuning && p(NAMB_P_TUNER_MUTE) > 0.5 ? 0.0 : 1.0;
     double peak_out = 0.0;
     for (int i = 0; i < n; ++i)
     {
-      out_gain_smooth = smooth * out_gain_smooth + (1 - smooth) * out_target;
+      tuner_mute_s = smooth * tuner_mute_s + (1 - smooth) * mute_target;
+      out_gain_smooth = smooth * out_gain_smooth + (1 - smooth) * out_target * tuner_mute_s;
       // Soft safety limit so a hot chain cannot hit the speakers at full scale.
-      const double l = std::tanh(L[i] * out_gain_smooth);
-      const double r = std::tanh(R[i] * out_gain_smooth);
+      const double l = std::tanh(L[i] * out_gain_smooth + drum_l[i]);
+      const double r = std::tanh(R[i] * out_gain_smooth + drum_r[i]);
       peak_out = std::max(peak_out, std::max(std::abs(l), std::abs(r)));
       if (out_channels == 1)
         out[i] = float(0.5 * (l + r));
@@ -1020,7 +1075,7 @@ struct Engine
     out_gain_smooth = db_to_gain(p(NAMB_P_OUTPUT_DB));
     for (auto& b : blocks)
       b->prime();
-    for (int i = 0; i < kLanes; ++i)
+    for (int i = 0; i < NAMB_ROWS; ++i)
     {
       double gl = 1, gr = 1;
       row_gains(i, gl, gr);
@@ -1176,6 +1231,17 @@ struct Engine
         c->out = 2;
     }
 
+    // The drums' chain: the drum machine through its own row, in stereo.
+    if (row_used(kDrumLane))
+    {
+      push(Op::Drums, kDrumLane);
+      st[kDrumLane] = true;
+      for (int col = 0; col < NAMB_COLS; ++col)
+        if (Block* x = at(kDrumLane, col))
+          run(kDrumLane, x);
+      c->drum_out = kDrumLane;
+    }
+
     // The noise gate goes after each NAM block whose signal meets no later NAM block (hiss comes
     // from the amp, and reverb tails after it stay untouched), or on the input when nothing does.
     auto feeds_nam = [&](size_t k, int lane) {
@@ -1193,6 +1259,7 @@ struct Engine
             in[o.b] = true;
           break;
         case Op::In:
+        case Op::Drums:
           in[o.a] = false;
           break;
         case Op::Run:
@@ -1211,7 +1278,9 @@ struct Engine
       const Op& o = c->ops[k];
       gated.push_back(o);
       const bool source = o.k == Op::In || (o.k == Op::Run && o.blk->kind == Block::Nam);
-      if (source && !feeds_nam(k, o.a))
+      // The gate listens to the guitar: it never touches the drums' chain.
+      const bool on_drums = o.a == kDrumLane;
+      if (source && !on_drums && !feeds_nam(k, o.a))
       {
         Op gop;
         gop.k = Op::Gate;
@@ -1833,8 +1902,12 @@ const struct
   {"phase_a", NAMB_R_PHASE + 0},           {"phase_b", NAMB_R_PHASE + 1},
 };
 
-std::string state_json(const std::string& name);
-void apply_preset(const Preset& pr);
+std::string state_json(const std::string& name, bool rig_only = false);
+void apply_preset(const Preset& pr, bool keep_drums = false);
+nlohmann::json drum_json(bool with_play);
+void apply_drum_json(const nlohmann::json& j);
+void save_drums_if_dirty();
+void load_drums();
 void history_commit();
 void history_saved();
 
@@ -1901,6 +1974,7 @@ int32_t namb_init(void)
   if (g != nullptr)
     return 0;
   g = new Engine();
+  load_drums();
   g->context_ok = ma_context_init(nullptr, 0, nullptr, &g->context) == MA_SUCCESS;
   if (!g->context_ok)
   {
@@ -1915,6 +1989,7 @@ void namb_shutdown(void)
 {
   if (g == nullptr)
     return;
+  save_drums_if_dirty();
   namb_audio_stop();
   if (g->context_ok)
     ma_context_uninit(&g->context);
@@ -1932,7 +2007,7 @@ int32_t namb_chain_count(void) { return g ? int32_t(g->blocks.size()) : 0; }
 // first free slot move one step right. Throws when the row has no room.
 void place_new(const BlockPtr& b, int row, int col)
 {
-  if (row < 0 || row >= NAMB_ROWS || col < 0 || col >= NAMB_COLS)
+  if (!valid_slot(row, col))
     throw std::runtime_error("no such slot");
   if (g->at(row, col) != nullptr)
   {
@@ -1941,7 +2016,7 @@ void place_new(const BlockPtr& b, int row, int col)
       if (g->at(row, c) == nullptr)
         free = c;
     if (free < 0)
-      throw std::runtime_error("row " + std::to_string(row + 1) + " is full");
+      throw std::runtime_error(row == NAMB_DRUM_ROW ? std::string("the drums' chain is full") : "row " + std::to_string(row + 1) + " is full");
     for (auto& x : g->blocks)
       if (x->row == row && x->col >= col && x->col < free)
         ++x->col;
@@ -2037,7 +2112,7 @@ void namb_chain_remove(int32_t index)
 
 int32_t namb_block_place(int32_t index, int32_t row, int32_t col)
 {
-  if (!g || index < 0 || size_t(index) >= g->blocks.size() || row < 0 || row >= NAMB_ROWS || col < 0 || col >= NAMB_COLS)
+  if (!g || index < 0 || size_t(index) >= g->blocks.size() || !valid_slot(row, col))
     return -1;
   Block* b = g->blocks[size_t(index)].get();
   if (Block* other = g->at(row, col); other != nullptr && other != b)
@@ -2140,7 +2215,7 @@ int32_t namb_preset_save(const uint8_t* path, size_t len, const uint8_t* name, s
   {
     const std::string out = to_string(path, len);
     std::ofstream f(out, std::ios::trunc);
-    f << state_json(to_string(name, name_len)) << "\n";
+    f << state_json(to_string(name, name_len), true) << "\n";
     if (!f)
       throw std::runtime_error("could not write " + out);
     g->preset_name = to_string(name, name_len);
@@ -2158,8 +2233,9 @@ int32_t namb_preset_save(const uint8_t* path, size_t len, const uint8_t* name, s
 
 namespace
 {
-// The whole rig (settings, blocks, routing) as preset JSON.
-std::string state_json(const std::string& name)
+// The whole rig (settings, blocks, routing) as preset JSON. `rig_only` leaves out the drums'
+// chain: a saved preset is a guitar rig.
+std::string state_json(const std::string& name, bool rig_only)
 {
   {
     nlohmann::json j;
@@ -2171,6 +2247,8 @@ std::string state_json(const std::string& name)
     j["blocks"] = nlohmann::json::array();
     for (const auto& b : g->blocks)
     {
+      if (rig_only && b->row == NAMB_DRUM_ROW)
+        continue;
       nlohmann::json jb;
       jb["file"] = b->file;
       jb["kind"] = b->kind == Block::Ir ? "ir" : "nam";
@@ -2204,7 +2282,7 @@ int32_t namb_preset_load(const uint8_t* path, size_t len)
     const bool t3k = ends_with(lower(file), ".t3kpreset") || read_file(file).compare(0, 4, "T3KH") == 0;
     const Preset pr = t3k ? parse_t3k_preset(file) : parse_json_preset(file);
     history_commit();
-    apply_preset(pr);
+    apply_preset(pr, true);
     g->preset_name = pr.name;
     history_saved();
     return 0;
@@ -2221,13 +2299,25 @@ int32_t namb_preset_load(const uint8_t* path, size_t len)
 namespace
 {
 // Replaces the rig with `pr`. Models already loaded for the current blocks are reused.
-void apply_preset(const Preset& pr)
+// `keep_drums`: the drums' chain stays as it is (loading a preset changes the guitar rig only).
+void apply_preset(const Preset& pr_in, bool keep_drums)
 {
   {
+    Preset pr = pr_in;
+    std::vector<BlockPtr> drum_chain;
+    if (keep_drums)
+    {
+      pr.blocks.erase(std::remove_if(pr.blocks.begin(), pr.blocks.end(), [](const PresetBlock& pb) { return pb.row == NAMB_DRUM_ROW; }),
+                      pr.blocks.end());
+      for (const auto& b : g->blocks)
+        if (b->row == NAMB_DRUM_ROW)
+          drum_chain.push_back(b);
+    }
     // Blocks already loaded are reused (same model, same uid, so the UI can animate them back).
     std::multimap<std::string, BlockPtr> have;
     for (const auto& b : g->blocks)
-      have.emplace(b->file, b);
+      if (!(keep_drums && b->row == NAMB_DRUM_ROW))
+        have.emplace(b->file, b);
     std::vector<BlockPtr> next;
     for (const auto& pb : pr.blocks)
     {
@@ -2263,13 +2353,15 @@ void apply_preset(const Preset& pr)
       next.push_back(b);
     }
     // Slots: as saved, else the next free one after the previous block.
-    std::vector<bool> used(NAMB_ROWS * NAMB_COLS, false);
+    std::vector<bool> used((NAMB_ROWS + 1) * NAMB_COLS, false);
+    for (const auto& b : drum_chain)
+      used[size_t(b->row * NAMB_COLS + b->col)] = true;
     int cursor = 0;
     for (size_t i = 0; i < next.size(); ++i)
     {
       const PresetBlock& pb = pr.blocks[i];
       int slot = -1;
-      if (pb.row >= 0 && pb.row < NAMB_ROWS && pb.col >= 0 && pb.col < NAMB_COLS && !used[size_t(pb.row * NAMB_COLS + pb.col)])
+      if (valid_slot(pb.row, pb.col) && !used[size_t(pb.row * NAMB_COLS + pb.col)])
         slot = pb.row * NAMB_COLS + pb.col;
       for (int k = cursor; slot < 0 && k < NAMB_ROWS * NAMB_COLS; ++k)
         if (!used[size_t(k)])
@@ -2288,6 +2380,7 @@ void apply_preset(const Preset& pr)
     for (const auto& [id, v] : pr.route)
       if (std::isfinite(v) && id >= 0 && id < NAMB_R_COUNT)
         g->route[id].store(v, std::memory_order_relaxed);
+    next.insert(next.end(), drum_chain.begin(), drum_chain.end());
     g->blocks = std::move(next);
     g->publish_chain();
   }
@@ -2297,17 +2390,21 @@ constexpr size_t kHistoryMax = 50;
 
 void history_commit()
 {
+  save_drums_if_dirty();
   if (!g)
     return;
   const std::string now = state_json(g->preset_name);
   if (!g->h_started)
   {
     g->h_committed = g->h_saved = now;
+    g->h_saved_rig = state_json(g->preset_name, true);
+    g->h_dirty = false;
     g->h_started = true;
     return;
   }
   if (now == g->h_committed)
     return;
+  g->h_dirty = state_json(g->preset_name, true) != g->h_saved_rig;
   g->h_undo.push_back(g->h_committed);
   if (g->h_undo.size() > kHistoryMax)
     g->h_undo.erase(g->h_undo.begin());
@@ -2321,6 +2418,8 @@ void history_saved()
   if (!g)
     return;
   g->h_committed = g->h_saved = state_json(g->preset_name);
+  g->h_saved_rig = state_json(g->preset_name, true);
+  g->h_dirty = false;
   g->h_started = true;
   namb_link_note(NAMB_LINK_STATE, 0, 0, 0.0);
 }
@@ -2339,6 +2438,7 @@ int32_t history_step(std::vector<std::string>& from, std::vector<std::string>& t
     g->preset_name = name;
     to.push_back(g->h_committed);
     g->h_committed = target;
+    g->h_dirty = state_json(g->preset_name, true) != g->h_saved_rig;
     namb_link_note(NAMB_LINK_STATE, 0, 0, 0.0);
     return 0;
   }
@@ -2364,22 +2464,77 @@ extern "C" void objc_msgSend(void);
 
 extern "C" {
 
-// One window size: no resizing and no zoom button. Main thread only (AppKit). Returns how many
-// windows it locked, 0 before the window exists.
-int32_t namb_window_lock(void)
+// The top bar moves the window, as a title bar does: the app draws over the real one. Phase 0
+// starts a drag at the mouse, 1 follows it, 2 ends it; 3 zooms the window (a double-click).
+// Main thread only. Screen positions, so the window moving under the mouse does not matter.
+int32_t namb_window_drag(int32_t phase)
 {
+  struct Point { double x, y; };
+  using Msg0 = void* (*)(void*, void*);
+  using MsgPt = Point (*)(void*, void*);
+  using MsgSetPt = void (*)(void*, void*, Point);
+  using MsgObj = void (*)(void*, void*, void*);
+  using MsgU = unsigned long (*)(void*, void*);
+  using MsgAt = void* (*)(void*, void*, unsigned long);
+  static Point start_mouse{}, start_origin{};
+  static bool dragging = false;
+  void* app = reinterpret_cast<Msg0>(objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+  if (!app)
+    return 0;
+  void* w = reinterpret_cast<Msg0>(objc_msgSend)(app, sel_registerName("mainWindow"));
+  if (!w)
+  {
+    void* wins = reinterpret_cast<Msg0>(objc_msgSend)(app, sel_registerName("windows"));
+    if (wins && reinterpret_cast<MsgU>(objc_msgSend)(wins, sel_registerName("count")) > 0)
+      w = reinterpret_cast<MsgAt>(objc_msgSend)(wins, sel_registerName("objectAtIndex:"), 0);
+  }
+  if (!w)
+    return 0;
+  if (phase == 3)
+  {
+    reinterpret_cast<MsgObj>(objc_msgSend)(w, sel_registerName("performZoom:"), nullptr);
+    return 1;
+  }
+  // +[NSEvent mouseLocation] is in screen points, y up; so is a window's frame origin.
+  const Point mouse = reinterpret_cast<MsgPt>(objc_msgSend)(objc_getClass("NSEvent"), sel_registerName("mouseLocation"));
+  if (phase == 0)
+  {
+    // -[NSWindow frame] comes back in registers (an all-double struct on arm64).
+    struct Rect { double x, y, w, h; };
+    using MsgRect = Rect (*)(void*, void*);
+    const Rect f = reinterpret_cast<MsgRect>(objc_msgSend)(w, sel_registerName("frame"));
+    start_mouse = mouse;
+    start_origin = {f.x, f.y};
+    dragging = true;
+    return 1;
+  }
+  if (!dragging)
+    return 0;
+  reinterpret_cast<MsgSetPt>(objc_msgSend)(w, sel_registerName("setFrameOrigin:"),
+                                          Point{start_origin.x + mouse.x - start_mouse.x, start_origin.y + mouse.y - start_mouse.y});
+  if (phase == 2)
+    dragging = false;
+  return 1;
+}
+
+// The window resizes, down to a size that still fits the grid and the master strip. Main
+// thread only (AppKit). Returns how many windows it set, 0 before the window exists.
+int32_t namb_window_min_size(double min_w, double min_h)
+{
+  struct Size { double w, h; };
   using Msg0 = void* (*)(void*, void*);
   using MsgU = unsigned long (*)(void*, void*);
   using MsgAt = void* (*)(void*, void*, unsigned long);
   using MsgSetU = void (*)(void*, void*, unsigned long);
   using MsgBtn = void* (*)(void*, void*, long);
   using MsgSetB = void (*)(void*, void*, signed char);
+  using MsgSize = void (*)(void*, void*, Size);
   void* app = reinterpret_cast<Msg0>(objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
   if (!app)
     return 0;
   void* wins = reinterpret_cast<Msg0>(objc_msgSend)(app, sel_registerName("windows"));
   const unsigned long n = wins ? reinterpret_cast<MsgU>(objc_msgSend)(wins, sel_registerName("count")) : 0;
-  int32_t locked = 0;
+  int32_t done = 0;
   for (unsigned long i = 0; i < n; ++i)
   {
     void* w = reinterpret_cast<MsgAt>(objc_msgSend)(wins, sel_registerName("objectAtIndex:"), i);
@@ -2387,14 +2542,15 @@ int32_t namb_window_lock(void)
       continue;
     const unsigned long mask = reinterpret_cast<MsgU>(objc_msgSend)(w, sel_registerName("styleMask"));
     constexpr unsigned long kResizable = 1ul << 3;
-    if (mask & kResizable)
-      reinterpret_cast<MsgSetU>(objc_msgSend)(w, sel_registerName("setStyleMask:"), mask & ~kResizable);
+    if (!(mask & kResizable))
+      reinterpret_cast<MsgSetU>(objc_msgSend)(w, sel_registerName("setStyleMask:"), mask | kResizable);
     void* zoom = reinterpret_cast<MsgBtn>(objc_msgSend)(w, sel_registerName("standardWindowButton:"), 2 /* NSWindowZoomButton */);
     if (zoom)
-      reinterpret_cast<MsgSetB>(objc_msgSend)(zoom, sel_registerName("setEnabled:"), 0);
-    ++locked;
+      reinterpret_cast<MsgSetB>(objc_msgSend)(zoom, sel_registerName("setEnabled:"), 1);
+    reinterpret_cast<MsgSize>(objc_msgSend)(w, sel_registerName("setContentMinSize:"), Size{min_w, min_h});
+    ++done;
   }
-  return locked;
+  return done;
 }
 
 void namb_window_front(void)
@@ -2480,7 +2636,7 @@ int32_t namb_undo(void) { return g ? history_step(g->h_undo, g->h_redo) : 1; }
 int32_t namb_redo(void) { return g ? history_step(g->h_redo, g->h_undo) : 1; }
 int32_t namb_can_undo(void) { return g && !g->h_undo.empty() ? 1 : 0; }
 int32_t namb_can_redo(void) { return g && !g->h_redo.empty() ? 1 : 0; }
-int32_t namb_dirty(void) { return g && g->h_started && g->h_committed != g->h_saved ? 1 : 0; }
+int32_t namb_dirty(void) { return g && g->h_started && g->h_dirty ? 1 : 0; }
 
 uint64_t namb_preset_name(uint8_t* buf, size_t cap) { return g ? copy_out(g->preset_name, buf, cap) : 0; }
 
@@ -2630,6 +2786,12 @@ void namb_set_param(int32_t id, double value)
   {
     g->params[id].store(value, std::memory_order_relaxed);
     namb_link_note(NAMB_LINK_PARAM, id, 0, value);
+    if (id >= NAMB_P_DRUM_PLAY && id <= NAMB_P_DRUM_FILL_EVERY)
+    {
+      g->drums.dirty = true;
+      if (id == NAMB_P_DRUM_PLAY && value > 0.5 && !namb_linked())
+        namb_drums::kit_ensure();
+    }
   }
 }
 
@@ -2657,6 +2819,12 @@ double namb_meter(int32_t id)
     case NAMB_M_BLOCK: return g->running ? double(g->period.load()) : 0.0;
     case NAMB_M_DI_POS: return g->m_di.load();
     case NAMB_M_XRUNS: return double(g->xruns.load());
+    case NAMB_M_DRUM_POS: return g->running ? double(g->drums.pos_meter.load()) : -1.0;
+    case NAMB_M_DRUM_TEMPO: return g->drums.host_state >= 0 ? g->drums.tempo_meter.load() : g->p(NAMB_P_DRUM_TEMPO);
+    case NAMB_M_DRUM_KIT: return double(namb_drums::kit().state.load());
+    case NAMB_M_DRUM_HOST: return g->drums.host_state >= 0 ? 1.0 : 0.0;
+    case NAMB_M_TUNER_HZ: return g->running ? g->tuner.hz.load() : 0.0;
+    case NAMB_M_TUNER_DB: return g->running ? g->tuner.level.load() : -120.0;
     default: return 0.0;
   }
 }
@@ -2812,6 +2980,12 @@ double namb_instance_meter(void* inst, int32_t id)
     case NAMB_M_CPU: return e->m_cpu.load();
     case NAMB_M_RATE: return e->running ? e->io.rate : 0.0;
     case NAMB_M_BLOCK: return e->running ? double(e->period.load()) : 0.0;
+    case NAMB_M_DRUM_POS: return e->running ? double(e->drums.pos_meter.load()) : -1.0;
+    case NAMB_M_DRUM_TEMPO: return e->drums.host_state >= 0 ? e->drums.tempo_meter.load() : e->p(NAMB_P_DRUM_TEMPO);
+    case NAMB_M_DRUM_KIT: return double(namb_drums::kit().state.load());
+    case NAMB_M_DRUM_HOST: return e->drums.host_state >= 0 ? 1.0 : 0.0;
+    case NAMB_M_TUNER_HZ: return e->running ? e->tuner.hz.load() : 0.0;
+    case NAMB_M_TUNER_DB: return e->running ? e->tuner.level.load() : -120.0;
     default: return 0.0;
   }
 }
@@ -2901,7 +3075,9 @@ uint64_t namb_state(uint8_t* buf, size_t cap)
 {
   if (!g)
     return 0;
-  return copy_out(state_json(g->preset_name), buf, cap);
+  auto j = nlohmann::json::parse(state_json(g->preset_name));
+  j["drums"] = drum_json(true);
+  return copy_out(j.dump(2), buf, cap);
 }
 
 int32_t namb_state_apply(const uint8_t* text, size_t len)
@@ -2916,6 +3092,9 @@ int32_t namb_state_apply(const uint8_t* text, size_t len)
     apply_preset(pr);
     if (!pr.name.empty())
       g->preset_name = pr.name;
+    const auto j = nlohmann::json::parse(body);
+    if (j.contains("drums"))
+      apply_drum_json(j["drums"]);
     return 0;
   }
   catch (const std::exception& ex)
@@ -2933,7 +3112,372 @@ void namb_history_reset(void)
   g->h_undo.clear();
   g->h_redo.clear();
   g->h_committed = g->h_saved = state_json(g->preset_name);
+  g->h_saved_rig = state_json(g->preset_name, true);
+  g->h_dirty = false;
   g->h_started = true;
+}
+
+} // extern "C"
+
+// ---------------------------------------------------------------------------
+// The drum machine's grooves, state and C functions.
+
+namespace
+{
+std::vector<namb_drums::Groove> grooves;
+bool grooves_loaded = false;
+
+std::string grooves_dir() { return home_dir() + "/Music/NAM Blood/Grooves"; }
+std::string drums_file() { return home_dir() + "/Library/Application Support/NAM Blood/drums.json"; }
+
+void load_grooves()
+{
+  grooves.clear();
+  for (const auto& d : namb_drums::kBuiltin)
+    grooves.push_back(namb_drums::from_def(d));
+  std::vector<namb_drums::Groove> mine;
+  std::error_code ec;
+  for (const auto& e : std::filesystem::directory_iterator(grooves_dir(), ec))
+  {
+    if (e.path().extension() != ".json")
+      continue;
+    try
+    {
+      namb_drums::Groove gr;
+      if (namb_drums::groove_from_json(nlohmann::json::parse(read_file(e.path().string())), gr))
+      {
+        gr.user = true;
+        gr.style = "Mine";
+        gr.file = e.path().string();
+        mine.push_back(gr);
+      }
+    }
+    catch (...)
+    {
+    }
+  }
+  std::sort(mine.begin(), mine.end(), [](const auto& a, const auto& b) { return lower(a.name) < lower(b.name); });
+  grooves.insert(grooves.end(), mine.begin(), mine.end());
+  grooves_loaded = true;
+}
+
+std::vector<namb_drums::Groove>& groove_list()
+{
+  if (!grooves_loaded)
+    load_grooves();
+  return grooves;
+}
+
+// The pattern now playing, as a groove.
+namb_drums::Groove current_groove()
+{
+  namb_drums::Groove gr;
+  g->drums.save(gr);
+  gr.tempo = g->p(NAMB_P_DRUM_TEMPO);
+  gr.swing = g->p(NAMB_P_DRUM_SWING);
+  return gr;
+}
+
+nlohmann::json drum_json(bool with_play)
+{
+  auto j = namb_drums::groove_json(current_groove());
+  j["edited"] = g->drums.edited;
+  j["level"] = g->p(NAMB_P_DRUM_LEVEL);
+  j["fill_every"] = g->p(NAMB_P_DRUM_FILL_EVERY);
+  if (with_play)
+    j["play"] = g->p(NAMB_P_DRUM_PLAY);
+  return j;
+}
+
+void apply_drum_json(const nlohmann::json& j)
+{
+  namb_drums::Groove gr;
+  if (!namb_drums::groove_from_json(j, gr))
+    return;
+  g->drums.load(gr);
+  g->drums.edited = j.value("edited", false);
+  g->params[NAMB_P_DRUM_TEMPO] = gr.tempo;
+  g->params[NAMB_P_DRUM_SWING] = gr.swing;
+  if (j.contains("level") && j["level"].is_number())
+    g->params[NAMB_P_DRUM_LEVEL] = std::clamp(j["level"].get<double>(), -40.0, 6.0);
+  if (j.contains("fill_every") && j["fill_every"].is_number())
+    g->params[NAMB_P_DRUM_FILL_EVERY] = j["fill_every"].get<double>();
+  if (j.contains("play") && j["play"].is_number())
+  {
+    g->params[NAMB_P_DRUM_PLAY] = j["play"].get<double>() > 0.5 ? 1.0 : 0.0;
+    if (g->p(NAMB_P_DRUM_PLAY) > 0.5 && !namb_linked())
+      namb_drums::kit_ensure();
+  }
+}
+
+// The standalone app keeps its drums between launches (a plugin keeps them in the DAW project,
+// and a linked editor's drums are the plugin's).
+bool drums_standalone() { return g != nullptr && !g->hosted && !namb_linked(); }
+
+void save_drums_if_dirty()
+{
+  if (!g || !g->drums.dirty)
+    return;
+  g->drums.dirty = false;
+  if (!drums_standalone())
+    return;
+  std::error_code ec;
+  std::filesystem::create_directories(home_dir() + "/Library/Application Support/NAM Blood", ec);
+  std::ofstream(drums_file()) << drum_json(false).dump(2);
+}
+
+void load_drums()
+{
+  try
+  {
+    const std::string text = read_file(drums_file());
+    if (!text.empty())
+      apply_drum_json(nlohmann::json::parse(text));
+  }
+  catch (...)
+  {
+  }
+  g->drums.dirty = false;
+}
+
+// A pattern edit: remember it, and send it to the plugin when this is a linked editor.
+void drums_changed()
+{
+  g->drums.edited = true;
+  g->drums.dirty = true;
+  namb_link_note(NAMB_LINK_DRUMS, 0, 0, 0.0);
+}
+} // namespace
+
+extern "C" {
+
+int32_t namb_drum_groove_count(void) { return int32_t(groove_list().size()); }
+
+uint64_t namb_drum_groove_info(int32_t index, uint8_t* buf, size_t cap)
+{
+  auto& gl = groove_list();
+  if (index < 0 || size_t(index) >= gl.size())
+    return 0;
+  const auto& gr = gl[size_t(index)];
+  return copy_out(gr.style + "\t" + gr.name + "\t" + (gr.user ? "1" : "0"), buf, cap);
+}
+
+int32_t namb_drum_groove_load(int32_t index)
+{
+  if (namb_init() != 0 && g == nullptr)
+    return -1;
+  auto& gl = groove_list();
+  if (index < 0 || size_t(index) >= gl.size())
+    return -1;
+  const auto& gr = gl[size_t(index)];
+  g->drums.load(gr);
+  g->drums.edited = false;
+  g->drums.dirty = true;
+  g->params[NAMB_P_DRUM_TEMPO] = gr.tempo;
+  g->params[NAMB_P_DRUM_SWING] = gr.swing;
+  namb_link_note(NAMB_LINK_DRUMS, 0, 0, 0.0);
+  return 0;
+}
+
+int32_t namb_drum_groove_current(void)
+{
+  if (!g)
+    return -1;
+  auto& gl = groove_list();
+  for (size_t i = 0; i < gl.size(); ++i)
+    if (gl[i].name == g->drums.name && gl[i].style == g->drums.style)
+      return int32_t(i);
+  return -1;
+}
+
+uint64_t namb_drum_name(uint8_t* buf, size_t cap) { return g ? copy_out(g->drums.style + "\t" + g->drums.name, buf, cap) : 0; }
+int32_t namb_drum_edited(void) { return g && g->drums.edited ? 1 : 0; }
+int32_t namb_drum_steps(void) { return g ? g->drums.steps.load() : 16; }
+
+void namb_drum_set_steps(int32_t steps)
+{
+  if (namb_init() != 0 && g == nullptr)
+    return;
+  g->drums.steps.store(steps == 12 ? 12 : 16);
+  drums_changed();
+}
+
+int32_t namb_drum_cell(int32_t part, int32_t lane, int32_t step)
+{
+  if (!g || part < 0 || part >= namb_drums::kParts || lane < 0 || lane >= namb_drums::kLanes || step < 0 ||
+      step >= namb_drums::kMaxSteps)
+    return 0;
+  if (part == 2 && !g->drums.own2.load())
+    part = 0;
+  return g->drums.cells[part][lane][step].load(std::memory_order_relaxed);
+}
+
+namespace
+{
+// Bar 2 takes its own pattern: a copy of bar 1 to change.
+void own_bar2()
+{
+  if (g->drums.own2.load())
+    return;
+  for (int l = 0; l < namb_drums::kLanes; ++l)
+    for (int s = 0; s < namb_drums::kMaxSteps; ++s)
+      g->drums.cells[2][l][s].store(g->drums.cells[0][l][s].load(std::memory_order_relaxed), std::memory_order_relaxed);
+  g->drums.own2.store(true);
+}
+} // namespace
+
+void namb_drum_set_cell(int32_t part, int32_t lane, int32_t step, int32_t vel)
+{
+  if (namb_init() != 0 && g == nullptr)
+    return;
+  if (part < 0 || part >= namb_drums::kParts || lane < 0 || lane >= namb_drums::kLanes || step < 0 ||
+      step >= namb_drums::kMaxSteps)
+    return;
+  if (part == 2)
+    own_bar2();
+  g->drums.cells[part][lane][step].store(uint8_t(std::clamp(vel, 0, 127)), std::memory_order_relaxed);
+  drums_changed();
+}
+
+void namb_drum_clear(int32_t part)
+{
+  if (!g || part < 0 || part >= namb_drums::kParts)
+    return;
+  if (part == 2)
+    own_bar2();
+  for (auto& lane : g->drums.cells[part])
+    for (auto& c : lane)
+      c.store(0, std::memory_order_relaxed);
+  drums_changed();
+}
+
+int32_t namb_drum_bar2_own(void) { return g && g->drums.own2.load() ? 1 : 0; }
+
+void namb_drum_set_bar2_own(int32_t own)
+{
+  if (!g)
+    return;
+  if (own != 0)
+    own_bar2();
+  else
+    g->drums.own2.store(false);
+  drums_changed();
+}
+
+int32_t namb_drum_save(const uint8_t* name, size_t len)
+{
+  if (namb_init() != 0 && g == nullptr)
+    return -1;
+  std::string n = to_string(name, len);
+  while (!n.empty() && std::isspace(static_cast<unsigned char>(n.back())))
+    n.pop_back();
+  while (!n.empty() && std::isspace(static_cast<unsigned char>(n.front())))
+    n.erase(n.begin());
+  if (n.empty())
+  {
+    set_error("Give the groove a name.");
+    return -1;
+  }
+  auto gr = current_groove();
+  gr.name = n;
+  gr.style = "Mine";
+  try
+  {
+    std::error_code ec;
+    std::filesystem::create_directories(grooves_dir(), ec);
+    const std::string file = grooves_dir() + "/" + safe_name(n) + ".json";
+    std::ofstream out(file);
+    out << namb_drums::groove_json(gr).dump(2);
+    if (!out)
+      throw std::runtime_error("could not write " + file);
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not save the groove: ") + ex.what());
+    return -1;
+  }
+  g->drums.name = n;
+  g->drums.style = "Mine";
+  g->drums.edited = false;
+  g->drums.dirty = true;
+  load_grooves();
+  namb_link_note(NAMB_LINK_DRUMS, 0, 0, 0.0);
+  return namb_drum_groove_current();
+}
+
+int32_t namb_drum_delete(int32_t index)
+{
+  auto& gl = groove_list();
+  if (index < 0 || size_t(index) >= gl.size() || !gl[size_t(index)].user)
+    return -1;
+  std::error_code ec;
+  std::filesystem::remove(gl[size_t(index)].file, ec);
+  load_grooves();
+  return ec ? -1 : 0;
+}
+
+void namb_drum_fill(void)
+{
+  if (!g)
+    return;
+  g->drums.fill_req.store(true);
+  namb_link_note(NAMB_LINK_DRUM_FILL, 0, 0, 0.0);
+}
+
+void namb_drum_tap(void)
+{
+  using clock = std::chrono::steady_clock;
+  static std::vector<clock::time_point> taps;
+  const auto now = clock::now();
+  if (!taps.empty() && now - taps.back() > std::chrono::seconds(2))
+    taps.clear();
+  taps.push_back(now);
+  if (taps.size() > 5)
+    taps.erase(taps.begin());
+  if (taps.size() < 2)
+    return;
+  const double secs = std::chrono::duration<double>(taps.back() - taps.front()).count() / double(taps.size() - 1);
+  if (secs > 0)
+    namb_set_param(NAMB_P_DRUM_TEMPO, std::clamp(std::round(60.0 / secs), 40.0, 240.0));
+}
+
+void namb_drum_hit(int32_t lane, int32_t vel)
+{
+  if (!g || lane < 0 || lane >= namb_drums::kLanes)
+    return;
+  if (!namb_linked())
+    namb_drums::kit_ensure();
+  g->drums.audition.store(lane * 128 + std::clamp(vel, 1, 127));
+  namb_link_note(NAMB_LINK_DRUM_HIT, lane, vel, 0.0);
+}
+
+uint64_t namb_drum_state(uint8_t* buf, size_t cap) { return g ? copy_out(drum_json(true).dump(), buf, cap) : 0; }
+
+int32_t namb_drum_state_apply(const uint8_t* text, size_t len)
+{
+  if (!g)
+    return -1;
+  try
+  {
+    apply_drum_json(nlohmann::json::parse(to_string(text, len)));
+    g->drums.dirty = true;
+    return 0;
+  }
+  catch (...)
+  {
+    return -1;
+  }
+}
+
+void namb_host_transport(void* inst, int32_t state, double beats, double bpm)
+{
+  auto* e = static_cast<Engine*>(inst);
+  if (e == nullptr)
+    return;
+  e->drums.host_state = state;
+  e->drums.host_beats = beats;
+  e->drums.host_bpm = bpm;
+  e->drums.host_fresh = true;
 }
 
 } // extern "C"

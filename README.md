@@ -51,11 +51,11 @@ then: EQ → output gain → limiter
 - **Branches:** put a block on row 2 (or row 4) and that row splits off its main row and joins it again. Drag the **S** (split) and **J** (join) markers along the row to move where. Blocks on a branch row outside that range are not connected and are drawn dimmed.
   - Click **S** to choose how the signal divides: **Balance** (both rows full, or leaning to one) or **Crossover** (lows on one row, highs on the other, 40 Hz–8 kHz, Linkwitz-Riley 24 dB/oct; **Swap bands** reverses them).
   - Click **J** for each row's level and pan where they mix, and **Invert** to flip the branch's phase.
-- **Path B** (rows 3–4) runs **after path A** (series), or **from the input** beside path A, mixed at the output (parallel).
+- **Path B** (rows 3–4) runs **after path A** (series), from the **input** beside path A, or mixed at the output (parallel).
 - **Stereo:** each row has a **Level** and **Pan**. A branch's two rows are panned where they join, so path A becomes stereo; blocks after that point run in stereo (each block loads a second instance of its model for the right channel). A stereo IR also makes the signal stereo.
 - **Editing:** click an empty slot and a search opens over the window: type, filter by gear type, and click a tone (or its **Add**) to put it in that slot. A tone with several files asks which one; **Open a file…** loads a `.nam` or `.wav` from disk; Esc closes. **+ Add block** (⌘K) does the same for the slot after the selected block, and a block's **Replace…** searches for a capture to swap in. Drag a block to any slot in any row: it lifts and follows to the slot under the pointer, and a block it would swap with moves into its place. **B** turns the selected block on or off; **Backspace** removes it.
 - **Master strip** (along the bottom): input level and noise gate, the output EQ (bass, middle, treble, with an on/off switch), output volume, **Bypass all**, and the IN/OUT level meters.
-- The window has one size (1280 × 900 at 100%), big enough for the grid, the block editor and the master strip. **⌘+ / ⌘− / ⌘0** (or the − 100% + control in the top bar, or Settings → Interface) zoom the whole interface from 80% to 200%; the window grows with it, up to the size of the screen.
+- The window opens at 1280 × 900 (at 100%) and resizes down to 1180 × 720, the smallest that still fits the grid, the block editor and the master strip. Drag the top bar to move it; double-click it to zoom. **⌘+ / ⌘− / ⌘0** (or the − 100% + control in the top bar, or Settings → Interface) zoom the whole interface from 80% to 200%; the window grows with it, up to the size of the screen.
 - **Typing values:** click the number under any knob, type a value and press Return (Esc cancels). Units are optional: `-6`, `-6 dB`, `2.5k`, `80%`, `L30` / `R30` / `C` for pan, `off` for the gate and the cuts.
 - **Presets** are in the chain's header: pick one from the menu, **Save…** or **Open…**. An **Edited** dot shows a preset changed since it was loaded or saved. Audio devices are in Settings (⌘,).
 - **Undo:** ⌘Z undoes and ⇧⌘Z redoes any change to the rig (up to 50 steps), also from the arrows in the chain's header.
@@ -70,6 +70,24 @@ then: EQ → output gain → limiter
 - The gate listens to the clean input and applies after the last capture on each signal path, where amp hiss appears. Bass/mid/treble use the TONE3000 plugin's voicing.
 - 48 kHz, 128-frame buffers. Blocks are swapped without the audio thread allocating or locking.
 
+
+## Tuner
+
+The tuning fork in the top bar (⌘T) opens the tuner: the note you play, its octave, how many cents sharp or flat, and the frequency. **Needle** shows it as an analog meter, **Digital** as a strip of lights; both turn green within 2 cents. It hears the input before the chain, so drive and effects don't confuse it, and covers a 5-string bass's low B (31 Hz) to the 24th fret of a guitar (1.3 kHz), within a fraction of a cent. **Mute while tuning** (on by default) silences the guitar while the drums keep playing, and **A4** sets the reference from 430 to 450 Hz. In a DAW the plugin listens and the editor shows the note.
+
+## Drum machine
+
+A sampled acoustic kit to play along with, built into the master strip: **play**, the groove (click it to open the drum window), **Fill**, **Tap** tempo and **Level**.
+
+![The drum window over the grid: grooves by style on the left, the Classic rock pattern on a 13-lane step grid with the playhead on beat 2, and Tempo, Swing and Level beside the transport](docs/images/drums.png)
+
+- **35 grooves** in 13 styles: rock, pop, funk, soul, hip-hop, metal, punk, Latin, country, blues, jazz and reggae, plus a click and a hi-hat for practice. Each is two bars, with a variation in the second (a pickup kick, an open hat into the next bar), plus a fill that leads back in. Every hit has its own velocity, so the hats breathe and the ghost notes sit under the backbeat. Each groove plays at its own tempo and swing until you change them, and has its own feel: the snare behind the beat in neo-soul and boom bap, and a looser drummer in lo-fi than in metal.
+- **The drum window** shows the groove on a step grid: kick, snare, rimshot, cross-stick, hi-hat (closed, pedal, open), three toms, ride, ride bell and crash. Brighter steps are hit harder. Click a step to turn it on, then accent, ghost and off; click a drum's name to hear it. **Bar 1 / Bar 2 / Fill** picks which bar you edit: bar 2 repeats bar 1 until you change a step in it, and **Repeat bar 1** links it again. **Sixteenths / Triplets** sets the feel (12 steps for shuffles and swing), and **Fill every** plays the fill on its own every 4, 8 or 16 bars. A crash lands on the bar after a fill. Space plays and stops.
+- **Save as…** keeps your groove in `~/Music/NAM Blood/Grooves/` (one JSON file each), listed under **Mine**; **Delete** removes one of yours.
+- **The sound:** each piece is levelled from the samples' measured loudness, so a soft and a hard hit differ by how hard they are played and not by which recording they came from. Velocity picks between three layers and four round robins, and the closed and pedal hi-hats choke the open one. A gentle bus compressor glues the kit, slow enough to keep each hit's attack.
+- **Effects on the drums:** the drums have their own chain, one row of eight slots below the grid (**Add drum effects** under the grid, or **Effects** in the drum window). Put a compressor or preamp capture, a room IR, anything from your library on it, and the drums play through it in stereo. It is separate from the guitar's: the gate, EQ and volume don't touch the drums, the drum **Level** comes after their effects, and blocks move only along the drum row. The drum chain stays when you load a guitar preset and isn't saved in one; undo and a DAW project keep it. With no drum effects the drums join the output after the rig and never go through the amp.
+- **In a DAW** the drums follow the transport: they play when the DAW plays, at its tempo, locked to its bars. The play button turns them on for the project, and the tempo shows the DAW's.
+- The kit is [Big Rusty Drums](https://github.com/sfzinstruments/karoryfer.big-rusty-drums) by Karoryfer Samples (CC0), mixed down from its close and overhead mics to 117 stereo 48 kHz samples in `assets/drums/` (12 MB). `make drumkit` rebuilds them from the original files in `third_party/bigrusty/` with `tools/build_drumkit.py` (needs ffmpeg).
 
 ## In your DAW (VST3, AU, CLAP)
 
@@ -95,6 +113,7 @@ The first build fetches the plugin SDKs (`make plugin-deps`: CLAP, clap-wrapper,
 
 ## Layout
 
-- `src/` — Blood UI (`main.blood`, `widgets.blood`, `t3k.blood`, `engine.blood`), tests, and `snapshot.blood` (renders the window to PNG: `./build/snapshot out.png [demo|live]`).
-- `native/` — engine (`namb_engine.cpp`), TONE3000 client (`t3k_mac.mm`), CLI renderer (`namb_cli.c`: `namb_cli IN.wav OUT.wav BLOCK...`, `--preset`, `--presets`, `--devices`).
+- `src/` — Blood UI (`main.blood`, `drums.blood`, `tuner.blood`, `widgets.blood`, `t3k.blood`, `engine.blood`), tests, and `snapshot.blood` (renders the window to PNG: `./build/snapshot out.png [demo|live]`).
+- `native/` — engine (`namb_engine.cpp`, drum machine in `namb_drums.h`, pitch detection in `namb_tuner.h`), TONE3000 client (`t3k_mac.mm`), CLI renderer (`namb_cli.c`: `namb_cli IN.wav OUT.wav BLOCK...`, `--preset`, `--presets`, `--devices`).
+- `assets/drums/` — the drum kit's samples and its license.
 - `third_party/` — NeuralAmpModelerCore, miniaudio, Blood sources.

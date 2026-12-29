@@ -26,7 +26,17 @@ enum {
   NAMB_P_SOURCE = 9,       // 0 live input, 1 loop the loaded DI file
   NAMB_P_IN_CHANNEL = 10,  // which input channel carries the guitar: 0 or 1
   NAMB_P_TONE_ON = 11,     // 1 runs the tone stack
-  NAMB_P_COUNT = 12
+  // The drum machine (not part of tone presets).
+  NAMB_P_DRUM_PLAY = 12,       // 1 plays (in a DAW: plays while the DAW plays)
+  NAMB_P_DRUM_TEMPO = 13,      // beats per minute, 40..240 (a DAW's own tempo wins)
+  NAMB_P_DRUM_LEVEL = 14,      // dB, -40..+6
+  NAMB_P_DRUM_SWING = 15,      // percent, 50 (straight) .. 75; sixteenth-note grooves only
+  NAMB_P_DRUM_FILL_EVERY = 16, // play the fill every N bars: 0 (only on request), 4, 8 or 16
+  // The tuner (not saved in presets).
+  NAMB_P_TUNER = 17,           // 1 listens to the input for its pitch (NAMB_M_TUNER_HZ)
+  NAMB_P_TUNER_MUTE = 18,      // 1 mutes the guitar while the tuner is on (the drums keep playing)
+  NAMB_P_TUNER_REF = 19,       // the A above middle C, Hz (430..450, normally 440)
+  NAMB_P_COUNT = 20
 };
 
 // Meter ids for namb_meter.
@@ -39,6 +49,12 @@ enum {
   NAMB_M_BLOCK = 5,      // device period in frames
   NAMB_M_DI_POS = 6,     // DI loop position, 0..1
   NAMB_M_XRUNS = 7,      // blocks that overran their deadline since start
+  NAMB_M_DRUM_POS = 8,   // drum step playing (0..15), +32 in the fill, +64 when a fill waits, +128 in bar 2; -1 stopped
+  NAMB_M_DRUM_TEMPO = 9, // the tempo the drums play at (a DAW's tempo when they follow one)
+  NAMB_M_DRUM_KIT = 10,  // 0 not loaded, 1 loading, 2 ready, -1 missing
+  NAMB_M_DRUM_HOST = 11, // 1 when the drums follow a DAW's transport
+  NAMB_M_TUNER_HZ = 12,  // the input's pitch while the tuner is on, Hz; 0 when there is none
+  NAMB_M_TUNER_DB = 13,  // the input level the tuner hears, dBFS
 };
 
 // Lifecycle.
@@ -56,9 +72,14 @@ uint64_t namb_last_error(uint8_t* buf, size_t cap);
 // (parallel, mixed with path A at the output). A row without a branch gets its level and pan
 // at its end. The noise gate's gain goes after the last NAM block on each signal path; the
 // global EQ and output stage follow the grid.
+//
+// Below the grid, row NAMB_DRUM_ROW is the drums' own chain: the drum machine plays through
+// its blocks in stereo, without the guitar's gate, EQ or volume. Presets leave it alone (a
+// preset is a guitar rig), but the plugin's state and undo keep it.
 #define NAMB_ROWS 4
 #define NAMB_COLS 8
-#define NAMB_MAX_BLOCKS (NAMB_ROWS * NAMB_COLS)
+#define NAMB_DRUM_ROW 4
+#define NAMB_MAX_BLOCKS ((NAMB_ROWS + 1) * NAMB_COLS)
 
 // Routing ids for namb_route_set / namb_route_get.
 enum {
@@ -176,6 +197,37 @@ int32_t namb_can_undo(void);
 int32_t namb_can_redo(void);
 int32_t namb_dirty(void);
 
+// ---------------------------------------------------------------------------
+// Drum machine. A groove is a one-bar main pattern and a one-bar fill, each NAMB_DRUM_LANES
+// lanes of up to 16 steps holding a velocity: 0 off, 1 ghost, 2 normal, 3 accent. Grooves
+// are built in, or saved by the user to ~/Music/NAM Blood/Grooves. Playing, tempo, level,
+// swing and fills are NAMB_P_DRUM_* parameters.
+#define NAMB_DRUM_LANES 13 // kick, snare, rimshot, cross-stick, hi-hat, hi-hat pedal, open hi-hat,
+                           // high tom, mid tom, floor tom, ride, ride bell, crash
+int32_t namb_drum_groove_count(void);
+uint64_t namb_drum_groove_info(int32_t index, uint8_t* buf, size_t cap); // "style\tname\tuser(0|1)"
+int32_t namb_drum_groove_load(int32_t index);   // its pattern, tempo and swing; 0 or -1
+int32_t namb_drum_groove_current(void);         // the groove the pattern came from, or -1
+uint64_t namb_drum_name(uint8_t* buf, size_t cap); // "style\tname" of the pattern
+int32_t namb_drum_edited(void);                 // 1 when changed since loaded or saved
+int32_t namb_drum_steps(void);                  // 16 or 12 (triplets)
+void namb_drum_set_steps(int32_t steps);
+// part 0 bar 1, 1 the fill, 2 bar 2 (bar 1's steps while bar 2 repeats it); velocity 0 (off) .. 127
+int32_t namb_drum_cell(int32_t part, int32_t lane, int32_t step);
+void namb_drum_set_cell(int32_t part, int32_t lane, int32_t step, int32_t vel); // bar 2 becomes its own
+void namb_drum_clear(int32_t part);
+int32_t namb_drum_bar2_own(void);          // 1: bar 2 has its own steps; 0: it repeats bar 1
+void namb_drum_set_bar2_own(int32_t own);  // 1 copies bar 1 to start from; 0 repeats bar 1 again
+int32_t namb_drum_save(const uint8_t* name, size_t len); // a user groove; returns its index or -1
+int32_t namb_drum_delete(int32_t index);                 // user grooves only; 0 or -1
+void namb_drum_fill(void);                       // play the fill in the next bar
+void namb_drum_tap(void);                        // tap tempo: sets NAMB_P_DRUM_TEMPO
+void namb_drum_hit(int32_t lane, int32_t vel);   // play one hit now (audition), velocity 1..127
+uint64_t namb_drum_state(uint8_t* buf, size_t cap); // the pattern and drum settings, JSON
+int32_t namb_drum_state_apply(const uint8_t* text, size_t len);
+// Plugin: the host's transport for the block about to render. state -1 none, 0 stopped, 1 playing.
+void namb_host_transport(void* inst, int32_t state, double beats, double bpm);
+
 // Fixes the window's size (no resize, no zoom). Main thread. Returns the windows locked.
 // ---------------------------------------------------------------------------
 // Plugin hosting. Each plugin instance owns an engine; namb_instance_use picks the engine the
@@ -200,7 +252,8 @@ void namb_history_reset(void);
 // Link between a plugin instance and its editor (the NAM Blood app), over a local socket.
 // Editor side: after namb_link_connect, every setter and finished change goes to the plugin,
 // and meters come from it.
-enum { NAMB_LINK_PARAM = 1, NAMB_LINK_BLOCK = 2, NAMB_LINK_ROUTE = 3, NAMB_LINK_STATE = 4 };
+enum { NAMB_LINK_PARAM = 1, NAMB_LINK_BLOCK = 2, NAMB_LINK_ROUTE = 3, NAMB_LINK_STATE = 4,
+       NAMB_LINK_DRUMS = 5, NAMB_LINK_DRUM_FILL = 6, NAMB_LINK_DRUM_HIT = 7 };
 int32_t namb_link_connect(const uint8_t* path, size_t len); // 0 linked
 int32_t namb_linked(void);
 uint64_t namb_link_arg(uint8_t* buf, size_t cap); // the --link path the app was opened with
@@ -225,7 +278,12 @@ void namb_link_push_state(void* srv);                 // main thread: the whole 
 void namb_link_push_param(void* srv, int32_t id, double value);
 void namb_link_front(void* srv);                      // ask the editor to come forward
 
-int32_t namb_window_lock(void);
+// Keeps the window resizable (and its zoom button on), no smaller than min_w x min_h points of
+// content. Main thread. Returns how many windows it set, 0 before the window exists.
+int32_t namb_window_min_size(double min_w, double min_h);
+// The app's top bar stands in for the title bar: 0 starts moving the window with the mouse, 1
+// follows it, 2 ends; 3 zooms (a double-click). Main thread.
+int32_t namb_window_drag(int32_t phase);
 // Resizes the window's content to w x h points (within its screen) and centers it. Main thread.
 int32_t namb_window_size(double w, double h);
 // The interface zoom, in percent (50..200), kept across launches.

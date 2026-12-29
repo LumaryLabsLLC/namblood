@@ -92,6 +92,28 @@ int main(int argc, char** argv)
     CHECK(namb_chain_count() == 0, "removes it in the plugin");
   }
 
+  // The drums: a groove picked and a step set in the editor play in the plugin.
+  namb_instance_use(editor);
+  CHECK(namb_drum_groove_load(1) == 0, "the editor picks a groove");
+  namb_drum_set_cell(0, 0, 3, 127);
+  namb_set_param(NAMB_P_DRUM_PLAY, 1.0);
+  char ename[128] = {0};
+  namb_drum_name(reinterpret_cast<uint8_t*>(ename), sizeof(ename) - 1);
+  const double etempo = namb_get_param(NAMB_P_DRUM_TEMPO);
+  settle(srv, 300);
+  namb_instance_use(plugin);
+  char pname[128] = {0};
+  namb_drum_name(reinterpret_cast<uint8_t*>(pname), sizeof(pname) - 1);
+  const int pcell = namb_drum_cell(0, 0, 3);
+  const int pedited = namb_drum_edited();
+  namb_instance_use(editor);
+  CHECK(std::string(pname) == ename, "the plugin plays the same groove");
+  CHECK(pcell == 127 && pedited == 1, "with the editor's step (accent on the kick)");
+  CHECK(std::fabs(namb_instance_get_param(plugin, NAMB_P_DRUM_TEMPO) - etempo) < 1e-9, "at the groove's tempo");
+  CHECK(namb_instance_get_param(plugin, NAMB_P_DRUM_PLAY) > 0.5, "and the drums are on in the plugin");
+  const int drum_echo = namb_link_pump(srv) & 2;
+  (void)drum_echo;
+
   namb_instance_set_param(plugin, NAMB_P_TREBLE, 2.0); // automation in the DAW
   namb_link_push_param(srv, NAMB_P_TREBLE, 2.0);
   usleep(200000);

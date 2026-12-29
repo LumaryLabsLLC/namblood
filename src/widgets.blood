@@ -147,6 +147,10 @@ pub struct KnobEdit {
     pub field: ui.TextField = ui.TextField {}
 }
 
+/// The one knob size, everywhere: the master strip, the block editor, the row mixer and the
+/// drums.
+pub const KNOB: f32 = 64.0
+
 pub const NO_KNOB: u64 = 999999
 
 pub fn knob_with(mut v: ui.View<Msg>, edit: KnobEdit, key: str, label: str, shown: str, ratio: f32, id: u64, lit: bool, ink: ui.Color, size: f32) {

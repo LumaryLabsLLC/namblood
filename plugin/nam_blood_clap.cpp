@@ -217,6 +217,16 @@ clap_process_status p_process(const clap_plugin_t* p, const clap_process_t* proc
     std::memcpy(pl->in_copy.data(), in, n * sizeof(float));
     in = pl->in_copy.data();
   }
+  // The drums follow the DAW: its tempo, and its position while it plays.
+  if (const clap_event_transport_t* t = proc->transport)
+  {
+    const bool playing = (t->flags & CLAP_TRANSPORT_IS_PLAYING) != 0;
+    const double beats = (t->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) ? double(t->song_pos_beats) / double(CLAP_BEATTIME_FACTOR) : 0.0;
+    const double bpm = (t->flags & CLAP_TRANSPORT_HAS_TEMPO) ? t->tempo : 0.0;
+    namb_host_transport(pl->engine, playing ? 1 : 0, beats, bpm);
+  }
+  else
+    namb_host_transport(pl->engine, -1, 0.0, 0.0);
   namb_host_process(pl->engine, in, ol, orr, int32_t(n));
   return CLAP_PROCESS_CONTINUE;
 }

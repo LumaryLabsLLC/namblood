@@ -1,0 +1,249 @@
+/// The tuner: the note the input is playing and how far off it is, as a needle (analog) or a
+/// strip of lights (digital). The engine finds the pitch; this turns it into a note and draws it.
+namespace namblood
+
+// ---------------------------------------------------------------------------
+// State
+
+pub const TUNER_NEEDLE: u64 = 0
+pub const TUNER_DIGITAL: u64 = 1
+/// Within this many cents the note reads as in tune.
+pub const TUNER_IN_TUNE: f32 = 2.0
+priv const TUNER_W: f32 = 560.0
+priv const TUNER_GAUGE_H: f32 = 210.0
+/// Readings with no pitch, at the tick rate, before the display lets the last note go (~0.6 s).
+priv const TUNER_HOLD_TICKS: u64 = 18
+
+@derive(Eq, Show)
+pub struct Tuner {
+    pub open: bool = false
+    pub style: u64 = TUNER_NEEDLE
+    pub mute: bool = true
+    /// The A above middle C, Hz.
+    pub ref_hz: f32 = 440.0
+    /// The latest pitch, Hz; 0 when none.
+    pub hz: f32 = 0.0
+    /// The note shown (MIDI number) and its offset; `cents` eases toward the reading.
+    pub note: i64 = -1
+    pub cents: f32 = 0.0
+    pub target: f32 = 0.0
+    pub quiet: u64 = 0
+}
+
+/// A pitch as a MIDI note number with a fraction (69 is the A at `ref_hz`).
+pub fn tuner_midi(hz: f32, ref_hz: f32) -> f32 {
+    69.0 + 12.0 * std.f32.log2(hz / ref_hz)
+}
+
+pub fn note_name(note: i64) -> str {
+    let names = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"]
+    let ix = ((note % 12i64 + 12i64) % 12i64).to_u64()
+    names[ix].clone()
+}
+
+pub fn note_octave(note: i64) -> i64 {
+    // MIDI 60 is C4.
+    let n = if note < 0i64 { 0i64 } else { note }
+    n / 12i64 - 1i64
+}
+
+/// Takes one reading from the engine: a new note jumps, the same note eases.
+pub fn tuner_read(mut t: Tuner, hz: f32) {
+    if hz > 0.0 {
+        let m = tuner_midi(hz, t.ref_hz)
+        let n = std.f32.round(m).to_i64()
+        t.target = std.num.clamp<f32>((m - n.to_f64().to_f32()) * 100.0, -50.0, 50.0)
+        if n != t.note {
+            t.note = n
+            t.cents = t.target
+        }
+        t.hz = hz
+        t.quiet = 0
+    } else {
+        t.quiet = t.quiet + 1
+        if t.quiet >= TUNER_HOLD_TICKS {
+            t.note = -1
+            t.hz = 0.0
+            t.target = 0.0
+        }
+    }
+    t.cents = t.cents + (t.target - t.cents) * 0.45
+}
+
+pub fn tuner_has_note(t: Tuner) -> bool { t.note >= 0i64 }
+
+pub fn tuner_ink(t: Tuner) -> ui.Color {
+    if !tuner_has_note(t) { return c_faint() }
+    let off = std.f32.abs(t.cents)
+    if off <= TUNER_IN_TUNE { c_ok() } else if off <= 15.0 { c_warn() } else { c_blood() }
+}
+
+pub fn cents_label(t: Tuner) -> str {
+    if !tuner_has_note(t) { return "Play a string" }
+    let c = std.f32.round(t.target).to_i64()
+    if std.f32.abs(t.target) <= TUNER_IN_TUNE { return "In tune" }
+    if c > 0i64 { "${c} cents sharp" } else { "${0i64 - c} cents flat" }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+
+priv fn tpt(cx: f32, cy: f32, r: f32, a: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(cx + r * std.f32.cos(a), cy + r * std.f32.sin(a))
+}
+
+/// The needle's angle for an offset: straight up at 0, 52° either way at ±50 cents.
+priv fn needle_angle(cents: f32) -> f32 {
+    -1.5707963 + std.num.clamp<f32>(cents, -50.0, 50.0) / 50.0 * 0.9
+}
+
+priv fn paint_needle(t: Tuner, mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let cx = w * 0.5
+    let cy = h - 18.0
+    let r = std.num.min<f32>(h - 40.0, w * 0.5 - 20.0)
+    // The scale: a tick every 5 cents, longer every 10.
+    for i in 0..21u64 {
+        let cents = i.to_f32() * 5.0 - 50.0
+        let a = needle_angle(cents)
+        let major = i % 2 == 0
+        let len = if i == 10 { 18.0 } else if major { 12.0 } else { 6.0 }
+        let ink = if i == 10 { c_ok() } else if major { c_muted() } else { c_faint() }
+        c.line(tpt(cx, cy, r, a), tpt(cx, cy, r - len, a), ui.canvas.StrokeStyle { width: if major { 2.0 } else { 1.5 }, ink, caps: ui.CAP_ROUND })
+    }
+    // The in-tune zone, lit while the note is in it.
+    let lit = tuner_has_note(t) && std.f32.abs(t.target) <= TUNER_IN_TUNE
+    let zone = ui.canvas.StrokeStyle { width: 4.0, ink: if lit { c_ok() } else { ui.Color.from_rgb(0x3dcf86u32, 0.25) }, caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(cx, cy), r + 8.0, needle_angle(-TUNER_IN_TUNE * 2.0), needle_angle(TUNER_IN_TUNE * 2.0), zone)
+    let track = ui.canvas.StrokeStyle { width: 2.0, ink: c_line_strong(), caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(cx, cy), r + 8.0, needle_angle(-50.0), needle_angle(-TUNER_IN_TUNE * 2.0 - 1.5), track)
+    c.arc(ui.canvas.Pt.new(cx, cy), r + 8.0, needle_angle(TUNER_IN_TUNE * 2.0 + 1.5), needle_angle(50.0), track)
+    // The needle and its pivot.
+    let a = needle_angle(if tuner_has_note(t) { t.cents } else { 0.0 })
+    let ink = if tuner_has_note(t) { tuner_ink(t) } else { c_faint() }
+    c.line(tpt(cx, cy, 10.0, a), tpt(cx, cy, r - 4.0, a), ui.canvas.StrokeStyle { width: 3.0, ink, caps: ui.CAP_ROUND })
+    c.arc(ui.canvas.Pt.new(cx, cy), 5.0, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 10.0, ink: c_knob_rim() })
+    c.arc(ui.canvas.Pt.new(cx, cy), 9.0, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 1.5, ink: c_line_strong() })
+}
+
+/// A strip of 25 lights, 4 cents apart: the ones between the centre and the offset light up.
+priv fn paint_strip(t: Tuner, mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let n = 25u64
+    let gap = 6.0
+    let seg = (w - gap * (n - 1).to_f32()) / n.to_f32()
+    let at = std.f32.round(std.num.clamp<f32>(t.cents, -48.0, 48.0) / 4.0).to_i64() + 12i64
+    let ink = tuner_ink(t)
+    for i in 0..25u64 {
+        let x = i.to_f32() * (seg + gap) + seg * 0.5
+        let ii = i.to_i64()
+        let centre = i == 12
+        let on = tuner_has_note(t) && ((ii >= 12i64 && ii <= at) || (ii <= 12i64 && ii >= at))
+        let tall = if centre { h } else if i % 4 == 0 { h * 0.8 } else { h * 0.64 }
+        let col = if on { ink } else if centre { ui.Color.from_rgb(0x3dcf86u32, 0.3) } else { c_raised() }
+        let top = (h - tall) * 0.5
+        c.line(ui.canvas.Pt.new(x, top + seg * 0.5), ui.canvas.Pt.new(x, top + tall - seg * 0.5), ui.canvas.StrokeStyle { width: seg, ink: col, caps: ui.CAP_ROUND })
+    }
+}
+
+priv fn ref_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(c_line_strong())
+        radius: 7.0
+        corners: .Rounded
+        hover_bg: .Some(c_raised())
+        pressed_bg: .Some(c_line())
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        txt(mut v, "t", label, 14.0, ui.FACE_MEDIUM, c_soft())
+    }
+}
+
+pub fn draw_tuner(s: App, mut v: ui.View<Msg>) {
+    let t = s.tuner
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000u32, 0.6)) })
+    v.stack("tuner", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        let back = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: back })
+        v.on_click(Msg.TunerWindow { open: false })
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(c_panel())
+                border_w: 1.0
+                border: .Some(c_line_strong())
+                radius: 14.0
+                corners: .Rounded
+                clip_children: true
+                shadow_blur: 40.0
+                shadow_dy: 18.0
+                shadow_alpha: 0.5
+                fade_enter: true
+                enter_dy: -10.0
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: TUNER_W }, style: panel_st }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, Msg.TunerWindow { open: false })
+                // Header.
+                v.row("head", ui.Box { align: .Center, gap: 14.0, h: .Fixed { pt: 64.0 }, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                    v.col("title", ui.Box { gap: 2.0, w: .Hug }) { mut v =>
+                        txt(mut v, "t", "Tuner", 17.0, ui.FACE_SEMIBOLD, c_text())
+                        txt(mut v, "s", "Play one string at a time.", 12.0, ui.FACE_REGULAR, c_muted())
+                    }
+                    v.spacer("sp", .Fill, .Hug)
+                    ui.kit.segments(mut v, "style", ["Needle", "Digital"], t.style, 180.0, .Dark) { ix => Msg.TunerStyle { ix } }
+                    link(mut v, "close", "✕", c_muted(), Msg.TunerWindow { open: false })
+                }
+                let rule = v.style(ui.Style { bg: .Some(c_line()) })
+                v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+                // The note.
+                v.col("read", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 22.0, top: 22.0, right: 22.0, bottom: 6.0 } }) { mut v =>
+                    v.row("note", ui.Box { w: .Hug, align: .End, gap: 4.0, h: .Fixed { pt: 84.0 } }) { mut v =>
+                        let has = tuner_has_note(t)
+                        txt(mut v, "n", if has { note_name(t.note) } else { "–" }, 76.0, ui.FACE_SEMIBOLD, if has { tuner_ink(t) } else { c_faint() })
+                        if has {
+                            v.col("oct", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0 } }) { mut v =>
+                                txt(mut v, "o", "${note_octave(t.note)}", 22.0, ui.FACE_MEDIUM, c_muted())
+                            }
+                        }
+                    }
+                    txt(mut v, "c", cents_label(t), 15.0, ui.FACE_MEDIUM, if tuner_has_note(t) { c_soft() } else { c_muted() })
+                    txt(mut v, "hz", if tuner_has_note(t) { "${fixed1(t.hz)} Hz" } else { if s.running || s.linked { "Listening to the input" } else { "Audio is off" } }, 12.0, ui.FACE_TABULAR_MONO, c_muted())
+                }
+                // The meter.
+                v.col("gauge", ui.Box { align: .Center, pad: ui.Insets { left: 28.0, top: 8.0, right: 28.0, bottom: 18.0 } }) { mut v =>
+                    if t.style == TUNER_DIGITAL {
+                        v.col("strip", ui.Box { gap: 10.0, h: .Fixed { pt: TUNER_GAUGE_H }, justify: .Center }) { mut v =>
+                            v.canvas("leds", ui.Size { w: TUNER_W - 56.0, h: 64.0 }) { mut c, _ => paint_strip(t, mut c) }
+                            v.row("ends", ui.Box { w: .Fixed { pt: TUNER_W - 56.0 } }) { mut v =>
+                                txt(mut v, "flat", "♭  flat", 12.0, ui.FACE_MEDIUM, c_muted())
+                                v.spacer("sp", .Fill, .Hug)
+                                txt(mut v, "sharp", "sharp  ♯", 12.0, ui.FACE_MEDIUM, c_muted())
+                            }
+                        }
+                    } else {
+                        v.canvas("needle", ui.Size { w: TUNER_W - 56.0, h: TUNER_GAUGE_H }) { mut c, _ => paint_needle(t, mut c) }
+                    }
+                }
+                v.rect("rule2", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
+                // Footer.
+                v.row("foot", ui.Box { align: .Center, gap: 10.0, h: .Fixed { pt: 56.0 }, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                    v.row("mute", ui.Box { w: .Fixed { pt: 210.0 } }) { mut v => ui.kit.switch_compact(mut v, "mute", "Mute while tuning", t.mute, Msg.TunerMute, .Dark) }
+                    v.spacer("sp", .Fill, .Hug)
+                    txt(mut v, "a4", "A4", 12.0, ui.FACE_SEMIBOLD, c_muted())
+                    ref_button(mut v, "down", "−", Msg.TunerRef { by: -1 })
+                    v.row("ref", ui.Box { w: .Fixed { pt: 62.0 }, justify: .Center }) { mut v =>
+                        txt(mut v, "hz", "${std.f32.round(t.ref_hz).to_i64()} Hz", 13.0, ui.FACE_TABULAR_MONO, c_text())
+                    }
+                    ref_button(mut v, "up", "+", Msg.TunerRef { by: 1 })
+                }
+            }
+        }
+    }
+}

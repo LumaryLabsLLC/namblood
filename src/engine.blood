@@ -22,7 +22,8 @@ pub extern service Namb {
     fn can_undo() -> i32 = "namb_can_undo"
     fn can_redo() -> i32 = "namb_can_redo"
     fn dirty() -> i32 = "namb_dirty"
-    fn window_lock() -> i32 = "namb_window_lock"
+    fn window_min_size(min_w: f64, min_h: f64) -> i32 = "namb_window_min_size"
+    fn window_drag(phase: i32) -> i32 = "namb_window_drag"
     fn window_front() = "namb_window_front"
     fn link_arg(mut buf: [u8]) -> u64 = "namb_link_arg"
     fn link_connect(path: [u8]) -> i32 = "namb_link_connect"
@@ -54,6 +55,25 @@ pub extern service Namb {
     fn set_param(id: i32, value: f64) = "namb_set_param"
     fn meter(id: i32) -> f64 = "namb_meter"
     fn render_file(in_path: [u8], out_path: [u8]) -> i32 = "namb_render_file"
+    // The drum machine.
+    fn drum_groove_count() -> i32 = "namb_drum_groove_count"
+    fn drum_groove_info(index: i32, mut buf: [u8]) -> u64 = "namb_drum_groove_info"
+    fn drum_groove_load(index: i32) -> i32 = "namb_drum_groove_load"
+    fn drum_groove_current() -> i32 = "namb_drum_groove_current"
+    fn drum_name(mut buf: [u8]) -> u64 = "namb_drum_name"
+    fn drum_edited() -> i32 = "namb_drum_edited"
+    fn drum_steps() -> i32 = "namb_drum_steps"
+    fn drum_set_steps(steps: i32) = "namb_drum_set_steps"
+    fn drum_cell(part: i32, lane: i32, step: i32) -> i32 = "namb_drum_cell"
+    fn drum_set_cell(part: i32, lane: i32, step: i32, vel: i32) = "namb_drum_set_cell"
+    fn drum_clear(part: i32) = "namb_drum_clear"
+    fn drum_bar2_own() -> i32 = "namb_drum_bar2_own"
+    fn drum_set_bar2_own(own: i32) = "namb_drum_set_bar2_own"
+    fn drum_save(name: [u8]) -> i32 = "namb_drum_save"
+    fn drum_delete(index: i32) -> i32 = "namb_drum_delete"
+    fn drum_fill() = "namb_drum_fill"
+    fn drum_tap() = "namb_drum_tap"
+    fn drum_hit(lane: i32, vel: i32) = "namb_drum_hit"
 }
 
 // Parameter ids, as in `namb.h`.
@@ -67,6 +87,14 @@ pub const P_BYPASS: u64 = 6
 pub const P_SOURCE: u64 = 9
 pub const P_IN_CHANNEL: u64 = 10
 pub const P_TONE_ON: u64 = 11
+pub const P_DRUM_PLAY: u64 = 12
+pub const P_DRUM_TEMPO: u64 = 13
+pub const P_DRUM_LEVEL: u64 = 14
+pub const P_DRUM_SWING: u64 = 15
+pub const P_DRUM_FILL_EVERY: u64 = 16
+pub const P_TUNER: u64 = 17
+pub const P_TUNER_MUTE: u64 = 18
+pub const P_TUNER_REF: u64 = 19
 
 // Per-block parameter ids, as in `namb.h`.
 pub const B_ENABLED: i32 = 0
@@ -85,7 +113,9 @@ pub const B_PREDELAY_MS: i32 = 12
 // The grid, as in `namb.h`: 4 rows of 8 slots.
 pub const ROWS: u64 = 4
 pub const COLS: u64 = 8
-pub const MAX_BLOCKS: u64 = 32
+/// The drums' own chain: a row below the grid that the drum machine plays through.
+pub const DRUM_ROW: u64 = 4
+pub const MAX_BLOCKS: u64 = 40
 
 // Routing ids, as in `namb.h`.
 pub const R_LEVEL_DB: u64 = 0
@@ -111,6 +141,12 @@ pub const M_RATE: i32 = 4
 pub const M_BLOCK: i32 = 5
 pub const M_DI_POS: i32 = 6
 pub const M_XRUNS: i32 = 7
+pub const M_DRUM_POS: i32 = 8
+pub const M_DRUM_TEMPO: i32 = 9
+pub const M_DRUM_KIT: i32 = 10
+pub const M_DRUM_HOST: i32 = 11
+pub const M_TUNER_HZ: i32 = 12
+pub const M_TUNER_DB: i32 = 13
 
 priv const TEXT_CAP: u64 = 8192
 
@@ -170,4 +206,13 @@ pub fn presets_dir_text() -> str needs { Namb } {
 /// Sets one engine parameter.
 pub fn set_param(id: u64, value: f32) needs { Namb } {
     Namb.set_param(id.to_i32(), value.to_f64())
+}
+
+pub fn drum_groove_text(ix: u64) -> str needs { Namb } {
+    let i = ix.to_i32()
+    read_text { mut b => Namb.drum_groove_info(i, mut b) }
+}
+
+pub fn drum_name_text() -> str needs { Namb } {
+    read_text { mut b => Namb.drum_name(mut b) }
 }

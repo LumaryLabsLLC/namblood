@@ -276,6 +276,102 @@ int main(int argc, char** argv)
     dry_finite = dry_finite && std::isfinite(x);
   CHECK(dry_finite, "and the plugin keeps playing through the swap");
 
+  // The drums, sent by the editor, follow the DAW's transport: silent while it is stopped,
+  // a kick on every beat at 120 BPM while it plays.
+  const std::string drums =
+      "{\"t\":\"d\",\"drums\":{\"format\":\"namblood-groove\",\"name\":\"Test\",\"style\":\"Mine\",\"steps\":16,"
+      "\"tempo\":90,\"swing\":50,\"main\":{\"K\":\"X...X...X...X...\"},\"fill\":{},\"level\":0,\"play\":1}}\n";
+  CHECK(::write(fd, drums.data(), drums.size()) == ssize_t(drums.size()), "the editor turns the drums on");
+  std::fill(inl.begin(), inl.end(), 0.0f);
+  std::fill(inr.begin(), inr.end(), 0.0f);
+  clap_event_transport_t tr{};
+  tr.header = {sizeof(tr), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT, 0};
+  tr.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE;
+  tr.tempo = 120.0;
+  proc.transport = &tr;
+  std::vector<float> stopped;
+  // The kit loads on its own thread the first time the drums are on: wait for it in real time.
+  for (int i = 0; i < 300; ++i)
+  {
+    if (callback_requested.exchange(false))
+      p->on_main_thread(p);
+    p->process(p, &proc);
+    stopped.insert(stopped.end(), outl.begin(), outl.end());
+    usleep(10000);
+  }
+  // (The first half second still carries the dry test's tail through the rate converter.)
+  const std::vector<float> still(stopped.begin() + long(rate / 2), stopped.end());
+  CHECK(rms(still) < 1e-6, "the drums wait while the DAW is stopped (rms %.6f)", rms(still));
+  tr.flags |= CLAP_TRANSPORT_IS_PLAYING;
+  std::vector<float> playing;
+  double beats = 0;
+  const int play_blocks = int(rate * 2 / block);
+  for (int b = 0; b < play_blocks; ++b)
+  {
+    tr.song_pos_beats = clap_beattime(std::llround(beats * double(CLAP_BEATTIME_FACTOR)));
+    p->process(p, &proc);
+    playing.insert(playing.end(), outl.begin(), outl.end());
+    beats += block / rate * 2.0;
+  }
+  // Hits: 5 ms windows whose peak jumps well above the window 10 ms before.
+  const size_t win = size_t(rate * 0.005);
+  std::vector<double> peaks;
+  for (size_t i = 0; i + win <= playing.size(); i += win)
+  {
+    double pk = 0;
+    for (size_t k = i; k < i + win; ++k)
+      pk = std::max(pk, double(std::fabs(playing[k])));
+    peaks.push_back(pk);
+  }
+  std::vector<double> hits;
+  double last_hit = -1;
+  for (size_t k = 0; k < peaks.size(); ++k)
+  {
+    const double before = k >= 2 ? peaks[k - 2] : 0.0;
+    const double t = double(k * win) / rate;
+    if (peaks[k] > 0.1 && peaks[k] > before * 3 && (last_hit < 0 || t - last_hit > 0.3))
+    {
+      hits.push_back(t);
+      last_hit = t;
+    }
+  }
+  const double delay = double(lat) / rate;
+  bool on_beat = hits.size() == 4;
+  for (size_t i = 0; i < hits.size(); ++i)
+    on_beat = on_beat && std::fabs(hits[i] - 0.5 * double(i) - delay) < 0.012;
+  CHECK(on_beat, "the drums play on the DAW's beats at its tempo (%zu hits, first %.3f s, last %.3f s)", hits.size(),
+        hits.empty() ? -1.0 : hits.front(), hits.empty() ? -1.0 : hits.back());
+  tr.flags &= ~CLAP_TRANSPORT_IS_PLAYING;
+  proc.transport = nullptr;
+
+  // The tuner, turned on by the editor: the plugin hears the low E, reports its pitch back, and
+  // mutes the guitar meanwhile.
+  const std::string tune = "{\"t\":\"p\",\"id\":12,\"v\":0}\n{\"t\":\"p\",\"id\":18,\"v\":1}\n{\"t\":\"p\",\"id\":17,\"v\":1}\n";
+  CHECK(::write(fd, tune.data(), tune.size()) == ssize_t(tune.size()), "the editor turns the tuner on");
+  std::vector<float> tuning;
+  double heard = 0.0;
+  for (int i = 0; i < 150 && heard <= 0.0; ++i)
+  {
+    if (callback_requested.exchange(false))
+      p->on_main_thread(p);
+    run(1, tuning);
+    usleep(5000);
+    for (std::string l = read_line(fd, 0); !l.empty(); l = read_line(fd, 0))
+      if (l.rfind("{\"t\":\"m\"", 0) == 0 || l.find("\"t\":\"m\"") != std::string::npos)
+      {
+        const auto at = l.find("\"th\":");
+        if (at != std::string::npos)
+          heard = std::atof(l.c_str() + at + 5);
+      }
+  }
+  const double cents = heard > 0 ? 1200.0 * std::log2(heard / 82.41) : 9999.0;
+  CHECK(std::fabs(cents) < 3.0, "the editor sees the low E's pitch (%.3f Hz, %+.2f cents)", heard, cents);
+  // (The drums were just stopped: let their last hits ring out first.)
+  std::vector<float> ring, muted;
+  run(int(rate / block * 4), ring);
+  run(int(rate / block / 2), muted);
+  CHECK(rms(muted) < 1e-4, "the guitar is muted while tuning (rms %.6f)", rms(muted));
+
   // Closing the plugin closes the editor's link.
   p->stop_processing(p);
   p->deactivate(p);

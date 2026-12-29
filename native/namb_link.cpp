@@ -5,6 +5,9 @@
 //                     {"t":"b","i":I,"p":P,"v":x}        a block parameter
 //                     {"t":"r","id":N,"v":x}            a routing value
 //                     {"t":"state","rig":{...}}          the whole rig, after each finished change
+//                     {"t":"d","drums":{...}}           the drum pattern, after each edit
+//                     {"t":"f"}                          play a drum fill
+//                     {"t":"h","l":L,"v":V}             play one drum hit
 //   plugin -> editor  {"t":"hi","host":"..."}            on connect, then the rig as "state"
 //                     {"t":"state","rig":{...}}          the rig, when the DAW loads a project
 //                     {"t":"p","id":N,"v":x}            automation moved a master parameter
@@ -30,6 +33,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <cerrno>
 #include <crt_externs.h>
 
 #include "json.hpp"
@@ -66,6 +70,8 @@ bool read_lines(int fd, std::string& pending, std::vector<std::string>& lines)
 {
   char buf[16384];
   const ssize_t n = ::read(fd, buf, sizeof(buf));
+  if (n < 0 && (errno == EAGAIN || errno == EINTR))
+    return true;
   if (n <= 0)
     return false;
   pending.append(buf, size_t(n));
@@ -100,6 +106,22 @@ std::string state_line()
     rig = json::object();
   }
   return std::string("{\"t\":\"state\",\"rig\":") + rig.dump() + "}";
+}
+
+std::string drums_line()
+{
+  std::string d(64 * 1024, '\0');
+  d.resize(size_t(namb_drum_state(reinterpret_cast<uint8_t*>(d.data()), d.size())));
+  json j;
+  try
+  {
+    j = json::parse(d);
+  }
+  catch (...)
+  {
+    j = json::object();
+  }
+  return std::string("{\"t\":\"d\",\"drums\":") + j.dump() + "}";
 }
 
 // ---------------------------------------------------------------------------
@@ -143,16 +165,61 @@ struct Server
   std::deque<std::string> inbox;
   std::atomic<bool> stop{false};
   std::thread th;
+  // What the editor has yet to read. The socket does not block: an editor that stops reading
+  // (hung, or paused in a debugger) must never hold up the DAW's threads.
+  std::string outbuf;
+  static constexpr size_t kMaxBacklog = 16u << 20;
 
-  void send(const std::string& line)
+  void drop_client_locked()
+  {
+    const int fd = client_fd.exchange(-1);
+    if (fd >= 0)
+      ::close(fd);
+    outbuf.clear();
+  }
+
+  void flush_locked()
+  {
+    const int fd = client_fd.load();
+    size_t off = 0;
+    while (fd >= 0 && off < outbuf.size())
+    {
+      const ssize_t n = ::write(fd, outbuf.data() + off, outbuf.size() - off);
+      if (n > 0)
+        off += size_t(n);
+      else if (n < 0 && errno == EINTR)
+        continue;
+      else if (n < 0 && errno == EAGAIN)
+        break;
+      else
+      {
+        drop_client_locked();
+        return;
+      }
+    }
+    outbuf.erase(0, off);
+  }
+
+  // `droppable` lines (meters) are skipped while older lines wait: the next ones replace them.
+  void send(const std::string& line, bool droppable = false)
   {
     std::lock_guard<std::mutex> lock(send_mu);
-    const int fd = client_fd.load();
-    if (fd >= 0 && !write_line(fd, line))
+    if (client_fd.load() < 0 || (droppable && !outbuf.empty()))
+      return;
+    outbuf += line;
+    outbuf.push_back('\n');
+    if (outbuf.size() > kMaxBacklog)
     {
-      ::close(fd);
-      client_fd.store(-1);
+      drop_client_locked();
+      return;
     }
+    flush_locked();
+  }
+
+  bool backlog()
+  {
+    std::lock_guard<std::mutex> lock(send_mu);
+    return !outbuf.empty();
   }
 
   void queue(std::string line)
@@ -176,7 +243,7 @@ struct Server
       fds[nfds++] = {listen_fd, POLLIN, 0};
       const int cfd = client_fd.load();
       if (cfd >= 0)
-        fds[nfds++] = {cfd, POLLIN, 0};
+        fds[nfds++] = {cfd, short(POLLIN | (backlog() ? POLLOUT : 0)), 0};
       const int r = ::poll(fds, nfds_t(nfds), 50);
       if (stop.load())
         break;
@@ -186,12 +253,14 @@ struct Server
         if (fd >= 0)
         {
           quiet_pipe(fd);
+          ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
           {
             // A new editor replaces the old one.
             std::lock_guard<std::mutex> lock(send_mu);
             const int old = client_fd.exchange(fd);
             if (old >= 0)
               ::close(old);
+            outbuf.clear();
           }
           pending.clear();
           json hi = {{"t", "hi"}, {"host", host}};
@@ -206,13 +275,16 @@ struct Server
         {
           std::lock_guard<std::mutex> lock(send_mu);
           if (client_fd.load() == fds[1].fd)
-          {
-            ::close(fds[1].fd);
-            client_fd.store(-1);
-          }
+            drop_client_locked();
         }
         for (auto& l : lines)
           queue(std::move(l));
+      }
+      if (nfds > 1 && (fds[1].revents & POLLOUT))
+      {
+        std::lock_guard<std::mutex> lock(send_mu);
+        if (client_fd.load() == fds[1].fd)
+          flush_locked();
       }
       const auto now = std::chrono::steady_clock::now();
       if (client_fd.load() >= 0 && now - last_meter > std::chrono::milliseconds(50))
@@ -224,8 +296,14 @@ struct Server
                   {"gate", namb_instance_meter(inst, NAMB_M_GATE_DB)},
                   {"cpu", namb_instance_meter(inst, NAMB_M_CPU)},
                   {"rate", namb_instance_meter(inst, NAMB_M_RATE)},
-                  {"block", namb_instance_meter(inst, NAMB_M_BLOCK)}};
-        send(m.dump());
+                  {"block", namb_instance_meter(inst, NAMB_M_BLOCK)},
+                  {"ds", namb_instance_meter(inst, NAMB_M_DRUM_POS)},
+                  {"dt", namb_instance_meter(inst, NAMB_M_DRUM_TEMPO)},
+                  {"dk", namb_instance_meter(inst, NAMB_M_DRUM_KIT)},
+                  {"dh", namb_instance_meter(inst, NAMB_M_DRUM_HOST)},
+                  {"th", namb_instance_meter(inst, NAMB_M_TUNER_HZ)},
+                  {"tl", namb_instance_meter(inst, NAMB_M_TUNER_DB)}};
+        send(m.dump(), true);
       }
     }
   }
@@ -269,6 +347,7 @@ int32_t namb_link_connect(const uint8_t* path, size_t len)
   for (auto& m : client->meters)
     m.store(0.0);
   client->meters[NAMB_M_IN_DB].store(-180.0);
+  client->meters[NAMB_M_DRUM_POS].store(-1.0);
   client->meters[NAMB_M_OUT_DB].store(-180.0);
   client->reader = std::thread([c = client] {
     std::string pending;
@@ -295,6 +374,12 @@ int32_t namb_link_connect(const uint8_t* path, size_t len)
             c->meters[NAMB_M_CPU].store(num(m, "cpu"));
             c->meters[NAMB_M_RATE].store(num(m, "rate"));
             c->meters[NAMB_M_BLOCK].store(num(m, "block"));
+            c->meters[NAMB_M_DRUM_POS].store(m.contains("ds") ? num(m, "ds") : -1.0);
+            c->meters[NAMB_M_DRUM_TEMPO].store(num(m, "dt"));
+            c->meters[NAMB_M_DRUM_KIT].store(num(m, "dk"));
+            c->meters[NAMB_M_DRUM_HOST].store(num(m, "dh"));
+            c->meters[NAMB_M_TUNER_HZ].store(num(m, "th"));
+            c->meters[NAMB_M_TUNER_DB].store(m.contains("tl") ? num(m, "tl") : -120.0);
           }
           catch (...)
           {
@@ -384,6 +469,9 @@ void namb_link_note(int32_t kind, int32_t a, int32_t b, double value)
     case NAMB_LINK_BLOCK: client_send(json({{"t", "b"}, {"i", a}, {"p", b}, {"v", value}}).dump()); break;
     case NAMB_LINK_ROUTE: client_send(json({{"t", "r"}, {"id", a}, {"v", value}}).dump()); break;
     case NAMB_LINK_STATE: client_send(state_line()); break;
+    case NAMB_LINK_DRUMS: client_send(drums_line()); break;
+    case NAMB_LINK_DRUM_FILL: client_send("{\"t\":\"f\"}"); break;
+    case NAMB_LINK_DRUM_HIT: client_send(json({{"t", "h"}, {"l", a}, {"v", b}}).dump()); break;
     default: break;
   }
 }
@@ -399,7 +487,13 @@ int32_t namb_link_remote_meter(int32_t id, double* out)
     case NAMB_M_GATE_DB:
     case NAMB_M_CPU:
     case NAMB_M_RATE:
-    case NAMB_M_BLOCK: *out = client->meters[id].load(); return 1;
+    case NAMB_M_BLOCK:
+    case NAMB_M_DRUM_POS:
+    case NAMB_M_DRUM_TEMPO:
+    case NAMB_M_DRUM_KIT:
+    case NAMB_M_DRUM_HOST:
+    case NAMB_M_TUNER_HZ:
+    case NAMB_M_TUNER_DB: *out = client->meters[id].load(); return 1;
     default: *out = 0.0; return 1;
   }
 }
@@ -515,6 +609,16 @@ int32_t namb_link_pump(void* srv)
         namb_block_set(int32_t(num(m, "i")), int32_t(num(m, "p")), num(m, "v"));
       else if (t == "r")
         namb_route_set(int32_t(num(m, "id")), num(m, "v"));
+      else if (t == "d" && m.contains("drums"))
+      {
+        const std::string d = m["drums"].dump();
+        if (namb_drum_state_apply(reinterpret_cast<const uint8_t*>(d.data()), d.size()) == 0)
+          bits |= 2;
+      }
+      else if (t == "f")
+        namb_drum_fill();
+      else if (t == "h")
+        namb_drum_hit(int32_t(num(m, "l")), int32_t(num(m, "v")));
       else if (t == "state" && m.contains("rig"))
       {
         const std::string rig = m["rig"].dump();
