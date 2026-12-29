@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -2987,6 +2988,109 @@ void namb_set_audio_prefs(int32_t rate, int32_t frames)
     f << j.dump(2) << "\n";
   }
   std::filesystem::rename(tmp, audio_file(), ec);
+}
+
+static std::string eq_presets_file() { return home_dir() + "/Library/Application Support/NAM Blood/eq-presets.json"; }
+
+static nlohmann::json eq_presets_read()
+{
+  std::ifstream f(eq_presets_file());
+  if (!f)
+    return nlohmann::json::array();
+  try
+  {
+    nlohmann::json j;
+    f >> j;
+    if (j.is_object() && j.contains("presets") && j["presets"].is_array())
+      return j["presets"];
+  }
+  catch (...)
+  {
+  }
+  return nlohmann::json::array();
+}
+
+static bool eq_presets_write(const nlohmann::json& list)
+{
+  std::error_code ec;
+  std::filesystem::create_directories(home_dir() + "/Library/Application Support/NAM Blood", ec);
+  const std::string tmp = eq_presets_file() + ".tmp";
+  {
+    std::ofstream f(tmp, std::ios::trunc);
+    if (!f)
+      return false;
+    f << nlohmann::json{{"format", "namblood-eq-presets"}, {"presets", list}}.dump(2) << "\n";
+  }
+  std::filesystem::rename(tmp, eq_presets_file(), ec);
+  return !ec;
+}
+
+uint64_t namb_eq_presets(uint8_t* buf, size_t cap)
+{
+  std::string out;
+  for (const auto& p : eq_presets_read())
+  {
+    if (!p.is_object() || !p.contains("values") || !p["values"].is_array() || p["values"].size() != NAMB_EQ_BANDS * 4)
+      continue;
+    std::string name = p.value("name", "");
+    name.erase(std::remove_if(name.begin(), name.end(), [](char c) { return c == '\t' || c == '\n' || c == '\r'; }), name.end());
+    if (name.empty())
+      continue;
+    out += name + "\t";
+    for (size_t i = 0; i < p["values"].size(); ++i)
+    {
+      char num[32];
+      std::snprintf(num, sizeof num, "%s%.4g", i ? "," : "", p["values"][i].is_number() ? p["values"][i].get<double>() : 0.0);
+      out += num;
+    }
+    out += "\n";
+  }
+  return copy_out(out, buf, cap);
+}
+
+int32_t namb_eq_preset_save(const uint8_t* name, size_t name_len, const uint8_t* values, size_t values_len)
+{
+  const std::string n = to_string(name, name_len);
+  std::vector<double> v;
+  std::stringstream ss(to_string(values, values_len));
+  std::string item;
+  while (std::getline(ss, item, ','))
+    v.push_back(std::atof(item.c_str()));
+  if (n.empty() || v.size() != NAMB_EQ_BANDS * 4)
+  {
+    set_error("That EQ preset needs a name and all ten bands.");
+    return -1;
+  }
+  nlohmann::json list = nlohmann::json::array();
+  bool replaced = false;
+  for (const auto& p : eq_presets_read())
+  {
+    if (p.is_object() && p.value("name", "") == n)
+    {
+      list.push_back({{"name", n}, {"values", v}});
+      replaced = true;
+    }
+    else
+      list.push_back(p);
+  }
+  if (!replaced)
+    list.push_back({{"name", n}, {"values", v}});
+  if (!eq_presets_write(list))
+  {
+    set_error("Could not save the EQ preset.");
+    return -1;
+  }
+  return 0;
+}
+
+int32_t namb_eq_preset_delete(const uint8_t* name, size_t name_len)
+{
+  const std::string n = to_string(name, name_len);
+  nlohmann::json list = nlohmann::json::array();
+  for (const auto& p : eq_presets_read())
+    if (!(p.is_object() && p.value("name", "") == n))
+      list.push_back(p);
+  return eq_presets_write(list) ? 0 : -1;
 }
 
 // One per line: the rates the chosen output (and input, when it is another device) both offer.

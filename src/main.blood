@@ -191,6 +191,7 @@ pub const DD_RATE: u64 = 2
 pub const DD_FRAMES: u64 = 3
 pub const DD_CHANNEL: u64 = 4
 pub const DD_ZOOM: u64 = 5
+pub const DD_EQ_PRESET: u64 = 6
 
 pub const MENU_TOGGLE: u64 = 0
 pub const MENU_REPLACE: u64 = 1
@@ -278,6 +279,11 @@ pub struct App {
     /// A dragged point's frequency and gain when the drag began.
     pub eq_grab_hz: f32 = 0.0
     pub eq_grab_db: f32 = 0.0
+    /// The EQ presets (built-in, then yours), the one last picked or saved, and naming a new one.
+    pub eq_presets: Vec<EqPreset> = []
+    pub eq_preset: str = ""
+    pub eq_naming: bool = false
+    pub eq_name_draft: str = ""
     /// The metronome: on, its level (dB), and the beat of the bar it last clicked (-1 off).
     pub metro: bool = false
     pub metro_db: f32 = -6.0
@@ -412,6 +418,10 @@ pub enum Msg {
     EqToggle { band: u64 }
     EqDrag { band: u64, phase: u8, dx: f32, dy: f32, w: f32, h: f32 }
     EqWheel { band: u64, dy: f32, precise: bool }
+    EqNaming { open: bool }
+    EqNameDraft { text: str }
+    EqSave
+    EqDelete
     /// The metronome on or off.
     Metronome
     /// The tempo by `by` BPM (the arrows), or by a scroll of `dy` points.
@@ -2336,6 +2346,12 @@ pub fn dropdown_options(s: App, which: u64) -> (Vec<str>, Option<u64>) {
         names.push("Input 1")
         names.push("Input 2")
         at = .Some(s.rig.in_channel)
+    } else if which == DD_EQ_PRESET {
+        for i in 0..s.eq_presets.len() {
+            let p = s.eq_presets[i].clone()
+            names.push(if p.user { "${p.name}  ·  yours" } else { p.name.clone() })
+        }
+        at = eq_find_preset(s.eq_presets.clone(), s.eq_preset.clone())
     } else if which == DD_ZOOM {
         let levels = zoom_levels()
         for i in 0..levels.len() {
@@ -2352,6 +2368,7 @@ pub fn dropdown_label(s: App, which: u64) -> str {
     if at is .Some(i) && i < names.len() { return names[i].clone() }
     if which == DD_RATE && audio_rate_shown(s) > 0 { return rate_label(audio_rate_shown(s)) }
     if which == DD_FRAMES { return frames_label(s.audio_frames, audio_rate_shown(s)) }
+    if which == DD_EQ_PRESET { return "Presets" }
     "—"
 }
 
@@ -2392,7 +2409,7 @@ priv fn draw_dropdown(s: App, d: Dropdown, mut v: ui.View<Msg>) {
         v.on_click(Msg.CloseDropdown)
         v.key(.Escape, ui.Mods {}, Msg.CloseDropdown)
         let row_h: f32 = 28.0
-        let h = std.f32.min(names.len().to_f32() * (row_h + 1.0) + 10.0, 330.0)
+        let h = std.f32.min(names.len().to_f32() * (row_h + 1.0) + 10.0, 440.0)
         let w = std.f32.max(d.w, 160.0)
         let x = if d.x < 0.0 { (v.width() - w) / 2.0 } else { std.f32.min(d.x, v.width() - w - 8.0) }
         // Below the button, or above it when the window ends first.
@@ -2412,7 +2429,7 @@ priv fn draw_dropdown(s: App, d: Dropdown, mut v: ui.View<Msg>) {
                 fade_enter: true
                 enter_dy: -4.0
             })
-            v.col("menu", ui.Box { w: .Fixed { pt: w }, max_h: 330.0, style: st }) { mut v =>
+            v.col("menu", ui.Box { w: .Fixed { pt: w }, max_h: 440.0, style: st }) { mut v =>
                 v.describe_dialog()
                 v.scroll("list", ui.Box { h: .Fixed { pt: h - 10.0 }, gap: 1.0 }) { mut v =>
                     for i in 0..names.len() {
@@ -2523,9 +2540,9 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
         if s.drums.open && !s.settings { draw_drums(s, mut v) }
         if s.tuner.open && !s.settings { draw_tuner(s, mut v) }
         if s.eq_open && !s.settings { draw_eq_window(s, mut v) }
+        if s.dd is .Some(d) && (s.settings || s.eq_open) { draw_dropdown(s, d, mut v) }
         if s.midi.open && !s.settings { draw_midi(s, mut v) }
         if s.menu is .Some(m) && m.ix < s.chain.len() && !s.settings { draw_block_menu(s, m.clone(), mut v) }
-        if s.dd is .Some(d) && s.settings { draw_dropdown(s, d, mut v) }
     }
 }
 
@@ -2981,6 +2998,10 @@ priv fn records_step(m: Msg) -> bool {
         Msg.CloseDropdown => false
         Msg.EqWindow { open } => false
         Msg.EqSelect { band } => false
+        Msg.EqNaming { open } => false
+        Msg.EqNameDraft { text } => false
+        Msg.EqSave => false
+        Msg.EqDelete => false
         Msg.EqDrag { band, phase, dx, dy, w, h } => phase == 2u8
         Msg.TempoWheel { dy, precise } => false
         Msg.MidiWindow { open } => false
@@ -3069,6 +3090,13 @@ priv fn refresh_route(mut s: App) needs { Namb } {
 }
 
 /// Reads the global settings back after a preset changed them.
+/// The built-in EQ presets, then yours.
+priv fn read_eq_presets(mut s: App) needs { Namb } {
+    let all = eq_builtin_presets()
+    for p in parse_eq_presets(eq_presets_text()) { all.push(p.clone()) }
+    s.eq_presets = all
+}
+
 /// Sets one value of one EQ band, here and in the engine.
 priv fn eq_set(mut s: App, band: u64, field: u64, value: f32) needs { Namb } {
     if s.eq.len() != EQ_BANDS * 4 { s.eq = eq_defaults() }
@@ -3947,12 +3975,15 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             if open {
                 s.eq_saved = if s.eq.len() == EQ_BANDS * 4 { s.eq.clone() } else { eq_defaults() }
                 s.eq_saved_mode = s.eq_mode
+                s.eq_naming = false
+                read_eq_presets(mut s)
                 s.picker = false
                 s.drums.open = false
                 s.tuner.open = false
                 s.menu = .None
             }
             s.eq_open = open
+            if !open { s.dd = .None }
         }
         Msg.EqCancel => {
             commit_knob(mut s)
@@ -3963,10 +3994,52 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             s.eq_mode = s.eq_saved_mode
             set_param(P_EQ_MODE, bool_param(s.eq_mode))
             s.eq_open = false
+            s.dd = .None
             say(mut s, "EQ left as it was.")
+        }
+        Msg.EqNaming { open } => {
+            commit_knob(mut s)
+            s.dd = .None
+            s.eq_naming = open
+            if open {
+                let base = if s.eq_preset.is_empty() || s.eq_preset == "Flat" { "My EQ" } else { s.eq_preset.clone() }
+                s.eq_name_draft = base
+            }
+        }
+        Msg.EqNameDraft { text } => { s.eq_name_draft = text }
+        Msg.EqSave => {
+            let name = trimmed(s.eq_name_draft)
+            if name.is_empty() {
+                complain(mut s, "Give the EQ preset a name.")
+                return
+            }
+            // Built-in names stay the built-in presets.
+            if eq_find_preset(eq_builtin_presets(), name) is .Some(_) {
+                complain(mut s, "${name} is a built-in preset: pick another name.")
+                return
+            }
+            if Namb.eq_preset_save(std.bytes.of_str(name), std.bytes.of_str(eq_values_text(s.eq.clone()))) < 0i32 {
+                complain(mut s, engine_error())
+                return
+            }
+            read_eq_presets(mut s)
+            s.eq_preset = name.clone()
+            s.eq_naming = false
+            say(mut s, "Saved the EQ preset ${name}.")
+        }
+        Msg.EqDelete => {
+            let .Some(i) = eq_find_preset(s.eq_presets.clone(), s.eq_preset.clone()) else { return }
+            let p = s.eq_presets[i].clone()
+            if !p.user { return }
+            if Namb.eq_preset_delete(std.bytes.of_str(p.name)) == 0i32 {
+                read_eq_presets(mut s)
+                s.eq_preset = ""
+                say(mut s, "Deleted the EQ preset ${p.name}. The EQ stays as it is.")
+            }
         }
         Msg.EqReset => {
             commit_knob(mut s)
+            s.eq_preset = "Flat"
             let d = eq_defaults()
             for i in 0..d.len() { eq_set(mut s, i / 4, i % 4, d[i]) }
         }
@@ -4022,6 +4095,12 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
                 handle(mut s, Msg.PickFrames { ix }, mut cmds)
             } else if which == DD_CHANNEL {
                 handle(mut s, Msg.Channel { ix }, mut cmds)
+            } else if which == DD_EQ_PRESET {
+                if s.eq_presets.get_cloned(ix) is .Some(p) {
+                    for i in 0..p.values.len() { eq_set(mut s, i / 4, i % 4, p.values[i]) }
+                    s.eq_preset = p.name.clone()
+                    say(mut s, "EQ preset ${p.name}.")
+                }
             } else if which == DD_ZOOM {
                 if zoom_levels().get_cloned(ix) is .Some(pct) { set_zoom(mut s, pct) }
             }

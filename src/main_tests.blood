@@ -910,3 +910,26 @@ test "dragging a point in the EQ editor moves its band" {
     // 40 points of the 820-point graph is a factor of 1000^(40/820), about 1.4.
     assert hz == 1120.0
 }
+
+test "EQ presets: the built-in ones are sound, and yours read back" {
+    let ps = eq_builtin_presets()
+    assert ps.len() == 12
+    assert ps[0].name == "Flat" && eq_is_default(ps[0].values.clone())
+    for p in ps {
+        assert p.values.len() == EQ_BANDS * 4
+        for b in 0..EQ_BANDS {
+            let hz = eq_get(p.values.clone(), b, EQ_HZ)
+            assert hz >= 20.0 && hz <= 20000.0
+            assert std.f32.abs(eq_get(p.values.clone(), b, EQ_DB)) <= EQ_DB_MAX
+        }
+        // None of them blasts or guts the sound in the middle of the guitar's range.
+        assert std.f64.abs(eq_db_at(p.values.clone(), 1000.0)) < 6.0
+    }
+    let mix = ps[eq_find_preset(ps.clone(), "Mix ready") ?? 0].values.clone()
+    let text = "Twin clean\t${eq_values_text(mix)}\nbroken line\nShort\t1,2,3\n"
+    let mine = parse_eq_presets(text)
+    assert mine.len() == 1
+    assert mine[0].name == "Twin clean" && mine[0].user
+    assert eq_same(mine[0].values.clone(), mix)
+    assert !eq_same(mix, eq_defaults())
+}

@@ -76,7 +76,7 @@ pub fn main() -> u8 {
             let b = s.chain[0].clone()
             s.drag = .Some(namblood.ChainDrag { from: 0, row: b.row, col: b.col, to_row: b.row, to_col: b.col, cell_w: 100.0, cell_h: 70.0, lift: -1, dy: -22.0 })
         }
-        if mode == "eq" || mode == "eqwin" {
+        if mode == "eq" || mode == "eqwin" || mode == "eqpresets" {
             s.eq_mode = true
             let e = namblood.eq_defaults()
             e[0] = 1.0
@@ -94,7 +94,12 @@ pub fn main() -> u8 {
             e[9 * 4 + 1] = 9000.0
             s.eq = e
             s.eq_sel = 6
-            s.eq_open = mode == "eqwin"
+            s.eq_open = mode == "eqwin" || mode == "eqpresets"
+            let ps = namblood.eq_builtin_presets()
+            ps.push(namblood.EqPreset { name: "Twin clean", values: namblood.eq_defaults(), user: true })
+            s.eq_presets = ps
+            s.eq_preset = "Mix ready"
+            if mode == "eqpresets" { s.dd = .Some(namblood.Dropdown { which: namblood.DD_EQ_PRESET, x: 830.0, y: 118.0, w: 190.0 }) }
         }
         if mode == "settings" || mode == "rates" {
             s.settings = true

@@ -319,6 +319,12 @@ int32_t namb_window_size(double w, double h);
 int32_t namb_audio_pref_rate(void);
 int32_t namb_audio_pref_frames(void);
 void namb_set_audio_prefs(int32_t rate, int32_t frames);
+// Your own parametric EQ presets, kept in ~/Library/Application Support/NAM Blood/eq-presets.json.
+// The list is one line a preset: its name, a tab, then its NAMB_EQ_BANDS * 4 values, comma-separated.
+uint64_t namb_eq_presets(uint8_t* buf, size_t cap);
+// Saves (or replaces, by name) a preset; `values` is the comma-separated list. 0 when saved.
+int32_t namb_eq_preset_save(const uint8_t* name, size_t name_len, const uint8_t* values, size_t values_len);
+int32_t namb_eq_preset_delete(const uint8_t* name, size_t name_len);
 /* One per line: the rates both chosen devices offer, and the buffer sizes the output allows
    (-1 is the system default device). */
 uint64_t namb_audio_rates(int32_t in_index, int32_t out_index, uint8_t* buf, size_t cap);

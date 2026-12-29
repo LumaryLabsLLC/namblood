@@ -50,6 +50,9 @@ pub extern service Namb {
     fn audio_pref_rate() -> i32 = "namb_audio_pref_rate"
     fn audio_pref_frames() -> i32 = "namb_audio_pref_frames"
     fn set_audio_prefs(rate: i32, frames: i32) = "namb_set_audio_prefs"
+    fn eq_presets(mut buf: [u8]) -> u64 = "namb_eq_presets"
+    fn eq_preset_save(name: [u8], values: [u8]) -> i32 = "namb_eq_preset_save"
+    fn eq_preset_delete(name: [u8]) -> i32 = "namb_eq_preset_delete"
     fn audio_rates(in_index: i32, out_index: i32, mut buf: [u8]) -> u64 = "namb_audio_rates"
     fn audio_buffer_sizes(out_index: i32, mut buf: [u8]) -> u64 = "namb_audio_buffer_sizes"
     fn audio_device_rate(out_index: i32) -> i32 = "namb_audio_device_rate"
@@ -231,6 +234,7 @@ pub fn audio_frame_list(out_index: i32) -> Vec<u64> needs { Namb } {
 }
 
 pub fn drum_sounds_text() -> str needs { Namb } { read_text { mut b => Namb.drum_sounds(mut b) } }
+pub fn eq_presets_text() -> str needs { Namb } { read_text { mut b => Namb.eq_presets(mut b) } }
 pub fn midi_sources_text() -> str needs { Namb } { read_text { mut b => Namb.midi_sources(mut b) } }
 pub fn midi_last_text() -> str needs { Namb } { read_text { mut b => Namb.midi_last(mut b) } }
 pub fn midi_info_text(ix: u64) -> str needs { Namb } {

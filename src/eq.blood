@@ -127,6 +127,89 @@ priv fn fixed2(x: f32) -> str {
 }
 
 // ---------------------------------------------------------------------------
+// Presets
+
+/// A named EQ: the built-in ones, then your own (`user`).
+@derive(Eq, Show)
+pub struct EqPreset {
+    pub name: str = ""
+    pub values: Vec<f32> = []
+    pub user: bool = false
+}
+
+/// The defaults with some bands changed: five numbers a band (band, on, Hz, dB, Q).
+pub fn eq_with(tweaks: Vec<f32>) -> Vec<f32> {
+    let out = eq_defaults()
+    let n = tweaks.len() / 5
+    for i in 0..n {
+        let b = tweaks[i * 5].to_u64()
+        if b < EQ_BANDS {
+            for f in 0..4 { out[b * 4 + f] = tweaks[i * 5 + 1 + f] }
+        }
+    }
+    out
+}
+
+/// Starting points for a guitar (or bass) after the amp: each fixes one common problem or
+/// makes one common sound, and every one can be changed afterwards.
+pub fn eq_builtin_presets() -> Vec<EqPreset> {
+    [
+        EqPreset { name: "Flat", values: eq_defaults() }
+        EqPreset { name: "Tight low end", values: eq_with([0.0, 1.0, 80.0, 0.0, 0.71, 1.0, 1.0, 90.0, -1.5, 0.71, 2.0, 1.0, 180.0, -2.5, 1.2]) }
+        EqPreset { name: "Remove mud", values: eq_with([0.0, 1.0, 70.0, 0.0, 0.71, 3.0, 1.0, 300.0, -4.0, 1.4]) }
+        EqPreset { name: "Cut fizz", values: eq_with([7.0, 1.0, 5200.0, -3.5, 2.0, 9.0, 1.0, 7500.0, 0.0, 0.71]) }
+        EqPreset { name: "Mix ready", values: eq_with([0.0, 1.0, 90.0, 0.0, 0.71, 2.0, 1.0, 250.0, -2.0, 1.4, 6.0, 1.0, 3200.0, 1.5, 1.0, 7.0, 1.0, 6000.0, -2.5, 3.0, 9.0, 1.0, 11000.0, 0.0, 0.71]) }
+        EqPreset { name: "Scooped metal", values: eq_with([0.0, 1.0, 80.0, 0.0, 0.71, 1.0, 1.0, 100.0, 2.0, 0.71, 4.0, 1.0, 650.0, -5.0, 0.8, 6.0, 1.0, 3000.0, 2.5, 1.2, 9.0, 1.0, 9000.0, 0.0, 0.71]) }
+        EqPreset { name: "Lead mid push", values: eq_with([0.0, 1.0, 100.0, 0.0, 0.71, 4.0, 1.0, 800.0, 3.5, 0.9, 5.0, 1.0, 1500.0, 2.0, 1.2, 9.0, 1.0, 8000.0, 0.0, 0.71]) }
+        EqPreset { name: "Bright clean", values: eq_with([0.0, 1.0, 60.0, 0.0, 0.71, 1.0, 1.0, 120.0, -1.5, 0.71, 6.0, 1.0, 3000.0, 2.0, 1.0, 8.0, 1.0, 8000.0, 3.0, 0.71]) }
+        EqPreset { name: "Warm jazz", values: eq_with([0.0, 1.0, 60.0, 0.0, 0.71, 2.0, 1.0, 250.0, 2.0, 0.8, 8.0, 1.0, 4000.0, -3.0, 0.71, 9.0, 1.0, 6000.0, 0.0, 0.71]) }
+        EqPreset { name: "Bass clarity", values: eq_with([0.0, 1.0, 35.0, 0.0, 0.71, 1.0, 1.0, 80.0, 2.0, 0.71, 3.0, 1.0, 400.0, -3.0, 1.0, 6.0, 1.0, 2500.0, 3.0, 1.2, 9.0, 1.0, 8000.0, 0.0, 0.71]) }
+        EqPreset { name: "Quiet room", values: eq_with([1.0, 1.0, 100.0, 4.0, 0.71, 4.0, 1.0, 1000.0, -1.5, 0.7, 8.0, 1.0, 6000.0, 2.5, 0.71]) }
+        EqPreset { name: "Lo-fi radio", values: eq_with([0.0, 1.0, 400.0, 0.0, 0.9, 4.0, 1.0, 1200.0, 4.0, 1.0, 9.0, 1.0, 3000.0, 0.0, 0.9]) }
+    ]
+}
+
+/// Your presets, from the engine's list: a name, a tab, then the values, comma-separated.
+pub fn parse_eq_presets(text: str) -> Vec<EqPreset> {
+    let out: Vec<EqPreset> = []
+    for line in text.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() != 2 || parts[0].is_empty() { continue }
+        let values: Vec<f32> = []
+        for item in parts[1].split(",") {
+            let r = try std.num.parse_f64(item)
+            if r is .Ok(x) { values.push(x.to_f32()) }
+        }
+        if values.len() == EQ_BANDS * 4 { out.push(EqPreset { name: parts[0].clone(), values, user: true }) }
+    }
+    out
+}
+
+/// The values as the engine stores them.
+pub fn eq_values_text(eq: Vec<f32>) -> str {
+    let out = ""
+    for i in 0..(EQ_BANDS * 4) {
+        let x = eq_get(eq, i / 4, i % 4)
+        out = if i == 0 { "${x}" } else { "${out},${x}" }
+    }
+    out
+}
+
+/// Whether two EQs sound the same (each value within a hair).
+pub fn eq_same(a: Vec<f32>, b: Vec<f32>) -> bool {
+    for i in 0..(EQ_BANDS * 4) {
+        if std.f32.abs(eq_get(a, i / 4, i % 4) - eq_get(b, i / 4, i % 4)) > 0.001 { return false }
+    }
+    true
+}
+
+/// The preset called `name`, if there is one.
+pub fn eq_find_preset(list: Vec<EqPreset>, name: str) -> Option<u64> {
+    for i in 0..list.len() { if list[i].name == name { return .Some(i) } }
+    .None
+}
+
+// ---------------------------------------------------------------------------
 // The response
 
 /// RBJ cookbook biquad coefficients, normalized (a0 = 1).
@@ -383,15 +466,16 @@ pub fn draw_eq_window(s: App, mut v: ui.View<Msg>) {
             })
             v.col("panel", ui.Box { w: .Fixed { pt: EQ_WIN_W }, style: panel_st }) { mut v =>
                 v.describe_dialog()
-                v.key(.Escape, ui.Mods {}, Msg.EqCancel)
+                // Escape closes the innermost thing: the preset list, the name field, then the editor.
+                v.key(.Escape, ui.Mods {}, if s.dd.is_some() { Msg.CloseDropdown } else if s.eq_naming { Msg.EqNaming { open: false } } else { Msg.EqCancel })
                 v.key(.Enter, ui.Mods { cmd: true }, Msg.EqWindow { open: false })
                 v.row("head", ui.Box { align: .Center, gap: 14.0, h: .Fixed { pt: 60.0 }, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
                     v.col("title", ui.Box { gap: 2.0, w: .Hug }) { mut v =>
                         txt(mut v, "t", "Parametric EQ", 17.0, ui.FACE_SEMIBOLD, c_text())
-                        txt(mut v, "s", "Drag a point to shape the sound. Scroll on it to widen or narrow it; double-click turns it off.", 12.0, ui.FACE_REGULAR, c_muted())
+                        txt(mut v, "s", "Drag a point · scroll on it for width · double-click to turn it off", 12.0, ui.FACE_REGULAR, c_muted())
                     }
                     v.spacer("sp", .Fill, .Hug)
-                    link(mut v, "reset", "Flatten", c_muted(), Msg.EqReset)
+                    draw_eq_presets(s, mut v)
                 }
                 let rule = v.style(ui.Style { bg: .Some(c_line()) })
                 v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
@@ -401,8 +485,7 @@ pub fn draw_eq_window(s: App, mut v: ui.View<Msg>) {
                 }
                 v.rect("rule2", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
                 v.row("foot", ui.Box { align: .Center, gap: 10.0, h: .Fixed { pt: 56.0 }, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
-                    let on = s.rig.tone_on
-                    txt(mut v, "note", if on { "You hear each change as you make it." } else { "The EQ is off: turn it on in the strip to hear it." }, 12.0, ui.FACE_REGULAR, if on { c_muted() } else { c_warn() })
+                    if !s.rig.tone_on { txt(mut v, "note", "The EQ is off: turn it on in the strip to hear it.", 12.0, ui.FACE_REGULAR, c_warn()) }
                     v.spacer("sp", .Fill, .Hug)
                     button(mut v, "cancel", "Cancel", .Secondary, Msg.EqCancel)
                     button(mut v, "done", "Done", .Primary, Msg.EqWindow { open: false })
@@ -410,6 +493,37 @@ pub fn draw_eq_window(s: App, mut v: ui.View<Msg>) {
             }
         }
     }
+}
+
+/// The header's presets: the menu, whether the EQ has changed since, and saving your own.
+priv fn draw_eq_presets(s: App, mut v: ui.View<Msg>) {
+    if s.eq_naming {
+        v.row("name", ui.Box { w: .Fixed { pt: 220.0 } }) { mut v =>
+            v.on_key(.Enter, ui.Mods {}, Msg.EqSave)
+            v.field("eq_name", "Preset name", s.eq_name_draft.clone(), ui.FieldSpec { h: .Fixed { pt: 28.0 } }) { move text => Msg.EqNameDraft { text: move text } }
+        }
+        link(mut v, "cancel", "Cancel", c_muted(), Msg.EqNaming { open: false })
+        button(mut v, "save", "Save", .Primary, Msg.EqSave)
+        return
+    }
+    let at = eq_find_preset(s.eq_presets.clone(), s.eq_preset.clone())
+    let edited = match at {
+        .Some(i) => !eq_same(s.eq.clone(), s.eq_presets[i].values.clone())
+        _ => false
+    }
+    if edited {
+        v.row("edited", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            let dot = v.style(ui.Style { bg: .Some(c_warn()), corners: .Capsule })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+            txt(mut v, "t", "Edited", 11.0, ui.FACE_MEDIUM, c_warn())
+        }
+    }
+    dropdown(s, mut v, DD_EQ_PRESET, 190.0)
+    button(mut v, "saveas", "Save…", .Secondary, Msg.EqNaming { open: true })
+    if at is .Some(i) && s.eq_presets[i].user {
+        link(mut v, "delete", "Delete", c_muted(), Msg.EqDelete)
+    }
+    link(mut v, "reset", "Flatten", c_muted(), Msg.EqReset)
 }
 
 /// The big graph: the grid and its labels, the curve, the selected band's own shape, and a
@@ -478,7 +592,9 @@ priv fn eq_point(s: App, mut v: ui.View<Msg>, band: u64, gw: f32, gh: f32) {
     let half = EQ_DOT * 0.5
     let left = std.num.clamp<f32>(x - half, 0.0, gw - EQ_DOT)
     let top = std.num.clamp<f32>(y - half, 0.0, gh - EQ_DOT)
-    v.col_ix(band, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+    // The point sits exactly under the pointer while dragged: its place snaps, never eases.
+    let place = v.style(ui.Style { transition: .Snap })
+    v.col_ix(band, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 }, style: place }) { mut v =>
         let st = v.style(ui.Style {
             bg: .Some(if on { ink.with_alpha(if picked { 1.0 } else { 0.85 }) } else { c_panel() })
             border_w: if picked { 2.0 } else { 1.5 }
@@ -488,7 +604,7 @@ priv fn eq_point(s: App, mut v: ui.View<Msg>, band: u64, gw: f32, gh: f32) {
             shadow_blur: if picked { 10.0 } else { 4.0 }
             shadow_alpha: 0.45
             hover_border: .Some(c_text())
-            animate: true
+            transition: .Snap
         })
         v.col("dot", ui.Box { w: .Fixed { pt: EQ_DOT }, h: .Fixed { pt: EQ_DOT }, align: .Center, justify: .Center, style: st }) { mut v =>
             v.describe_click_label("${eq_kind_name(band)} ${band + 1}: ${eq_hz_label(eq_get(eq, band, EQ_HZ))}")
