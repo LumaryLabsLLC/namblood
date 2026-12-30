@@ -3,7 +3,7 @@
 /// miniaudio) built into `vendor/lib/libnamb.a` by `make lib`.
 Package {
     name: "namblood"
-    version: "0.1.1"
+    version: "0.1.2"
     src: "src"
     entry: "namblood.main"
     deps: [
