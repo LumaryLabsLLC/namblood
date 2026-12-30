@@ -3310,8 +3310,68 @@ pub fn edit_text(id: u64, value: f32) -> str {
     fixed1(value)
 }
 
-/// The interface sizes on offer, in percent.
-pub fn zoom_levels() -> Vec<u64> { [80, 90, 100, 110, 125, 150, 175, 200] }
+/// The interface sizes on offer, in percent. Off macOS the UI toolkit stops at 160%.
+pub fn zoom_levels() -> Vec<u64> {
+    if std.os.macos() { [80, 90, 100, 110, 125, 150, 175, 200] } else { [80, 90, 100, 110, 125, 150, 160] }
+}
+
+/// The biggest interface size on offer.
+pub fn zoom_max() -> u64 {
+    let levels = zoom_levels()
+    levels[levels.len() - 1]
+}
+
+/// Room kept for the system's title bar when the window grows, in points, and on Windows for the
+/// borders at its sides.
+priv const TITLE_BAR_ROOM: f32 = 40.0
+priv const WINDOWS_BORDERS: f32 = 16.0
+
+/// One side of the window at zoom `k`, in points (before the zoom): big enough for `full`
+/// interface units, but no bigger than `room`. A side that is already longer, as in a maximized
+/// or full-screen window, stays as it is while it fits the `screen`.
+pub fn window_side(full: f32, k: f32, now: f32, room: f32, screen: f32) -> f32 {
+    let want = std.num.min<f32>(full * k, room)
+    if now <= screen { std.num.max<f32>(now, want) } else { want }
+}
+
+/// The interface size to use for `pct` on a screen with `room` points across: the biggest one
+/// offered that leaves the layout its smallest width, but never less than 100% because of it.
+pub fn zoom_that_fits(pct: u64, room: f32) -> u64 {
+    let fits: u64 = 100
+    for z in zoom_levels() { if z > fits && WINDOW_MIN_W * z.to_f32() / 100.0 <= room { fits = z } }
+    std.num.min<u64>(pct, fits)
+}
+
+/// Zooms the interface to `asked` percent on Windows and Linux, or as near as its screen has room
+/// for: scales the drawing, then sizes the window so that the layout still fits. `at` is the
+/// layout's size now. Returns the zoom in force. (macOS does this in `namb_window_size`.)
+priv fn zoom_window(mut w: ui.Window, asked: u64, at: ui.WindowInfo) -> u64 needs { ui.WindowHost } {
+    let screen_w: f32 = 16384.0
+    let screen_h: f32 = 16384.0
+    let room_w: f32 = 16384.0
+    let room_h: f32 = 16384.0
+    if w.window_display() is .Some(d) {
+        screen_w = std.simd.f32x4.lane(d.frame, 2)
+        screen_h = std.simd.f32x4.lane(d.frame, 3)
+        room_w = std.simd.f32x4.lane(d.visible, 2) - if std.os.windows() { WINDOWS_BORDERS } else { 0.0 }
+        room_h = std.simd.f32x4.lane(d.visible, 3) - TITLE_BAR_ROOM
+    }
+    let pct = zoom_that_fits(asked, room_w)
+    let k = pct.to_f32() / 100.0
+    let was = w.ui_scale()
+    let win_w = (window_side(WINDOW_W, k, at.w * was, room_w, screen_w) / k).floor()
+    let win_h = (window_side(WINDOW_H, k, at.h * was, room_h, screen_h) / k).floor()
+    // The old smallest size is in the way until the new scale and size are set.
+    let _ = w.set_min_size(0.0, 0.0)
+    let _ = w.set_ui_scale(pct * 10)
+    w.set_logical_size(win_w.to_u32(), win_h.to_u32())
+    // A smallest size even a pixel over what a maximized window gets would un-maximize it.
+    let _ = w.set_min_size(std.num.min<f32>(WINDOW_MIN_W, win_w - 1.0), std.num.min<f32>(WINDOW_MIN_H, win_h - 1.0))
+    // The toolkit reports only the resizes it didn't make itself, so the layout has to be told.
+    // (The event counts in sixteenths of a point.)
+    let _ = w.post_event(ui.engine.EV_RESIZE, 0, (win_w * 16.0).to_i32(), (win_h * 16.0).to_i32())
+    pct
+}
 
 /// The next zoom level up (`by` > 0) or down from `at`.
 pub fn zoom_step(at: u64, by: i64) -> u64 {
@@ -3329,7 +3389,7 @@ pub fn zoom_step(at: u64, by: i64) -> u64 {
 }
 
 priv fn set_zoom(mut s: App, pct: u64) needs { Namb } {
-    s.zoom = std.num.clamp<u64>(pct, 50, 200)
+    s.zoom = std.num.clamp<u64>(pct, 50, zoom_max())
     Namb.set_ui_zoom(s.zoom.to_i32())
     say(mut s, "Interface size ${s.zoom}%.")
 }
@@ -4799,7 +4859,7 @@ pub fn initial_state() -> App needs { Namb, T3k } {
     s.outputs = device_names(false)
     s.audio_rate = std.num.max<i32>(Namb.audio_pref_rate(), 0i32).to_u64()
     s.audio_frames = std.num.max<i32>(Namb.audio_pref_frames(), 16i32).to_u64()
-    s.zoom = Namb.ui_zoom().to_u64()
+    s.zoom = std.num.min<u64>(Namb.ui_zoom().to_u64(), zoom_max())
     let link = link_arg_text()
     if !link.is_empty() {
         if Namb.link_connect(std.bytes.of_str(link)) == 0i32 {
@@ -4917,19 +4977,23 @@ priv fn focused_in(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<ui.Id> {
 
 pub fn main() -> u8 {
     provide { ui.WindowHost, ui.desktop.DesktopSys, Namb, T3k } {
-        provide { ui.desktop.Host.Live } {
+        provide { ui.desktop.Host.Live, std.sys.SystemEnv } {
             let s = initial_state()
             let r = ui.app.Runner.open<ui.app.Main, Msg>()
             defer r.close()
             let locked = false
             let zoomed: u64 = 0
+            // On Wayland only the desktop places windows, by their size as they open. Opening at
+            // the zoomed size keeps the window from growing off the edge of the screen.
+            let on_wayland = if std.os.env_bytes("WAYLAND_DISPLAY") is .Some(d) { d.len() > 0 } else { false }
+            let open_k = if on_wayland { s.zoom.to_f32() / 100.0 } else { 1.0 }
             // The knob value being typed, and where focus was when it started.
             let edit_for: u64 = NO_KNOB
             let edit_focus: Option<ui.Id> = .None
             while r.next(
                 mut s,
                 { _s, mut sh => {
-                    sh.window(ui.app.MAIN, "NAM Blood", WINDOW_W, WINDOW_H)
+                    sh.window(ui.app.MAIN, "NAM Blood", WINDOW_W * open_k, WINDOW_H * open_k)
                     sh.every("heartbeat", std.time.millis(250), Msg.Heartbeat)
                 } },
                 { _w, s, mut v => { draw(s, mut v) } },
@@ -4937,7 +5001,25 @@ pub fn main() -> u8 {
             ) {
                 // The zoom scales the drawing and the window together, so the layout stays the
                 // same; the window then resizes freely, down to the smallest size that fits.
-                if !locked { locked = Namb.window_min_size(WINDOW_MIN_W.to_f64(), WINDOW_MIN_H.to_f64()) > 0i32 }
+                if !std.os.macos() {
+                    if zoomed != s.zoom {
+                        let z = s.zoom
+                        let got = z
+                        let at = r.window(ui.app.MAIN) ?? ui.WindowInfo {}
+                        // False until the window exists.
+                        if (r.with_window(ui.app.MAIN) { mut w => got = zoom_window(mut w, z, at) }) {
+                            if got != z {
+                                s.zoom = got
+                                Namb.set_ui_zoom(got.to_i32())
+                                complain(mut s, "${z}% doesn't fit this screen, so the interface size is ${got}%.")
+                            }
+                            zoomed = got
+                            r.invalidate(ui.app.MAIN)
+                        }
+                    }
+                } else if !locked {
+                    locked = Namb.window_min_size(WINDOW_MIN_W.to_f64(), WINDOW_MIN_H.to_f64()) > 0i32
+                }
                 if locked && zoomed != s.zoom {
                     let z = s.zoom
                     let k = z.to_f32() / 100.0

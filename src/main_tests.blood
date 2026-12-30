@@ -512,9 +512,32 @@ test "zoom steps through the offered sizes and stops at the ends" {
     assert zoom_step(100, 1) == 110
     assert zoom_step(110, -1) == 100
     assert zoom_step(125, 1) == 150
-    assert zoom_step(200, 1) == 200
+    assert zoom_step(zoom_max(), 1) == zoom_max()
     assert zoom_step(80, -1) == 80
     assert zoom_step(105, -1) == 100
+}
+
+test "zoom stops where the layout would no longer fit the screen" {
+    // 1180 x 1.5 fits across 1920 points; a 1280-point screen has room only for 100%.
+    assert zoom_that_fits(150, 1920.0) == 150
+    assert zoom_that_fits(zoom_max(), 3840.0) == zoom_max()
+    assert zoom_that_fits(150, 1280.0) == 100
+    assert zoom_that_fits(125, 1366.0) == 110
+    // Smaller sizes always fit, and a narrow screen doesn't shrink the interface by itself.
+    assert zoom_that_fits(80, 1280.0) == 80
+    assert zoom_that_fits(100, 1024.0) == 100
+}
+
+test "zooming grows the window up to its screen, and never past it" {
+    // A 1280-point side at 150%, with room for it.
+    assert window_side(1280.0, 1.5, 1280.0, 2560.0, 2560.0) == 1920.0
+    // 900 points at 150% is 1350: more than a 1200-point screen has.
+    assert window_side(900.0, 1.5, 900.0, 1160.0, 1200.0) == 1160.0
+    // A full-screen or enlarged window keeps its size, zooming in or out.
+    assert window_side(900.0, 1.5, 1200.0, 1160.0, 1200.0) == 1200.0
+    assert window_side(1280.0, 0.8, 1600.0, 1920.0, 1920.0) == 1600.0
+    // One that opened taller than its screen comes back inside it.
+    assert window_side(900.0, 1.0, 900.0, 680.0, 720.0) == 680.0
 }
 
 test "drum patterns read lane letters and velocities" {
