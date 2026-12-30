@@ -36,8 +36,9 @@ On Linux this puts `namblood` in your PATH and NAM Blood in your app menu. The p
 | macOS plugins | `NAM-Blood-Plugins-X.Y.Z-macOS.zip` | CLAP, VST3 and Audio Unit; `Install.txt` says where each goes. |
 | Windows 10/11 (x64) | `NAM-Blood-X.Y.Z-Windows-x64.zip` | Unzip anywhere and run `NAM Blood.exe`. It isn't code-signed yet, so SmartScreen may ask: **More info → Run anyway**. |
 | Linux (x86-64) | `NAM-Blood-X.Y.Z-Linux-x64.tar.gz` | Unpack and run `./namblood`, or `./install.sh` to add it to your app menu. Needs Vulkan graphics; built on Ubuntu 24.04, so it runs there and on newer systems. |
+| Linux (64-bit ARM) | `NAM-Blood-X.Y.Z-Linux-arm64.tar.gz` | For a Raspberry Pi 5 or newer ARM computer, on Raspberry Pi OS based on Debian 13, or Ubuntu 24.04 or newer. Installs like the x86-64 one. |
 
-The Windows and Linux builds need a CPU with AVX2 (Intel since 2013, AMD since 2015). The plugins are macOS-only for now.
+The Windows and x86-64 Linux builds need a CPU with AVX2 (Intel since 2013, AMD since 2015). The ARM one needs Armv8.2 with dot products, so a Raspberry Pi 4 can't run it. The plugins are macOS-only for now.
 
 `SHA256SUMS.txt` in each release lists the files' checksums.
 
@@ -66,7 +67,7 @@ make test         # Blood tests + an offline render through a sample model
 sh tools/release.sh   # sign, notarize and publish a release (DRY_RUN=1 to only build it)
 ```
 
-**Linux** (x86-64, with Docker): `sh tools/build_linux.sh wgpu-linux-x86_64-release.zip` builds in an Ubuntu 24.04 container and packs `build/release/NAM-Blood-X.Y.Z-Linux-x64.tar.gz`. The zip is [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29, needed the first time. To build without the container, install clang, the X11, Wayland, Vulkan, ALSA, libcurl, libsecret, OpenSSL, libjpeg and libpng development packages and wgpu-native in `/usr/local`, then `make lib` and `blood build namblood.main -o build/namblood`.
+**Linux** (x86-64 or 64-bit ARM, with Docker): `sh tools/build_linux.sh wgpu-linux-x86_64-release.zip` (`wgpu-linux-aarch64-release.zip` on ARM) builds for the machine it runs on, in an Ubuntu 24.04 container, and packs `build/release/NAM-Blood-X.Y.Z-Linux-x64.tar.gz` or `-Linux-arm64.tar.gz`. With little memory, put `JOBS=2` in front. The zip is [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29, needed the first time. To build without the container, install clang, the X11, Wayland, Vulkan, ALSA, libcurl, libsecret, OpenSSL, libjpeg and libpng development packages and wgpu-native in `/usr/local`, then `make lib` and `blood build namblood.main -o build/namblood`.
 
 **Windows** (x64): install Visual Studio Build Tools 2022 with the C++ workload, its **C++ Clang tools** component and the Windows SDK, then run `powershell -ExecutionPolicy Bypass -File tools\build_windows.ps1`. It writes `build\release\NAM-Blood-X.Y.Z-Windows-x64.zip`.
 

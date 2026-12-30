@@ -26,8 +26,14 @@ ifeq ($(UNAME),Darwin)
   STDLIB   := -stdlib=libc++
   T3K_PLAT := $(OBJDIR)/t3k_plat_mac.o
 else
-  # Linux: x86-64-v3 (AVX2), as Blood itself; libstdc++; -fPIC so the plugin can use the library.
-  OPT      := -O3 -DNDEBUG -fno-math-errno -march=x86-64-v3 -fPIC
+  # Linux: the same CPUs as Blood itself, x86-64-v3 (AVX2) or Armv8.2 with dot products (tuned
+  # for the Raspberry Pi 5's Cortex-A76); libstdc++; -fPIC so the plugin can use the library.
+  ifneq ($(filter aarch64 arm64,$(shell uname -m)),)
+    CPU    := -march=armv8.2-a+dotprod -mtune=cortex-a76
+  else
+    CPU    := -march=x86-64-v3
+  endif
+  OPT      := -O3 -DNDEBUG -fno-math-errno $(CPU) -fPIC
   STDLIB   :=
   IMG_LIBS := vendor/lib/libnamb_jpeg.a vendor/lib/libnamb_png.a
   T3K_PLAT := $(OBJDIR)/t3k_plat_linux.o

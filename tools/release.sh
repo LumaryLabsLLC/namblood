@@ -19,8 +19,8 @@
 # ECDSA key in UPDATE_KEY (default ~/.namblood-release/update-signing-key.pem), whose public half
 # is native/namb_update_key.h. Keep that key safe: without it, no release can update the app.
 # Linux and Windows builds are made on those systems (tools/build_linux.sh, tools/build_windows.ps1);
-# put their NAM-Blood-X.Y.Z-Linux-x64.tar.gz and NAM-Blood-X.Y.Z-Windows-x64.zip in build/cross/
-# and they are checked, summed and published with the macOS files.
+# put their NAM-Blood-X.Y.Z-Linux-x64.tar.gz, NAM-Blood-X.Y.Z-Linux-arm64.tar.gz and
+# NAM-Blood-X.Y.Z-Windows-x64.zip in build/cross/ and they are checked, summed and published with the macOS files.
 # After publishing, tools/homebrew.sh points the nam-blood cask in LumaryLabsLLC/homebrew-tap
 # at the new release (NO_HOMEBREW=1 skips it).
 set -eu
@@ -127,7 +127,7 @@ spctl --assess --type execute -v "$APP"
 
 # The Linux and Windows packages, when they were built for this version.
 CROSS=""
-for f in "build/cross/NAM-Blood-$VERSION-Linux-x64.tar.gz" "build/cross/NAM-Blood-$VERSION-Windows-x64.zip"; do
+for f in "build/cross/NAM-Blood-$VERSION-Linux-x64.tar.gz" "build/cross/NAM-Blood-$VERSION-Linux-arm64.tar.gz" "build/cross/NAM-Blood-$VERSION-Windows-x64.zip"; do
   if [ -f "$f" ]; then
     cp "$f" "$OUT/"
     CROSS="$CROSS $OUT/$(basename "$f")"

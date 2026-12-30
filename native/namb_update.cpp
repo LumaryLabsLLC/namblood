@@ -61,7 +61,11 @@ const char* kPackage = "macOS.dmg";
 const char* kRequirement = "=anchor apple generic and certificate leaf[subject.OU] = \"WYY7PK57DM\"";
 #elif defined(_WIN32)
 const char* kPackage = "Windows-x64.zip";
+#elif defined(__aarch64__)
+const char* kSystem = "Linux-arm64";
+const char* kPackage = "Linux-arm64.tar.gz";
 #else
+const char* kSystem = "Linux-x64";
 const char* kPackage = "Linux-x64.tar.gz";
 #endif
 
@@ -390,7 +394,7 @@ void unpack(const std::string& pkg, const Release& r, const fs::path& target, fs
   if (run({"/bin/tar", "-xzf", u8(tgz), "-C", u8(work)}) != 0 && run({"/usr/bin/tar", "-xzf", u8(tgz), "-C", u8(work)}) != 0)
     throw std::runtime_error("Could not unpack the update.");
   fs::remove(tgz, ec);
-  staged = work / ("NAM-Blood-" + r.version + "-Linux-x64");
+  staged = work / ("NAM-Blood-" + r.version + "-" + kSystem);
   if (!fs::exists(staged / "namblood", ec))
     throw std::runtime_error("The update has no namblood program.");
 #endif
