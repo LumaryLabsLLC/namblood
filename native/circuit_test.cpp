@@ -159,6 +159,108 @@ static void delay_checks()
   }
 }
 
+// An oscillator, its Rate held by `ohms` to ground, right at the output.
+static Design slow(const std::string& shape, double ohms)
+{
+  return parse(head("part 1 in 2 20 0 0 - 0 -1 0\npart 2 out 12 0 0 0 - 0 -1 0\npart 3 lfo 7 0 0 0 " + shape + " 0 -1 0\npart 4 pot 7 5 3 " +
+                    f(ohms) + " - 0 0 10 Rate\npart 5 gnd 7 7 0 0 - 0 -1 0\nwire 9 5 7 3 0\npart 6 r 6 20 0 1000 - 0 -1 0\npart 7 gnd 8 20 0 0 - 0 -1 0\n"));
+}
+
+static void sway_checks()
+{
+  // Each shape goes as fast as its resistor says and as far as it should.
+  for (const char* shape : {"Sine", "Triangle", "Square"})
+    for (double ohms : {5000.0, 100000.0})
+    {
+      const double want = 0.05 * (1 + ohms / 2590.0);
+      const Design d = slow(shape, ohms);
+      const Report r = examine(d, 48000);
+      Circuit c(d, 48000);
+      c.reset();
+      std::vector<double> x(size_t(48000 * want * 4.5), 0.0), y(x.size());
+      c.process(x.data(), y.data(), int(x.size()));
+      std::vector<double> ups;
+      double top = 0, step = 0;
+      for (size_t i = 1; i < y.size(); ++i)
+      {
+        if (i > y.size() / 2)
+          top = std::max(top, std::abs(y[i]) * kVolts);
+        step = std::max(step, std::abs(y[i] - y[i - 1]) * kVolts);
+        if (y[i - 1] < 0 && y[i] >= 0)
+          ups.push_back(double(i));
+      }
+      const double took = ups.size() > 1 ? (ups.back() - ups.front()) / double(ups.size() - 1) / 48000.0 : 0;
+      check(r.playable && r.sways.size() == 1 && std::abs(r.sways[0].hz * want - 1) < 0.01 && std::abs(took / want - 1) < 0.01 && step < 0.2,
+            std::string(shape) + " with " + f(ohms) + " ohms: " + f(took) + " s for a wave, " + f(want) + " asked; steps of " + f(step) + " V");
+      // The output jack holds slow waves back, a sine by just so much.
+      const double hz = 1 / want, high = 3.5 * hz / std::sqrt(hz * hz + 25);
+      if (std::string(shape) == "Sine")
+        check(std::abs(top / high - 1) < 0.02, "and it swings " + f(top) + " V behind the jack, " + f(high) + " expected");
+    }
+  // An optocoupler's ohms follow its light by the same factor for each volt. The light is a divider
+  // from 9 V, 100k in all; the resistor takes 0.9 V dc over 100k against ground.
+  auto lit = [](const std::string& type, double low) {
+    return parse(head("part 1 in 2 0 0 0 - 0 -1 0\npart 2 out 20 0 0 0 - 0 -1 0\npart 3 r 6 0 0 47000 - 0 -1 0\nwire 8 0 18 0 0\npart 4 opto 11 4 0 0 " + type +
+                      " 0 -1 0\nwire 12 0 12 2 0\npart 5 gnd 12 6 0 0 - 0 -1 0\npart 6 r 9 6 1 " + f(low) + " - 0 -1 0\npart 7 gnd 9 8 0 0 - 0 -1 0\npart 8 r 7 4 0 " +
+                      f(100000 - low) + " - 0 -1 0\npart 9 v9 5 4 0 0 - 0 -1 0\n"));
+  };
+  for (double volts : {0.5, 1.0, 4.5, 6.0, 8.5})
+  {
+    const double at = std::clamp((volts - 1) / 7, 0.0, 1.0), ohms = 2e6 * std::pow(1000 / 2e6, at), load = 1 / (1 / ohms + 1e-6);
+    Circuit c(lit("Fast", 100000 * volts / 9), 48000);
+    const double got = c.playable ? gain_at(c, 500) : 0, want = load / (load + 47000);
+    check(std::abs(got / want - 1) < 0.02, "an optocoupler at " + f(volts) + " V lets " + f(got) + " through, " + f(want) + " expected");
+  }
+  // A light that an oscillator drives from a part drawn after it, and one that goes nowhere.
+  {
+    const Report r = examine(parse(head("part 1 in 2 0 0 0 - 0 -1 0\npart 2 out 20 0 0 0 - 0 -1 0\npart 3 r 6 0 0 47000 - 0 -1 0\nwire 8 0 18 0 0\npart 4 opto 11 4 0 0 Fast"
+                                        " 0 -1 0\nwire 12 0 12 2 0\npart 5 gnd 12 6 0 0 - 0 -1 0\n")), 48000);
+    bool said = false;
+    for (const auto& m : r.messages)
+      said = said || m.text.find("isn't connected") != std::string::npos;
+    check(r.playable && said, "an optocoupler with its light left off plays, and we say it isn't connected");
+  }
+  // The two sides of a stereo sound swing together, also when one began later.
+  {
+    Circuit left(slow("Sine", 20000), 48000), right(slow("Sine", 20000), 48000);
+    std::vector<double> x(4800, 0.0), a(4800), b(4800);
+    for (int i = 0; i < 3; ++i)
+      left.process(x.data(), a.data(), 4800);
+    double off = 0;
+    for (int i = 0; i < 12; ++i)
+    {
+      left.process(x.data(), a.data(), 512);
+      right.sway_with(left);
+      right.process(x.data(), b.data(), 512);
+      if (left.chips()[0].sway() != right.chips()[0].sway())
+        off += 1;
+    }
+    check(off == 0, "both sides of a stereo sound swing together");
+  }
+  // A swept delay chip moves the pitch, and settles in the middle for the editor's pictures.
+  {
+    const Design d = parse(head("part 1 in 2 0 0 0 - 0 -1 0\npart 2 out 12 0 0 0 - 0 -1 0\npart 3 delay 7 0 0 0 MN3207 0 -1 0\npart 4 r 7 5 1 5000 - 0 -1 0\npart 5 gnd 7 7 0 0 - 0 -1 0\n"
+                                "part 6 r 3 3 0 22000 - 0 -1 0\nwire 5 3 7 3 0\npart 7 lfo -2 3 0 0 Sine 0 -1 0\npart 8 r -2 8 1 7770 - 0 -1 0\npart 9 gnd -2 10 0 0 - 0 -1 0\n"));
+    const Report r = examine(d, 48000);
+    Circuit c(d, 48000);
+    std::vector<double> x(96000), y(x.size());
+    for (size_t i = 0; i < x.size(); ++i)
+      x[i] = 0.2 * std::sin(2 * M_PI * 440 * double(i) / 48000.0);
+    c.process(x.data(), y.data(), int(x.size()));
+    double low = 1e9, high = 0, last = 0;
+    for (size_t i = 24000; i < y.size(); ++i)
+      if (y[i - 1] < 0 && y[i] >= 0)
+      {
+        const double at = double(i) - y[i] / (y[i] - y[i - 1]);
+        if (last > 0)
+          low = std::min(low, 48000 / (at - last)), high = std::max(high, 48000 / (at - last));
+        last = at;
+      }
+    check(r.playable && r.messages.empty() && c.chips()[0].swept && r.echoes.size() == 1 && low < 400 && high > 480 && low > 340 && high < 550,
+          "a swept chip bends 440 Hz from " + f(low) + " to " + f(high) + ", " + f(r.echoes.empty() ? 0 : r.echoes[0].ms) + " ms late");
+  }
+}
+
 // A reverb unit between the jacks, its Decay held by `ohms` to ground.
 static Design hall(const std::string& type, double ohms)
 {
@@ -448,6 +550,41 @@ static void checks()
   }
   delay_checks();
   reverb_checks();
+  sway_checks();
+  // The ready-made ones that move: a steady note through each.
+  for (int i = 1; i < namb_pedals::kStarterCount; ++i)
+  {
+    const std::string name = namb_pedals::kStarters[i].name;
+    if (std::string(namb_pedals::kStarters[i].type) != "Modulation")
+      continue;
+    auto swing = [&](double depth) {
+      Design d = starter(i);
+      for (Part& p : d.parts)
+        if (p.label == "Rate" || p.label == "Depth")
+          p.pos = p.label == "Rate" ? 7 : depth;
+      Circuit c(d, 48000);
+      std::vector<double> x(96000), y(x.size());
+      for (size_t k = 0; k < x.size(); ++k)
+        x[k] = 0.05 * std::sin(2 * M_PI * 700 * double(k) / 48000.0);
+      c.process(x.data(), y.data(), int(x.size()));
+      double low = 1e9, high = 0, jump = 0;
+      for (size_t k = 24000; k + 480 <= y.size(); k += 480)
+      {
+        double e = 0;
+        for (size_t j = 0; j < 480; ++j)
+        {
+          e += y[k + j] * y[k + j];
+          jump = std::max(jump, std::abs(y[k + j] - y[k + j - 1]));
+        }
+        low = std::min(low, e);
+        high = std::max(high, e);
+      }
+      check(jump < 0.05 * 2.5 * 2 * M_PI * 900 / 48000.0, name + " moves without a click, steps of " + f(jump));
+      return 10 * std::log10(high / low);
+    };
+    const double still = swing(0), deep = swing(9);
+    check(still < 0.1 && deep > 5, name + ": a steady note moves by " + f(still) + " dB with Depth down, " + f(deep) + " dB near the top");
+  }
   // Oversampling: a loud high note through the hard clipper leaves little that isn't a harmonic.
   {
     Circuit c(starter(3), 48000);

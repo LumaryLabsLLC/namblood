@@ -333,12 +333,13 @@ test "a pedal is built, changed, given up and finished" {
         s.slot = .Some(Slot { row: 0, col: 3 })
         pd_new(mut s)
         assert s.pd.chooser && !s.pd.open
-        assert s.pd.starters.len() == 9
+        assert s.pd.starters.len() == 12
         s.pd.easy_list = false
         pd_start(mut s, 0, false)
         assert s.pd.open && s.pd.made
         assert s.chain.len() == 1
         assert s.chain[0].kind == "pedal" && s.chain[0].col == 3
+        pd_wait(mut s)
         assert !s.pd.report.playable || s.pd.report.notes.len() > 0
 
         // A wire drawn from the input to the output makes it play.
@@ -356,6 +357,7 @@ test "a pedal is built, changed, given up and finished" {
         pd_on_pointer(mut s, 1, bx, by, w, h)
         pd_on_pointer(mut s, 2, bx, by, w, h)
         assert s.pd.d.wires.len() == 1
+        pd_wait(mut s)
         assert s.pd.report.playable
         // What plays is what is drawn.
         assert pd_parse(pedal_block_text(0)) == s.pd.d
@@ -650,6 +652,62 @@ test "a circuit changed by hand is not Easy any more" {
     assert next.name == d.name && next.color == d.color
 }
 
+test "what sways goes as fast as its card says, and faster with Rate up" {
+    provide { Namb } {
+        for p in each_piece() {
+            if !pc_sways(p.kind) {
+                assert pc_rate_hz(pd_build([p]), 0) == 0.0
+                continue
+            }
+            assert pc_knob(p.kind, 0) == "Rate" && pc_knob(p.kind, 1) == "Depth"
+            // Behind another one, so its place in the row counts.
+            let d = pd_build([PdPiece { id: 1, kind: PC_TREM }, PdPiece { id: 2, kind: p.kind, style: p.style }])
+            let was: f32 = 0.0
+            for pos in [0.0f32, 3.0, 6.0, 10.0] {
+                d.parts[pd_at_place(d, pc_first(d.pieces, 1).to_i64()) ?? 0].pos = pos
+                let r = pd_report(pedal_report_text(pd_text(d)))
+                assert r.playable && r.notes.is_empty() && r.sways.len() == 2
+                let says = pc_rate_hz(d, 1)
+                assert std.f32.abs(r.sways[1].hz / says - 1.0) < 0.02 && std.f32.abs(r.sways[0].hz / pc_rate_hz(d, 0) - 1.0) < 0.02
+                assert says > was * 1.5
+                was = says
+            }
+            assert was > 6.0 && was < 12.0
+        }
+        assert pd_slow_text(0.052) == "0.05 Hz" && pd_slow_text(0.35) == "0.35 Hz" && pd_slow_text(0.996) == "1.0 Hz" && pd_slow_text(10.81) == "10.8 Hz"
+    }
+}
+
+test "the pictures of what sways follow its oscillator" {
+    let e = PedalEditor { d: pd_build([PdPiece { id: 1, kind: PC_BOOST }, PdPiece { id: 2, kind: PC_TREM }, PdPiece { id: 3, kind: PC_PHASE }]) }
+    let own: Vec<u64> = []
+    for p in e.d.parts { if p.kind == PK_LFO { own.push(p.id) } }
+    assert own.len() == 2
+    // Before anything runs they show what it would do.
+    assert pc_trail(e, 1).len() == PD_TRAIL && pc_trail(e, 1) == pc_trail(e, 2)
+    // In silence they still move, each piece with its own.
+    for i in 0..50 { e.live = pd_live(e.live, "level\t0\t0\nsway\t${own[0]}\t${i.to_f32() / 50.0}\nsway\t${own[1]}\t-0.5\n") }
+    assert !e.live.on && e.live.trails.len() == 2
+    let a = pc_trail(e, 1)
+    let b = pc_trail(e, 2)
+    assert a.len() == PD_TRAIL && std.f32.abs(a[PD_TRAIL - 1] - 0.98) < 0.001 && a[0] < a[20]
+    assert b[0] == -0.5 && b[PD_TRAIL - 1] == -0.5
+    assert pc_points(PC_TREM, [5.0, 10.0], 0.0, 1.0, a) != pc_points(PC_TREM, [5.0, 10.0], 0.0, 1.0, b)
+    // With Depth down nothing moves.
+    for kind in [PC_TREM, PC_VIB, PC_CHORUS, PC_FLANGE, PC_PHASE] { assert pc_points(kind, [5.0, 0.0], 0.0, 1.0, a) == pc_points(kind, [5.0, 0.0], 0.0, 1.0, b) }
+    // A pedal that no longer has them forgets them.
+    assert pd_live(e.live, "level\t0\t0\n").trails.is_empty()
+}
+
+test "the list of pieces has every one of them, once" {
+    let shelf = pc_shelf()
+    for k in 0..PC_COUNT {
+        let n: u64 = 0
+        for s in shelf { if s == k { n += 1 } }
+        assert n == 1
+    }
+}
+
 test "a new piece goes where it makes sense" {
     let d = pd_recipe(3)
     // Before the Volume at the end, unless a piece is picked.
@@ -662,6 +720,10 @@ test "a new piece goes where it makes sense" {
     let far = pd_build([PdPiece { id: 1, kind: PC_BOOST }, PdPiece { id: 2, kind: PC_DELAY }, PdPiece { id: 3, kind: PC_REVERB }])
     for kind in [PC_WARM, PC_DRIVE, PC_DIST, PC_FUZZ] { assert pc_place(far, 3, kind) == 1 && pc_place(far, 0, kind) == 1 && pc_place(far, 1, kind) == 1 }
     assert pc_place(far, 2, PC_TONE) == 2 && pc_place(far, 0, PC_VOLUME) == 3
+    // What sways goes after what distorts and before the echoes.
+    let sways = pd_build([PdPiece { id: 1, kind: PC_DRIVE }, PdPiece { id: 2, kind: PC_CHORUS }, PdPiece { id: 3, kind: PC_REVERB }])
+    assert pc_place(sways, 3, PC_PHASE) == 2 && pc_place(sways, 0, PC_TREM) == 2 && pc_place(sways, 1, PC_FLANGE) == 1
+    assert pc_place(sways, 3, PC_FUZZ) == 1 && pc_place(sways, 0, PC_DELAY) == 3
 }
 
 /// Piece `p` alone with its knob `n` all the way down, and all the way up.
@@ -675,15 +737,33 @@ priv fn dial_ends(p: PdPiece, n: u64) -> (PdReport, PdReport) needs { Namb } {
     (down, up)
 }
 
+/// From the lowest to the highest of ten points from `at`, in dB.
+priv fn ripple(curve: Vec<f32>, at: u64) -> f32 {
+    let low: f32 = 1000.0
+    let high: f32 = -1000.0
+    for i in at..at + 10 {
+        low = std.num.min<f32>(low, curve[i])
+        high = std.num.max<f32>(high, curve[i])
+    }
+    high - low
+}
+
 test "every Easy piece plays, and each knob does what it says" {
     provide { Namb } {
         for p in each_piece() {
             for n in 0..pc_knobs(p.kind) {
                 // The delay's and the reverb's have tests of their own.
                 if p.kind == PC_DELAY || p.kind == PC_REVERB { continue }
+                // And for the engine's pictures, what sways stands still.
+                if pc_sways(p.kind) && n < 2 { continue }
                 let (down, up) = dial_ends(p, n)
                 let low = up.curve[8] - down.curve[8]
                 let high = up.curve[50] - down.curve[50]
+                // A chorus has a comb for a tone: the brighter, the further up its teeth go.
+                if p.kind == PC_CHORUS && n == 2 {
+                    assert ripple(up.curve, 44) > 3.0 * ripple(down.curve, 44) && ripple(up.curve, 44) > 2.0
+                    continue
+                }
                 match pc_knob(p.kind, n) {
                     "Bass" => { assert low > 10.0 && high < 3.0 && high > -3.0 }
                     "Treble" => { assert high > 10.0 && low < 3.0 && low > -3.0 }
@@ -728,6 +808,7 @@ test "an Easy pedal is put together, opened up and brought back" {
         assert s.pd.easy_list
         pd_start(mut s, 0, false)
         assert s.pd.open && s.pd.simple && s.pd.d.pieces.is_empty()
+        pd_wait(mut s)
         assert s.pd.report.playable
 
         pc_add(mut s, PC_VOLUME)
@@ -929,7 +1010,7 @@ test "the pedals to start from are listed by type, each of them once" {
                     seen.push(i)
                 }
             }
-            assert titles == ["", "Boost", "Drive and fuzz", "Delay", "Reverb"]
+            assert titles == ["", "Boost", "Drive and fuzz", "Modulation", "Delay", "Reverb"]
             assert seen.len() == list.len()
             // The empty one comes first, alone.
             assert groups[0].picks == [0u64]
@@ -969,6 +1050,7 @@ priv fn pull(mut w: ui.Scene<Msg>, mut s: App, path: Vec<(f32, f32)>, drop: bool
                 Msg.PcDrag { kind, id, phase, x, y, w, h, dx, dy, px, py, win_w, win_h } => { pc_drag(mut a, PcGrab { kind, id, x, y, w, h, dx, dy, px, py }, phase, win_w, win_h) }
                 Msg.PcAdd { kind } => { pc_add(mut a, kind) }
                 Msg.PcPick { id } => { a.pd.piece = id }
+                Msg.PcSwitch { id } => { pc_switch(mut a, id) }
                 _ => {}
             }
             c
@@ -1004,6 +1086,7 @@ test "pieces are dragged into the row, along it and out of it" {
         assert pc_kinds(s.pd.d) == [PC_BOOST, PC_DRIVE, PC_VOLUME]
         pull(mut w, mut s, [(34.0, tile_y(PC_SCOOP)), (mid + 90.0, y)], true)
         assert pc_kinds(s.pd.d) == [PC_BOOST, PC_DRIVE, PC_SCOOP, PC_VOLUME]
+        pd_wait(mut s)
         assert s.pd.report.playable && s.chain[0].knobs.len() == 10
 
         // The first card to the end, held by its head; its knob goes along.
@@ -1042,7 +1125,14 @@ test "pieces are dragged into the row, along it and out of it" {
     }
 }
 
-priv fn tile_y(kind: u64) -> f32 { 40.0 + 56.0 + 12.0 + 40.0 + kind.to_f32() * 47.0 }
+priv fn tile_y(kind: u64) -> f32 {
+    let y: f32 = 40.0 + 56.0 + 12.0 + 19.0
+    for k in pc_shelf() {
+        if k == kind { return y + 21.0 }
+        y += (if k >= PC_COUNT { PC_HEAD } else { 42.0 }) + 5.0
+    }
+    0.0
+}
 
 priv fn pc_kinds(d: PdDesign) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -1090,7 +1180,7 @@ test "the pictures of the pieces stay in their frame at any knob" {
     for kind in 0..PC_COUNT {
         for a in [0.0f32, 5.0, 10.0] {
             for b in [0.0f32, 5.0, 10.0] {
-                for y in pc_points(kind, [a, b, 5.0, 5.0], 2.0, 1.0) { assert y >= -1.0 && y <= 1.0 }
+                for trail in [Vec.filled<f32>(0, 0.0), Vec.filled<f32>(41, 1.0), Vec.filled<f32>(41, -1.0)] { for y in pc_points(kind, [a, b, 5.0, 5.0], 2.0, 1.0, trail) { assert y >= -1.0 && y <= 1.0 } }
             }
         }
     }
@@ -1173,5 +1263,143 @@ test "a filter does the same after any piece as it does alone" {
                 }
             }
         }
+    }
+}
+
+test "a piece that is switched off is as if it weren't there" {
+    provide { Namb } {
+        for kind in 0..PC_COUNT {
+            // Alone it leaves a straight way through.
+            let one = pd_build([PdPiece { id: 1, kind, off: true }])
+            let r = pd_report(pedal_report_text(pd_text(one)))
+            assert r.playable && r.notes.is_empty() && r.echoes.is_empty() && r.tails.is_empty()
+            for i in [4u64, 30, 55] { assert r.curve[i] > -0.6 && r.curve[i] < 0.2 }
+            // Between two others these sound as they do next to each other.
+            let near = row_report([PC_DRIVE, PC_VOLUME])
+            let far = pd_report(pedal_report_text(pd_text(pd_build([PdPiece { id: 1, kind: PC_DRIVE }, PdPiece { id: 2, kind, off: true }, PdPiece { id: 3, kind: PC_VOLUME }]))))
+            assert far.playable && far.notes.is_empty()
+            for i in [4u64, 30, 55] {
+                let gap = far.curve[i] - near.curve[i]
+                assert gap > -1.0 && gap < 1.0
+            }
+        }
+    }
+}
+
+test "a piece that is switched off keeps its place and its knobs, also in a file" {
+    let row: Vec<PdPiece> = [PdPiece { id: 1, kind: PC_BOOST }, PdPiece { id: 2, kind: PC_FUZZ, style: 1 }, PdPiece { id: 3, kind: PC_DELAY }]
+    let on = pd_build(row)
+    assert !pd_text(on).contains(":off")
+    let first = pc_first(row, 1)
+    for i in 0..on.parts.len() { if on.parts[i].knob == first.to_i64() { on.parts[i].pos = 8.5 } }
+    row[1].off = true
+    let off = pd_with_pieces(on, row)
+    assert pd_is_easy(off) && pd_text(off).contains(" 2:fuzz:1:off ")
+    let back = pd_parse(pd_text(off))
+    assert back == off && pd_is_easy(back)
+    assert back.pieces[1].off && !back.pieces[0].off && !back.pieces[2].off
+    for p in off.parts { if p.knob == first.to_i64() { assert p.pos == 8.5 } }
+    let rest = pd_asleep(pd_text(off))
+    assert rest.len() == pc_knobs(PC_FUZZ) && rest[0] == first
+    assert pd_asleep(pd_text(on)).is_empty()
+    assert pd_made_of(pd_text(off)) == "Boost, Fuzz (off), Delay"
+    row[1].off = false
+    assert pd_with_pieces(off, row) == on
+}
+
+test "a piece is switched off and on on its card, in the panel and with undo" {
+    provide { Namb } {
+        Namb.chain_clear()
+        let s = App {}
+        s.running = true
+        pd_new(mut s)
+        s.pd.easy_list = true
+        pd_start(mut s, 0, false)
+        pc_add(mut s, PC_BOOST)
+        pc_add(mut s, PC_DELAY)
+        let before = s.pd.d.clone()
+        let id = s.pd.d.pieces[0].id
+        pc_switch(mut s, id)
+        assert s.pd.d.pieces[0].off && !s.pd.d.pieces[1].off
+        // It is what plays, and the block's own knobs show which rest.
+        assert pd_parse(pedal_block_text(0)).pieces[0].off
+        assert s.chain[0].asleep.len() == pc_knobs(PC_BOOST) && s.chain[0].asleep[0] == 0
+        assert s.chain[0].knobs.len() == pc_knobs(PC_BOOST) + pc_knobs(PC_DELAY)
+        // Moved along, given another style and next to a new one, it stays off.
+        s.pd.piece = id
+        pc_move(mut s, true)
+        assert pc_kinds(s.pd.d) == [PC_DELAY, PC_BOOST] && s.pd.d.pieces[1].off
+        pc_add(mut s, PC_VOLUME)
+        for p in s.pd.d.pieces { assert p.off == (p.id == id) }
+        for i in 0..3u64 { pd_on_undo(mut s, false) }
+        assert s.pd.d.pieces == before.pieces && s.pd.d.parts == before.parts
+        assert s.chain[0].asleep.is_empty()
+        // One that isn't there changes nothing.
+        pc_switch(mut s, 999)
+        assert s.pd.d.pieces == before.pieces
+        pd_cancel(mut s)
+    }
+}
+
+test "a change is tried out meanwhile, and only the latest one counts" {
+    provide { Namb, std.sys.Clock.Live } {
+        Namb.chain_clear()
+        let s = App {}
+        pd_new(mut s)
+        s.pd.easy_list = true
+        pd_start(mut s, 0, false)
+        for kind in [PC_REVERB, PC_CHORUS, PC_DELAY, PC_VOLUME] { pc_add(mut s, kind) }
+        assert s.pd.waiting
+        // The reverb goes again before anything is known of it.
+        s.pd.piece = 0
+        for p in s.pd.d.pieces { if p.kind == PC_REVERB { s.pd.piece = p.id } }
+        pc_remove(mut s)
+        let rounds: u64 = 0
+        while s.pd.waiting && rounds < 2000 {
+            std.sys.Clock.sleep(std.time.millis(5))
+            pd_look(mut s)
+            rounds += 1
+        }
+        assert !s.pd.waiting && s.pd.report.ready && s.pd.report.playable
+        assert s.pd.report.tails.is_empty() && s.pd.report.echoes.len() > 0
+        // Nothing more comes of it.
+        assert pedal_looked_text().is_empty()
+        pd_cancel(mut s)
+    }
+}
+
+test "a card is picked as soon as it is pressed" {
+    provide { Namb } {
+        Namb.chain_clear()
+        let s = App {}
+        s.running = true
+        pd_new(mut s)
+        s.pd.easy_list = true
+        pd_start(mut s, 0, false)
+        pc_add(mut s, PC_BOOST)
+        pc_add(mut s, PC_DELAY)
+        let w = ui.Scene.open<Msg>(64, 1280.0, 900.0)
+        w.prefer(.Instant)
+        s.pd.piece = s.pd.d.pieces[1].id
+        pull(mut w, mut s, [(760.0 - (164.0 + 14.0) / 2.0, 215.0)], false)
+        assert s.pd.piece == s.pd.d.pieces[0].id && s.pd.grab is .None
+        pull(mut w, mut s, [(760.0 - (164.0 + 14.0) / 2.0, 215.0)], true)
+
+        // Its switch is on the card, left of its name, and a wobble while clicking is no drag.
+        for wobble in [0.0f32, 2.0] {
+            let was = s.pd.d.pieces[0].off
+            let hits: u64 = 0
+            for x in 0..14u64 {
+                let at = 595.0 + x.to_f32() * 12.0
+                let now = s.pd.d.pieces[0].off
+                pull(mut w, mut s, [(at, 226.0), (at + wobble, 226.0)], true)
+                if s.pd.d.pieces[0].off != now { hits += 1 }
+                assert pc_kinds(s.pd.d) == [PC_BOOST, PC_DELAY] && s.pd.grab is .None
+            }
+            // 24 wide, in steps of 12.
+            assert hits == 2
+            assert s.pd.d.pieces[0].off == was
+        }
+        pd_cancel(mut s)
     }
 }

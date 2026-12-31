@@ -55,6 +55,8 @@ pub struct BlockView {
     pub knobs: Vec<str> = []
     pub switches: Vec<bool> = []
     pub turned: Vec<f32> = []
+    /// Those of its knobs that belong to a piece which is switched off.
+    pub asleep: Vec<u64> = []
 }
 
 /// A tone photo uploaded to the window, or one that could not be loaded (`id` none).
@@ -553,6 +555,8 @@ pub enum Msg {
     /// Looks at what the pedal does while a knob of it is still being turned.
     PdLook
     PcMove { right: bool }
+    /// Switches a piece of the row off, or on again.
+    PcSwitch { id: u64 }
     PcRemove
     PcStyle { ix: u64 }
     PdValueCommit
@@ -1209,20 +1213,25 @@ pub fn list_needs_sign_in(tab: u64, query: str) -> bool { tab_needs_sign_in(tab)
 // ---------------------------------------------------------------------------
 // Draw: top bar
 
+/// Moves the window, as the title bar the top of it covers would; a double-click does what it does
+/// there. Buttons on it keep their clicks.
+pub fn window_grip(mut v: ui.View<Msg>) {
+    v.on_drag { ev =>
+        match ev.kind {
+            .Start => .Some(Msg.WindowDrag { phase: 0u8 })
+            .Move => .Some(Msg.WindowDrag { phase: 1u8 })
+            _ => .Some(Msg.WindowDrag { phase: 2u8 })
+        }
+    }
+}
+
 priv fn draw_topbar(s: App, mut v: ui.View<Msg>) {
     // macOS draws the traffic-light buttons over the window's top-left corner, so the bar leaves room for them.
     // Elsewhere the system's title bar sits above the window, so the bar starts at the edge.
     let lead: f32 = if std.os.macos() { TRAFFIC_LIGHTS_W } else { 20.0 }
     let st = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets { left: lead, top: 10.0, right: 20.0, bottom: 10.0 } })
     v.row("top", ui.Box { align: .Center, gap: 14.0, style: st }) { mut v =>
-        // It moves the window, as the title bar it covers would; its buttons keep their clicks.
-        v.on_drag { ev =>
-            match ev.kind {
-                .Start => .Some(Msg.WindowDrag { phase: 0u8 })
-                .Move => .Some(Msg.WindowDrag { phase: 1u8 })
-                _ => .Some(Msg.WindowDrag { phase: 2u8 })
-            }
-        }
+        window_grip(mut v)
         logo(mut v, s.icon)
         txt(mut v, "sub", "Neural Amp Modeler", 12.0, ui.FACE_REGULAR, c_muted())
         v.space()
@@ -1244,14 +1253,6 @@ priv fn draw_topbar(s: App, mut v: ui.View<Msg>) {
             let kind: ui.kit.ButtonKind = if s.running { .Secondary } else { .Primary }
             let label = if s.running { "Stop audio" } else { "Start audio" }
             ui.kit.button(mut v, "power", label, ui.kit.ButtonStyle { kind, size: .Md }, .Dark, Msg.ToggleAudio)
-        }
-    }
-    // A double-click on the bar zooms the window. (`on_input` belongs to the element declared
-    // just before it.)
-    v.on_input { move ev =>
-        match ev.kind {
-            .Down { button, clicks } => if clicks == 2u32 { .Send(Msg.WindowDrag { phase: 3u8 }) } else { .Pass }
-            _ => .Pass
         }
     }
 }
@@ -1987,7 +1988,7 @@ priv fn pedal_controls(s: App, b: BlockView, mut v: ui.View<Msg>) {
                     if own && b.switches[id - K_PEDAL] { pedal_switch(mut v, id - K_PEDAL, b.knobs[id - K_PEDAL], b.turned[id - K_PEDAL] < 5.0, pd_paint(b.color)) }
                     else {
                         let name = if own { shorten(b.knobs[id - K_PEDAL], if rows > 1 { 9 } else { 10 }) } else if id == K_BLOCK_OUT { "Output" } else { "Blend" }
-                        knob_with(mut v, s.kedit, "k${id}", name, block_text(b, id), block_ratio(b, id), id, b.enabled, if own { pd_paint(b.color) } else { gear_color(block_gear(b)) }, size)
+                        knob_with(mut v, s.kedit, "k${id}", name, block_text(b, id), block_ratio(b, id), id, b.enabled && !(own && b.asleep.contains(id - K_PEDAL)), if own { pd_paint(b.color) } else { gear_color(block_gear(b)) }, size)
                     }
                 }
             }
@@ -3365,6 +3366,7 @@ priv fn read_block(ix: u64) -> BlockView needs { Namb } {
     b.high_cut = Namb.block_get(i, B_HIGH_CUT_HZ).to_f32()
     b.predelay = Namb.block_get(i, B_PREDELAY_MS).to_f32()
     for n in 0..b.knobs.len() { b.turned[n] = Namb.block_get(i, B_KNOB + n.to_i32()).to_f32() }
+    if b.kind == "pedal" { b.asleep = pd_asleep(pedal_block_text(ix)) }
     b
 }
 
@@ -3595,6 +3597,7 @@ priv fn records_step(m: Msg) -> bool {
         Msg.PdLook => false
         Msg.PcMove { right } => false
         Msg.PcRemove => false
+        Msg.PcSwitch { id } => false
         Msg.PcStyle { ix } => false
         Msg.PdValueCommit => false
         Msg.PdValueStep { up } => false
@@ -3982,10 +3985,10 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T
             read_history(mut s)
         }
     }
-    // While a knob turns, the pictures follow it: as often as looking is cheap.
-    if s.pd.open && s.pd.stale && !s.pd.looking {
+    // The engine tries a changed pedal out while the window goes on: ask it how that went.
+    if s.pd.open && (s.pd.stale || s.pd.waiting) && !s.pd.looking {
         s.pd.looking = true
-        cmds.after(std.time.millis(std.num.max<i64>(33, s.pd.look_ms * 3)), Msg.PdLook)
+        cmds.after(std.time.millis(8), Msg.PdLook)
     }
     // A request started before the window opened has no tick yet: the first message starts one.
     if s.lib.job != Job.Idle || s.linked { ensure_tick(mut s, mut cmds) }
@@ -4026,10 +4029,11 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
         }
         Msg.PdLook => {
             s.pd.looking = false
-            if s.pd.open && s.pd.stale { pd_examine(mut s) }
+            if s.pd.open { pd_look(mut s) }
         }
         Msg.PcMove { right } => pc_move(mut s, right)
         Msg.PcRemove => pc_remove(mut s)
+        Msg.PcSwitch { id } => pc_switch(mut s, id)
         Msg.PcStyle { ix } => pc_style(mut s, ix)
         Msg.PdValueCommit => pd_commit_value(mut s)
         Msg.PdValueStep { up } => pd_on_step(mut s, up)

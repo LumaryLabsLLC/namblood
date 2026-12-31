@@ -39,8 +39,8 @@ namespace namb_circuit
 {
 
 constexpr int kKnobs = 24;         // knobs and switches on a pedal's face
-constexpr int kMaxParts = 240;
-constexpr int kMaxWires = 600;
+constexpr int kMaxParts = 400;
+constexpr int kMaxWires = 1000;
 constexpr int kMaxNodes = 64;      // unknown voltages in one section
 constexpr int kMaxPorts = 16;      // diode, transistor and op-amp voltages in one section
 constexpr double kVolts = 3.0;     // volts at the pedal's input for a full-scale sample
@@ -50,7 +50,7 @@ constexpr double kThermal = 0.02585;
 // ---------------------------------------------------------------------------
 // The design
 
-enum class Kind { In, Out, Gnd, V9, Vref, R, C, L, Pot, Switch, Diode, Npn, Pnp, Jfet, OpAmp, Delay, Reverb };
+enum class Kind { In, Out, Gnd, V9, Vref, R, C, L, Pot, Switch, Diode, Npn, Pnp, Jfet, OpAmp, Delay, Reverb, Lfo, Opto };
 
 struct KindInfo
 {
@@ -82,11 +82,19 @@ inline const std::vector<KindInfo>& kinds()
     {Kind::OpAmp, "opamp", "U", 3, {{{-3, 1}, {-3, -1}, {3, 0}}}}, // +, -, output
     {Kind::Delay, "delay", "U", 3, {{{-3, 0}, {0, 3}, {3, 0}}}},   // in, time, out
     {Kind::Reverb, "reverb", "U", 3, {{{-3, 0}, {0, 3}, {3, 0}}}}, // in, decay, out
+    {Kind::Lfo, "lfo", "U", 2, {{{0, 3}, {3, 0}}}},                // rate, out
+    {Kind::Opto, "opto", "K", 3, {{{-2, 0}, {1, -2}, {1, 2}}}},    // light, one end, other end
   };
   return list;
 }
 
 inline const KindInfo& info(Kind k) { return kinds()[size_t(k)]; }
+
+// The parts that work by themselves, a sample at a time, and give a voltage that nothing can change.
+inline bool is_chip(Kind k) { return k == Kind::Delay || k == Kind::Reverb || k == Kind::Lfo; }
+// Their pins: where a resistor to ground sets the time, and the output.
+inline int time_pin(Kind k) { return k == Kind::Lfo ? 0 : 1; }
+inline int out_pin(Kind k) { return k == Kind::Lfo ? 1 : 2; }
 
 struct Part
 {
@@ -296,9 +304,22 @@ constexpr BjtModel kNpn[] = {{"2N3904", 6.7e-15, 200}, {"2N5088", 5.9e-15, 500},
 constexpr BjtModel kPnp[] = {{"2N3906", 1.4e-14, 180}, {"2N5087", 6.7e-15, 350}, {"AC128", 1.0e-7, 90}};
 constexpr JfetModel kJfets[] = {{"2N5457", 1.33e-3, -1.5}, {"J201", 7.8e-4, -0.8}};
 constexpr OpAmpModel kOpAmps[] = {{"TL072", 3e6, 13e6, 1.5, 7.5}, {"JRC4558", 3e6, 1.7e6, 1.2, 7.8}, {"LM308", 1e6, 0.3e6, 1.0, 8.0}};
-constexpr DelayModel kDelays[] = {{"PT2399", 0.0297, 1.0, 0, 2.2}, {"MN3205", 0.02048, 0.2048, 4096, 1.5}, {"MN3207", 0.00256, 0.0512, 1024, 1.5}};
+constexpr DelayModel kDelays[] = {{"PT2399", 0.0297, 1.0, 0, 2.2}, {"MN3205", 0.02048, 0.2048, 4096, 1.5}, {"MN3207", 0.00256, 0.0512, 1024, 1.5}, {"SAD1024", 0.0005, 0.025, 512, 1.5}};
 constexpr ReverbModel kReverbs[] = {{"Spring", 0.2, 4.0, 3900, 0, 0, 0, 1.0}, {"Plate", 0.2, 4.0, 9000, 0.55, 0.45, 0, 1.0}, {"Hall", 0.3, 8.0, 6500, 1.25, 0.35, 0.018, 1.2}};
 constexpr double kReverbLoud = 1.5; // volts either way before it clips
+
+// A slow oscillator: the shape of its wave.
+struct LfoModel { const char* id; int shape; };
+constexpr LfoModel kLfos[] = {{"Sine", 0}, {"Triangle", 1}, {"Square", 2}};
+constexpr double kLfoShortest = 0.05, kLfoLongest = 20.0; // seconds for one wave
+constexpr double kLfoSwing = 3.5;                         // volts either way of 4.5
+
+// An optocoupler: a light with its driver, and a resistor that follows it, in one box. Its ohms go
+// from `dark` at 1 V to `lit` at 8 V, by the same factor for each volt; `up` and `down` are the
+// seconds it takes to follow a brighter light and a darker one.
+struct OptoModel { const char* id; double lit, dark, up, down; };
+constexpr OptoModel kOptos[] = {{"Fast", 1000, 2e6, 0.0015, 0.004}, {"Slow", 1000, 2e6, 0.006, 0.030}};
+constexpr double kOptoLow = 1.0, kOptoHigh = 8.0;
 
 // The Time pin sits behind 2.59k at 2.5 V, and the more current is drawn from it the faster the clock
 // runs. With R to ground that gives a PT2399's 11.46 ms for each kilohm over 29.7 ms; a voltage can
@@ -314,6 +335,12 @@ inline double reverb_seconds(const ReverbModel& m, double volts)
 {
   const double left = 1.0 - std::clamp(volts / kTimeVolts, 0.0, 0.9999);
   return std::min(m.shortest / left, m.longest);
+}
+// And the Rate pin of an oscillator: the more resistance to ground, the slower.
+inline double lfo_seconds(double volts)
+{
+  const double left = 1.0 - std::clamp(volts / kTimeVolts, 0.0, 0.9999);
+  return std::min(kLfoShortest / left, kLfoLongest);
 }
 // Where its treble ends: the longer the same chip has to remember, the less of it it keeps.
 inline double delay_corner(const DelayModel& m, double seconds)
@@ -476,11 +503,11 @@ struct Section
   };
   struct Port // a voltage that a diode, a transistor or an op-amp follows
   {
-    enum Type { Diodes, Junction, Channel, Amp } type = Diodes;
+    enum Type { Diodes, Junction, Channel, Amp, Cell } type = Diodes;
     Net plus, minus;
     int flow = 0, flow2 = -1; // flow2: a field-effect transistor's gate current
     double is = 0, nvt = 1, is2 = 0, nvt2 = 1; // forward and backward
-    double beta = 0, pinch = 0;
+    double beta = 0, pinch = 0; // beta: also what an optocoupler's resistor lets through right now
     double low = 0, high = 9, gain = 0, keep = 1, slew = 1e9; // an op-amp's, per step
     double bandwidth = 0, slew_rate = 0;
     double memory = 4.5;
@@ -506,6 +533,7 @@ struct Section
 
   static constexpr double kLeak = 1e-12;    // from every node to ground, so none floats
   static constexpr double kAcross = 1e-6;   // moved from the diodes into the linear part
+  static constexpr double kAmpClose = 1e-6; // volts at an op-amp's output
   static constexpr int kRounds = 40;        // after which the last guess has to do
 
   int given_col(int id) const
@@ -712,9 +740,14 @@ struct Section
       f2 = curve(1e-14, kThermal, v, df2);
       break;
     }
+    case Port::Cell:
+      f = p.beta * v;
+      df = p.beta;
+      break;
     case Port::Amp:
     {
-      const double t = std::tanh(p.gain * v / p.slew);
+      const double x = p.gain * v / p.slew;
+      const double t = std::abs(x) < 0.01 ? x * (1.0 - x * x / 3.0) : std::tanh(x); // the same, to 11 places
       const double drive = 4.5 + (p.memory - 4.5) * p.keep + p.slew * t;
       double y, dy;
       rails(drive, p.low, p.high, y, dy);
@@ -745,12 +778,14 @@ struct Section
   bool newton(const double* given, const double* kernel, int stride)
   {
     double f[P], df[P], f2[P], df2[P], J[P][P], s[P];
-    bool done = false;
+    bool done = false, known_flow = false; // known_flow: f and the rest are already those at z
     int round = 0;
     for (; round < kRounds && !done; ++round)
     {
-      for (int j = 0; j < P; ++j)
-        flow_at(ports[size_t(j)], z[size_t(j)], f[j], df[j], f2[j], df2[j]);
+      if (!known_flow)
+        for (int j = 0; j < P; ++j)
+          flow_at(ports[size_t(j)], z[size_t(j)], f[j], df[j], f2[j], df2[j]);
+      known_flow = false;
       for (int r = 0; r < P; ++r)
       {
         const double* k = kernel + r * stride;
@@ -797,6 +832,7 @@ struct Section
         s[i] /= J[i][i];
       }
       done = true;
+      bool amps_moved = false; // and nothing else that matters
       // Two guesses that keep swapping are drawn together.
       const double damp = round < 12 ? 1.0 : (round < 24 ? 0.5 : 0.2);
       for (int j = 0; j < P; ++j)
@@ -825,6 +861,9 @@ struct Section
           next = limit(next, last, 1e-14, kThermal);
           scale = kThermal;
           break;
+        case Port::Cell: // a plain resistor: one step is exact, unless something else still moves
+          scale = 1e9;
+          break;
         case Port::Amp:
         {
           // Never past the span in which its output moves in one go.
@@ -836,24 +875,42 @@ struct Section
             done = false;
           }
           // Counts by what it does to the output, a millionth of a volt.
-          scale = 3e-4 / std::max(p.gain * (df[j] / p.gain), 1e-6);
+          if (std::abs(next - last) * std::max(df[j], 1e-6) > kAmpClose)
+            amps_moved = true;
+          s[j] = f[j] + df[j] * (next - last); // what its output should be by now
           break;
         }
         }
-        if (std::abs(next - last) > 0.003 * scale)
+        if (p.type != Port::Amp && std::abs(next - last) > 0.003 * scale)
           done = false;
         z[size_t(j)] = next;
       }
+      if (!amps_moved || !done)
+      {
+        done = done && !amps_moved;
+        continue;
+      }
+      // Op-amps are nearly straight lines most of the time. When each one's output is where the line
+      // said it would be, that was the solution, and there is no need to solve it all once more.
+      for (int j = 0; j < P; ++j)
+        flow_at(ports[size_t(j)], z[size_t(j)], f[j], df[j], f2[j], df2[j]);
+      known_flow = true;
+      for (int j = 0; j < P; ++j)
+        if (ports[size_t(j)].type == Port::Amp && std::abs(f[j] - s[j]) > kAmpClose)
+          done = false;
+      if (damp < 1.0)
+        done = false;
     }
     rounds += uint64_t(round);
+    if (!known_flow)
+      for (int j = 0; j < P; ++j)
+        flow_at(ports[size_t(j)], z[size_t(j)], f[j], df[j], f2[j], df2[j]);
     for (int j = 0; j < P; ++j)
     {
       const Port& p = ports[size_t(j)];
-      double a, da, b, db;
-      flow_at(p, z[size_t(j)], a, da, b, db);
-      flowing[size_t(p.flow)] = a;
+      flowing[size_t(p.flow)] = f[j];
       if (p.flow2 >= 0)
-        flowing[size_t(p.flow2)] = b;
+        flowing[size_t(p.flow2)] = f2[j];
     }
     return done;
   }
@@ -1197,7 +1254,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// A delay chip, or a reverb unit. It draws nothing from its input, and its output (4.5 V at rest) is never newer than a
+// A delay chip, a reverb unit or a slow oscillator. It draws nothing from its input, and its output (4.5 V at rest) is never newer than a
 // sample, so it can feed anything, itself included.
 
 class Chip
@@ -1206,6 +1263,7 @@ public:
   int in = -1, time = -1, out = 0; // which of the circuit's given voltages; -1 for ground
   int part = 0;
   bool looped = false; // hears itself
+  bool swept = false;  // an oscillator moves its time
 
   void prepare(const DelayModel& m, double rate, int longest_trial)
   {
@@ -1218,12 +1276,23 @@ public:
     tank_.prepare(m, rate);
     room(rate, longest_trial);
   }
+  void prepare(const LfoModel& m, double rate)
+  {
+    lfo_ = &m;
+    room(rate, 0);
+  }
   bool reverb() const { return reverb_ != nullptr; }
+  bool lfo() const { return lfo_ != nullptr; }
+  // Where an oscillator is, -1..1.
+  double sway() const { return now_ / kLfoSwing; }
+  // Goes on from where another one was when it began its latest block (`mark`).
+  void mark() { began_[0] = turn_, began_[1] = last_, began_[2] = now_; }
+  void join(const Chip& o) { turn_ = o.began_[0], last_ = o.began_[1], now_ = o.began_[2]; }
   // For trying a design out: an echo this many samples late whatever the Time pin says, also from a
-  // reverb unit; 0 for its own.
+  // reverb unit; 0 for its own. An oscillator stands still in the middle meanwhile.
   void hold(int samples) { held_ = samples; }
-  // How late the echo is, or how long the tail lasts.
-  double seconds() const { return reverb_ ? target_ : target_ / rate_; }
+  // How late the echo is, how long the tail lasts, or how long one wave takes.
+  double seconds() const { return reverb_ || lfo_ ? target_ : target_ / rate_; }
 
 private:
   void room(double rate, double longest)
@@ -1235,7 +1304,7 @@ private:
     line_.assign(n, 0.0f);
     drift_ = 2.0 * M_PI * 8.0 / (rate * Oversampler::kTimes);
   }
-  double wanted(double volts) const { return reverb_ ? reverb_seconds(*reverb_, volts) : delay_seconds(*m_, volts) * rate_; }
+  double wanted(double volts) const { return lfo_ ? lfo_seconds(volts) : reverb_ ? reverb_seconds(*reverb_, volts) : delay_seconds(*m_, volts) * rate_; }
 
 public:
   void reset(double volts_in, double volts_time)
@@ -1250,6 +1319,9 @@ public:
     target_ = wanted(volts_time);
     samples_ = target_;
     corner_ = 0;
+    turn_ = 0;
+    if (lfo_)
+      return;
     if (reverb_)
       tank_.reset(target_);
     tune();
@@ -1259,6 +1331,26 @@ public:
   inline double next() const { return 4.5 + last_ + (now_ - last_) * (phase_ + 1) * (1.0 / Oversampler::kTimes); }
   inline void hear(double volts_in, double volts_time)
   {
+    if (lfo_)
+    {
+      if (++phase_ < Oversampler::kTimes)
+        return;
+      phase_ = 0;
+      last_ = now_;
+      target_ = wanted(volts_time);
+      if (held_ > 0)
+      {
+        now_ = turn_ = 0;
+        return;
+      }
+      turn_ += 1.0 / (target_ * rate_);
+      turn_ -= std::floor(turn_);
+      const double to = kLfoSwing * wave(turn_);
+      // Even a square one takes a millisecond to change over.
+      const double most = 2.0 * kLfoSwing / (0.001 * rate_);
+      now_ += std::clamp(to - now_, -most, most);
+      return;
+    }
     const double moving = volts_in - mean_;
     mean_ += drift_ * moving;
     const double x = poles_[1].run(poles_[0].run(moving));
@@ -1318,6 +1410,16 @@ private:
     }
   };
 
+  // One wave as `t` goes from 0 to 1; each begins in the middle, going up.
+  double wave(double t) const
+  {
+    if (lfo_->shape == 0)
+      return std::sin(2.0 * M_PI * t);
+    if (lfo_->shape == 1)
+      return t < 0.25 ? 4.0 * t : t < 0.75 ? 2.0 - 4.0 * t : 4.0 * t - 4.0;
+    return t < 0.5 ? 1.0 : -1.0;
+  }
+
   void tune()
   {
     until_ = Tank::kAim;
@@ -1343,12 +1445,14 @@ private:
 
   const DelayModel* m_ = &kDelays[0];
   const ReverbModel* reverb_ = nullptr; // when it is one
+  const LfoModel* lfo_ = nullptr;       // when it is one
   Tank tank_;
   double rate_ = 48000, drift_ = 0;
   std::vector<float> line_;
   size_t head_ = 0;
   int phase_ = 0, until_ = 0, held_ = 0;
-  double mean_ = 0, last_ = 0, now_ = 0, target_ = 0, samples_ = 0, corner_ = 0;
+  double mean_ = 0, last_ = 0, now_ = 0, target_ = 0, samples_ = 0, corner_ = 0, turn_ = 0;
+  double began_[3] = {0, 0, 0};
   Pole2 poles_[3]; // two before the line, one after
 };
 
@@ -1394,6 +1498,31 @@ public:
     turn();
     std::fill(volts_.begin(), volts_.end(), 4.5);
     volts_[0] = 0; // the input
+    // What an optocoupler's light sees may only be known after its resistor's section: then twice.
+    for (int again = cells_.empty() ? 1 : 2; again > 0; --again)
+    {
+      for (Cell& c : cells_)
+      {
+        c.light = c.wanted(given(c.light_from));
+        c.set(sections_);
+      }
+      settle();
+    }
+    for (Chip& c : chips_)
+      c.reset(given(c.in), given(c.time));
+    over_.reset();
+    double v = 0;
+    for (int i = 0; i < 16; ++i)
+      v = tick(0.0);
+    rest_ = v;
+    block_x_ = block_y_ = 0;
+    clear_counts();
+  }
+
+private:
+  // Every section at rest, one after another.
+  void settle()
+  {
     for (Section& s : sections_)
     {
       std::fill(s.z.begin(), s.z.end(), 0.0);
@@ -1427,20 +1556,25 @@ public:
       note_volts(s);
       s.solve(share_.data(), ohms_.data(), false);
     }
-    for (Chip& c : chips_)
-      c.reset(given(c.in), given(c.time));
-    over_.reset();
-    double v = 0;
-    for (int i = 0; i < 16; ++i)
-      v = tick(0.0);
-    rest_ = v;
-    block_x_ = block_y_ = 0;
-    clear_counts();
+  }
+
+public:
+
+  // The other side of a stereo sound: this one's oscillators go along with those of `left`, the same
+  // pedal, which has just played the block this one is about to.
+  void sway_with(const Circuit& left)
+  {
+    for (size_t i = 0; i < chips_.size() && i < left.chips_.size(); ++i)
+      if (chips_[i].lfo() && left.chips_[i].lfo())
+        chips_[i].join(left.chips_[i]);
   }
 
   template <class In, class Out>
   void process(const In* in, Out* out, int n)
   {
+    for (Chip& c : chips_)
+      if (c.lfo())
+        c.mark();
     if (!playable)
     {
       for (int i = 0; i < n; ++i)
@@ -1510,13 +1644,14 @@ public:
     for (Section& s : sections_)
       s.steps = s.rounds = s.failures = 0;
   }
-  // The delay chips and reverb units.
+  // The delay chips, reverb units and oscillators.
   const std::vector<Chip>& chips() const { return chips_; }
-  // For trying a design out: every echo this many samples late. Heard after a `reset`.
-  void hold_delays(int samples)
+  // For trying a design out: every echo this many samples late, or all but those an oscillator
+  // moves, and every oscillator still. Heard after a `reset`.
+  void hold_delays(int samples, bool swept = true)
   {
     for (Chip& c : chips_)
-      c.hold(samples);
+      c.hold(c.swept && !swept ? 0 : samples);
   }
   static constexpr int kTrial = 4360; // the longest such delay, 20 waves of the examined note
   size_t section_count() const { return sections_.size(); }
@@ -1541,6 +1676,24 @@ private:
   std::vector<Pot> pots_;
   std::vector<double> share_, ohms_;
   std::vector<Chip> chips_;
+  struct Cell // the resistor of an optocoupler, a port of its section, and the light on it
+  {
+    size_t section = 0, port = 0;
+    int light_from = -1; // which given voltage drives the light
+    const OptoModel* m = &kOptos[0];
+    double up = 1, down = 1; // how much of the way it goes in a sample
+    double light = 0;        // 0 dark, 1 lit
+
+    static double wanted(double volts) { return std::clamp((volts - kOptoLow) / (kOptoHigh - kOptoLow), 0.0, 1.0); }
+    void follow(double volts)
+    {
+      const double to = wanted(volts);
+      light += (to > light ? up : down) * (to - light);
+    }
+    void set(std::vector<Section>& s) const { s[section].ports[port].beta = std::exp(light * std::log(m->dark / m->lit)) / m->dark; }
+  };
+  std::vector<Cell> cells_;
+  int cell_turn_ = 0;
   // Given voltages: the input, 9 V, 4.5 V, every op-amp's output, every chip's, then the taps.
   std::vector<double> volts_;
   int out_given_ = -1;        // which of them the output is, -1 for ground
@@ -1575,6 +1728,16 @@ private:
       s.tick(volts_.data());
     for (Chip& c : chips_)
       c.hear(given(c.in), given(c.time));
+    // Light is slow: once a sample is often enough.
+    if (!cells_.empty() && ++cell_turn_ >= Oversampler::kTimes)
+    {
+      cell_turn_ = 0;
+      for (Cell& c : cells_)
+      {
+        c.follow(given(c.light_from));
+        c.set(sections_);
+      }
+    }
     return out_given_ >= 0 ? volts_[size_t(out_given_)] : 0.0;
   }
 
@@ -1665,7 +1828,7 @@ private:
         out_part = int(i), ++outs;
       if (d.parts[i].kind == Kind::OpAmp)
         amps.push_back(i);
-      if (d.parts[i].kind == Kind::Delay || d.parts[i].kind == Kind::Reverb)
+      if (is_chip(d.parts[i].kind))
         chips.push_back(i);
     }
     if (ins == 0)
@@ -1717,7 +1880,7 @@ private:
     for (size_t a = 0; a < amps.size(); ++a)
       fix(amps[a], 2, int(3 + a));
     for (size_t c = 0; c < chips.size(); ++c)
-      fix(chips[c], 2, first_chip + int(c));
+      fix(chips[c], out_pin(d.parts[chips[c]].kind), first_chip + int(c));
 
     // Loose ends.
     std::vector<int> users(wires_at + nw, 0);
@@ -1790,10 +1953,12 @@ private:
         link(i, 1, 2, true);
         break;
       case Kind::Delay:
-      case Kind::Reverb: // its Time pin sets its own level
-        if (const int f = free_id[size_t(root(i, 1))]; f >= 0)
+      case Kind::Reverb:
+      case Kind::Lfo: // its Time pin sets its own level
+        if (const int f = free_id[size_t(root(i, time_pin(d.parts[i].kind)))]; f >= 0)
           biased.join(f, int(nf));
         break;
+      case Kind::Opto: link(i, 1, 2, true); break; // its light draws nothing
       default: break;
       }
     for (size_t a : amps)
@@ -1828,6 +1993,8 @@ private:
     // The delay chips each of them hears. What comes out of one is from before, so nothing has to be
     // worked out first.
     std::vector<std::vector<int>> hears(static_cast<size_t>(things));
+    // And the nets that drive the lights on its optocouplers, which are from before as well.
+    std::vector<std::vector<int>> lit_by(static_cast<size_t>(things));
     auto follow = [&](int thing, int g) {
       if (g >= first_chip)
         hears[size_t(thing)].push_back(g - first_chip);
@@ -1845,11 +2012,15 @@ private:
       }
     for (size_t i = 0; i < np; ++i)
     {
-      if (d.parts[i].kind == Kind::OpAmp || d.parts[i].kind == Kind::Delay || d.parts[i].kind == Kind::Reverb)
+      if (d.parts[i].kind == Kind::OpAmp || is_chip(d.parts[i].kind))
         continue;
-      const int pins = info(d.parts[i].kind).pins;
-      for (int k = 0; k < pins; ++k)
-        for (int j = 0; j < pins; ++j)
+      const int pins = info(d.parts[i].kind).pins, first = d.parts[i].kind == Kind::Opto ? 1 : 0;
+      if (first == 1)
+        for (int k = 1; k < 3; ++k)
+          if (fixed[size_t(root(i, k))] == kFree)
+            lit_by[size_t(island_of(root(i, k)))].push_back(root(i, 0));
+      for (int k = first; k < pins; ++k)
+        for (int j = first; j < pins; ++j)
           if (fixed[size_t(root(i, k))] == kFree)
             follow(island_of(root(i, k)), fixed[size_t(root(i, j))]);
     }
@@ -1931,6 +2102,8 @@ private:
           add(w);
         for (int c : hears[size_t(v)])
           add(things + c);
+        for (int n : lit_by[size_t(v)])
+          add_net(n);
       }
     };
     std::vector<bool> heard, around;
@@ -1981,7 +2154,7 @@ private:
           }
         return nullptr;
       }
-      for (int k = 0; k < info(d.parts[part].kind).pins; ++k)
+      for (int k = d.parts[part].kind == Kind::Opto ? 1 : 0; k < info(d.parts[part].kind).pins; ++k)
       {
         const int r = root(part, k);
         if (fixed[size_t(r)] == kFree)
@@ -2010,34 +2183,44 @@ private:
         ohms_.push_back(p.kind == Kind::Pot ? std::clamp(p.value, 10.0, 1e8) : 0.0);
         share_.push_back(0);
       }
-      if (p.kind == Kind::Delay || p.kind == Kind::Reverb)
+      // A voltage that is only listened to, wherever it comes from.
+      auto listen = [&](int pin) {
+        const int g = fixed[size_t(root(i, pin))];
+        return g == kFree ? tap(i, pin) : g;
+      };
+      if (is_chip(p.kind))
       {
         const size_t n = size_t(std::find(chips.begin(), chips.end(), i) - chips.begin());
         if (!heard[n])
           continue;
-        auto listen = [&](int pin) {
-          const int g = fixed[size_t(root(i, pin))];
-          return g == kFree ? tap(i, pin) : g;
-        };
+        const int time = time_pin(p.kind);
         Chip c;
         c.part = p.id;
-        c.in = listen(0);
-        c.time = listen(1);
+        c.in = p.kind == Kind::Lfo ? -1 : listen(0);
+        c.time = listen(time);
         c.out = first_chip + int(n);
-        if (fixed[size_t(root(i, 1))] == kFree)
+        if (fixed[size_t(root(i, time))] == kFree)
         {
           // 2.5 V behind 2.59k, from the supply.
-          Section& t = sections_[size_t(section_of[size_t(island_of(root(i, 1)))])];
+          Section& t = sections_[size_t(section_of[size_t(island_of(root(i, time)))])];
           const double share = kTimeVolts / kSupply;
-          t.resistors.push_back({net_of(i, 1), {Net::Given, 1}, share / kTimeOhms, -1, 0});
-          t.resistors.push_back({net_of(i, 1), {Net::Ground, 0}, (1.0 - share) / kTimeOhms, -1, 0});
+          t.resistors.push_back({net_of(i, time), {Net::Given, 1}, share / kTimeOhms, -1, 0});
+          t.resistors.push_back({net_of(i, time), {Net::Ground, 0}, (1.0 - share) / kTimeOhms, -1, 0});
         }
-        trace({root(i, 0)}, [](int) {}, around);
-        c.looped = around[n];
-        if (p.kind == Kind::Reverb)
-          c.prepare(model(kReverbs, p.model), rate_, kTrial);
+        if (p.kind == Kind::Lfo)
+          c.prepare(model(kLfos, p.model), rate_);
         else
-          c.prepare(model(kDelays, p.model), rate_, kTrial);
+        {
+          trace({root(i, 0)}, [](int) {}, around);
+          c.looped = around[n];
+          trace({root(i, 1)}, [](int) {}, around);
+          for (size_t k = 0; k < chips.size(); ++k)
+            c.swept = c.swept || (around[k] && d.parts[chips[k]].kind == Kind::Lfo);
+          if (p.kind == Kind::Reverb)
+            c.prepare(model(kReverbs, p.model), rate_, kTrial);
+          else
+            c.prepare(model(kDelays, p.model), rate_, kTrial);
+        }
         chips_.push_back(std::move(c));
         continue;
       }
@@ -2150,6 +2333,31 @@ private:
         }
         break;
       }
+      case Kind::Opto:
+      {
+        const Net a = net_of(i, 1), b = net_of(i, 2);
+        if (same(a, b))
+          break;
+        Port q;
+        q.type = Port::Cell;
+        q.plus = a;
+        q.minus = b;
+        q.flow = int(s->flows.size());
+        Section::Flow f;
+        f.into[0] = a, f.share[0] = -1;
+        f.into[1] = b, f.share[1] = 1;
+        s->flows.push_back(f);
+        Cell c;
+        c.m = &model(kOptos, p.model);
+        c.section = size_t(s - sections_.data());
+        c.port = s->ports.size();
+        c.light_from = listen(0);
+        c.up = 1.0 - std::exp(-1.0 / (c.m->up * rate_));
+        c.down = 1.0 - std::exp(-1.0 / (c.m->down * rate_));
+        cells_.push_back(c);
+        s->ports.push_back(q);
+        break;
+      }
       case Kind::OpAmp:
       {
         const OpAmpModel& m = model(kOpAmps, p.model);
@@ -2243,6 +2451,8 @@ struct Report
   std::vector<Echo> echoes;           // each delay chip's time with the knobs where they are
   struct Tail { int part; double seconds; };
   std::vector<Tail> tails;            // and how long each reverb unit's tail takes to fall by 60 dB
+  struct Sway { int part; double hz; };
+  std::vector<Sway> sways;            // how fast each oscillator goes
 };
 
 constexpr int kPoints = 60;
@@ -2261,15 +2471,17 @@ inline Report examine(const Design& d, double rate)
   // A firm note: what it does to the wave, how long it takes and whether it can be solved.
   // Echoes are tried a set time late, so that what is seen and measured doesn't hang on Time: the
   // note's first one comes in on top of it, wave on wave.
-  const bool echoes = !c.chips().empty();
+  const bool echoes = std::any_of(c.chips().begin(), c.chips().end(), [](const Chip& e) { return !e.lfo(); });
   const int period = int(std::lround(rate / 220.0));
   const int late = std::min(20 * period, Circuit::kTrial), settle = int(rate * 0.08) + (echoes ? late : 0);
   for (const Chip& e : c.chips())
-    if (e.reverb())
+    if (e.lfo())
+      r.sways.push_back({e.part, 1.0 / e.seconds()});
+    else if (e.reverb())
       r.tails.push_back({e.part, e.seconds()});
     else
       r.echoes.push_back({e.part, e.seconds() * 1000.0});
-  if (echoes)
+  if (!c.chips().empty())
   {
     c.hold_delays(late);
     c.reset();
@@ -2304,20 +2516,34 @@ inline Report examine(const Design& d, double rate)
   // echo, and the next.
   constexpr int kLen = 4096;
   const int parts = echoes ? 3 : 1, kAll = kLen * parts;
+  std::vector<double> answer;
+  double own = 0;
+  auto ring = [&] {
+    std::vector<double> click(size_t(kAll), 0.0), hum(size_t(kAll), 0.0);
+    answer.assign(size_t(kAll), 0.0);
+    c.reset();
+    c.process(hum.data(), hum.data(), kAll); // what it does by itself
+    for (double v : hum)
+      own = std::max(own, std::abs(v));
+    c.reset();
+    click[0] = 1e-4;
+    c.process(click.data(), answer.data(), kAll);
+    // Only what the click did: what the circuit does by itself would read as deep bass.
+    for (int i = 0; i < kAll; ++i)
+      answer[size_t(i)] -= hum[size_t(i)];
+  };
   c.hold_delays(kLen);
-  c.reset();
-  std::vector<double> click(size_t(kAll), 0.0), hum(size_t(kAll), 0.0), answer(size_t(kAll), 0.0);
-  c.process(hum.data(), hum.data(), kAll); // what it does by itself
-  const double own = std::abs(*std::max_element(hum.begin(), hum.end(), [](double a, double b) { return std::abs(a) < std::abs(b); }));
-  c.reset();
-  click[0] = 1e-4;
-  c.process(click.data(), answer.data(), kAll);
-  // Only what the click did: what the circuit does by itself would read as deep bass.
-  for (int i = 0; i < kAll; ++i)
-    answer[size_t(i)] -= hum[size_t(i)];
+  ring();
   double loud[3] = {0, 0, 0};
   for (int i = 0; i < kAll; ++i)
     loud[i / kLen] += answer[size_t(i)] * answer[size_t(i)];
+  // What a chorus or a flanger does to the tone is what its short echo does on top of the note: so
+  // once more, with that as late as it is.
+  if (std::any_of(c.chips().begin(), c.chips().end(), [](const Chip& e) { return e.swept; }))
+  {
+    c.hold_delays(kLen, false);
+    ring();
+  }
   // The answer may still be ringing at the end: fading it out keeps the cut from rippling the curve.
   for (int p = 0; p < parts; ++p)
     for (int i = kLen / 2; i < kLen; ++i)

@@ -369,6 +369,278 @@ wire 62 14 67 14 0
 wire 64 14 64 15 0
 wire 67 14 69 14 0
 )"},
+  {"Tremolo", "Modulation", "An oscillator dims and lights an optocoupler, with Rate, Depth and Level",
+   R"(nbpedal 1
+name Tremolo
+color 3
+part 1 in 4 14 0 0 - 0 -1 5
+part 2 c 10 14 0 1e-07 - 0 -1 5
+part 3 r 12 17 1 1e+06 - 0 -1 5
+part 4 vref 12 19 2 0 - 0 -1 5
+part 5 opamp 17 13 0 0 TL072 0 -1 5
+part 6 r 24 14 0 22000 - 0 -1 5
+part 7 opto 30 18 0 0 Slow 0 -1 5
+part 8 vref 31 20 2 0 - 0 -1 5
+part 9 lfo 17 28 0 0 Sine 0 -1 5
+part 10 r 17 33 1 2200 - 0 -1 5
+part 11 pot 17 37 3 100000 - 2 0 5 Rate
+part 12 gnd 17 39 0 0 - 0 -1 5
+part 13 pot 25 30 3 10000 - 0 1 7 Depth
+part 14 vref 25 32 2 0 - 0 -1 5
+part 15 pot 35 16 3 100000 - 0 2 7 Level
+part 16 vref 35 18 2 0 - 0 -1 5
+part 17 c 44 14 0 1e-07 - 0 -1 5
+part 18 r 46 17 1 1e+06 - 0 -1 5
+part 19 vref 46 19 2 0 - 0 -1 5
+part 20 opamp 54 13 0 0 TL072 0 -1 5
+part 21 r 50 17 1 5600 - 0 -1 5
+part 22 c 50 21 1 1e-05 - 0 -1 5
+part 23 gnd 50 23 0 0 - 0 -1 5
+part 24 r 54 8 0 10000 - 0 -1 5
+part 25 c 61 14 0 1e-06 - 0 -1 5
+part 26 r 65 17 1 100000 - 0 -1 5
+part 27 gnd 65 19 0 0 - 0 -1 5
+part 28 out 72 14 0 0 - 0 -1 5
+wire 6 14 8 14 0
+wire 12 14 12 15 0
+wire 12 14 14 14 0
+wire 14 12 14 9 0
+wire 14 9 20 9 0
+wire 20 9 20 13 0
+wire 20 13 22 14 0
+wire 31 14 31 16 0
+wire 19 37 19 39 0
+wire 19 39 17 39 0
+wire 20 28 25 28 0
+wire 28 18 27 30 0
+wire 26 14 31 14 0
+wire 31 14 35 14 0
+wire 37 16 39 14 0
+wire 39 14 42 14 0
+wire 46 14 46 15 0
+wire 46 14 51 14 0
+wire 51 12 50 12 0
+wire 50 12 50 15 0
+wire 51 12 52 8 0
+wire 56 8 57 8 0
+wire 57 8 57 13 0
+wire 57 13 59 14 0
+wire 63 14 68 14 0
+wire 65 14 65 15 0
+wire 68 14 70 14 0
+)"},
+  {"Chorus", "Modulation", "A short delay chip whose time an oscillator moves, beside the guitar",
+   R"(nbpedal 1
+name Chorus
+color 7
+part 1 in 4 14 0 0 - 0 -1 5
+part 2 c 10 14 0 1e-07 - 0 -1 5
+part 3 r 12 17 1 1e+06 - 0 -1 5
+part 4 vref 12 19 2 0 - 0 -1 5
+part 5 opamp 17 13 0 0 TL072 0 -1 5
+part 6 delay 41 23 0 0 MN3207 0 -1 5
+part 7 r 41 29 1 3600 - 0 -1 5
+part 8 gnd 41 31 0 0 - 0 -1 5
+part 9 r 38 27 0 17000 - 0 -1 5
+part 10 lfo 16 32 0 0 Triangle 0 -1 5
+part 11 r 16 37 1 4700 - 0 -1 5
+part 12 pot 16 41 3 500000 - 2 0 4 Rate
+part 13 gnd 16 43 0 0 - 0 -1 5
+part 14 pot 24 34 3 10000 - 0 1 5 Depth
+part 15 vref 24 36 2 0 - 0 -1 5
+part 16 r 46 23 0 4700 - 0 -1 5
+part 17 pot 52 26 3 25000 - 1 2 8 Tone
+part 18 c 52 30 1 4.7e-08 - 0 -1 5
+part 19 gnd 52 32 0 0 - 0 -1 5
+part 20 pot 57 25 3 100000 - 0 3 8 Mix
+part 21 vref 57 27 2 0 - 0 -1 5
+part 22 r 59 21 1 100000 - 0 -1 5
+part 23 r 38 14 0 100000 - 0 -1 5
+part 24 opamp 60 13 4 0 TL072 0 -1 5
+part 25 vref 57 10 0 0 - 0 -1 5
+part 26 r 61 17 0 100000 - 0 -1 5
+part 27 c 68 14 0 1e-06 - 0 -1 5
+part 28 r 72 17 1 100000 - 0 -1 5
+part 29 gnd 72 19 0 0 - 0 -1 5
+part 30 out 79 14 0 0 - 0 -1 5
+wire 6 14 8 14 0
+wire 12 14 12 15 0
+wire 12 14 14 14 0
+wire 14 12 14 9 0
+wire 14 9 20 9 0
+wire 20 9 20 13 0
+wire 20 13 22 14 0
+wire 22 14 30 14 0
+wire 30 14 30 23 0
+wire 30 23 38 23 0
+wire 41 26 41 27 0
+wire 40 27 41 27 0
+wire 18 41 18 43 0
+wire 18 43 16 43 0
+wire 19 32 24 32 0
+wire 36 27 26 34 0
+wire 48 23 57 23 0
+wire 52 23 52 24 0
+wire 54 26 54 24 0
+wire 54 24 52 24 0
+wire 59 25 59 23 0
+wire 59 19 57 14 0
+wire 30 14 36 14 0
+wire 40 14 57 14 0
+wire 57 12 57 10 0
+wire 57 17 59 17 0
+wire 63 17 63 13 0
+wire 63 13 66 14 0
+wire 70 14 75 14 0
+wire 72 14 72 15 0
+wire 75 14 77 14 0
+)"},
+  {"Phaser", "Modulation", "Four stages that turn the wave round, their optocouplers on one light",
+   R"(nbpedal 1
+name Phaser
+color 1
+part 1 in 4 14 0 0 - 0 -1 5
+part 2 c 10 14 0 1e-07 - 0 -1 5
+part 3 r 12 17 1 1e+06 - 0 -1 5
+part 4 vref 12 19 2 0 - 0 -1 5
+part 5 opamp 17 13 0 0 TL072 0 -1 5
+part 6 r 24 14 0 100000 - 0 -1 5
+part 7 opamp 29 13 4 0 TL072 0 -1 5
+part 8 vref 26 10 0 0 - 0 -1 5
+part 9 r 29 17 0 100000 - 0 -1 5
+part 10 r 37 13 0 10000 - 0 -1 5
+part 11 opamp 42 14 0 0 TL072 0 -1 5
+part 12 r 42 9 0 10000 - 0 -1 5
+part 13 c 36 15 0 4.7e-09 - 0 -1 5
+part 14 opto 38 19 0 0 Fast 0 -1 5
+part 15 vref 39 21 2 0 - 0 -1 5
+part 16 r 50 13 0 10000 - 0 -1 5
+part 17 opamp 55 14 0 0 TL072 0 -1 5
+part 18 r 55 9 0 10000 - 0 -1 5
+part 19 c 49 15 0 4.7e-09 - 0 -1 5
+part 20 opto 51 19 0 0 Fast 0 -1 5
+part 21 vref 52 21 2 0 - 0 -1 5
+part 22 r 63 13 0 10000 - 0 -1 5
+part 23 opamp 68 14 0 0 TL072 0 -1 5
+part 24 r 68 9 0 10000 - 0 -1 5
+part 25 c 62 15 0 4.7e-09 - 0 -1 5
+part 26 opto 64 19 0 0 Fast 0 -1 5
+part 27 vref 65 21 2 0 - 0 -1 5
+part 28 r 76 13 0 10000 - 0 -1 5
+part 29 opamp 81 14 0 0 TL072 0 -1 5
+part 30 r 81 9 0 10000 - 0 -1 5
+part 31 c 75 15 0 4.7e-09 - 0 -1 5
+part 32 opto 77 19 0 0 Fast 0 -1 5
+part 33 vref 78 21 2 0 - 0 -1 5
+part 34 pot 52 28 4 100000 - 0 2 3 Feedback
+part 35 vref 48 28 2 0 - 0 -1 5
+part 36 r 38 26 0 150000 - 0 -1 5
+part 37 lfo 17 34 0 0 Triangle 0 -1 5
+part 38 r 17 39 1 4700 - 0 -1 5
+part 39 pot 17 43 3 500000 - 2 0 4 Rate
+part 40 gnd 17 45 0 0 - 0 -1 5
+part 41 pot 25 36 3 10000 - 0 1 7 Depth
+part 42 vref 25 38 2 0 - 0 -1 5
+part 43 r 31 36 0 100000 - 0 -1 5
+part 44 v9 41 31 0 0 - 0 -1 5
+part 45 r 41 33 1 27000 - 0 -1 5
+part 46 pot 41 37 3 47000 - 0 3 5 Color
+part 47 r 41 41 1 27000 - 0 -1 5
+part 48 gnd 41 43 0 0 - 0 -1 5
+part 49 r 37 47 0 100000 - 0 -1 5
+part 50 r 82 5 0 100000 - 0 -1 5
+part 51 r 88 14 0 100000 - 0 -1 5
+part 52 opamp 93 13 4 0 TL072 0 -1 5
+part 53 vref 90 10 0 0 - 0 -1 5
+part 54 r 93 17 0 75000 - 0 -1 5
+part 55 c 100 14 0 1e-06 - 0 -1 5
+part 56 r 104 17 1 100000 - 0 -1 5
+part 57 gnd 104 19 0 0 - 0 -1 5
+part 58 out 111 14 0 0 - 0 -1 5
+wire 6 14 8 14 0
+wire 12 14 12 15 0
+wire 12 14 14 14 0
+wire 14 12 14 9 0
+wire 14 9 20 9 0
+wire 20 9 20 13 0
+wire 20 13 22 14 0
+wire 26 12 26 10 0
+wire 26 14 26 17 0
+wire 26 17 27 17 0
+wire 31 17 32 17 0
+wire 32 17 32 13 0
+wire 32 13 34 14 0
+wire 34 13 34 15 0
+wire 34 13 35 13 0
+wire 39 13 39 9 0
+wire 39 9 40 9 0
+wire 44 9 45 9 0
+wire 45 9 45 14 0
+wire 38 15 39 15 0
+wire 39 15 39 17 0
+wire 36 19 36 23 0
+wire 45 14 47 14 0
+wire 36 23 49 23 0
+wire 47 13 47 15 0
+wire 47 13 48 13 0
+wire 52 13 52 9 0
+wire 52 9 53 9 0
+wire 57 9 58 9 0
+wire 58 9 58 14 0
+wire 51 15 52 15 0
+wire 52 15 52 17 0
+wire 49 19 49 23 0
+wire 58 14 60 14 0
+wire 49 23 62 23 0
+wire 60 13 60 15 0
+wire 60 13 61 13 0
+wire 65 13 65 9 0
+wire 65 9 66 9 0
+wire 70 9 71 9 0
+wire 71 9 71 14 0
+wire 64 15 65 15 0
+wire 65 15 65 17 0
+wire 62 19 62 23 0
+wire 71 14 73 14 0
+wire 62 23 75 23 0
+wire 73 13 73 15 0
+wire 73 13 74 13 0
+wire 78 13 78 9 0
+wire 78 9 79 9 0
+wire 83 9 84 9 0
+wire 84 9 84 14 0
+wire 77 15 78 15 0
+wire 78 15 78 17 0
+wire 75 19 75 23 0
+wire 84 14 86 14 0
+wire 59 14 59 28 0
+wire 59 28 54 28 0
+wire 48 28 50 28 0
+wire 52 26 40 26 0
+wire 36 26 26 17 0
+wire 19 43 19 45 0
+wire 19 45 17 45 0
+wire 20 34 25 34 0
+wire 27 36 29 36 0
+wire 36 23 33 36 0
+wire 43 37 43 47 0
+wire 43 47 39 47 0
+wire 35 47 33 36 0
+wire 32 13 32 5 0
+wire 32 5 80 5 0
+wire 84 5 85 5 0
+wire 85 5 85 17 0
+wire 85 17 90 17 0
+wire 90 12 90 10 0
+wire 90 14 90 17 0
+wire 90 17 91 17 0
+wire 95 17 96 17 0
+wire 96 17 96 13 0
+wire 96 13 98 14 0
+wire 102 14 107 14 0
+wire 104 14 104 15 0
+wire 107 14 109 14 0
+)"},
 };
 
 constexpr int kStarterCount = int(sizeof(kStarters) / sizeof(kStarters[0]));

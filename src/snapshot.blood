@@ -130,11 +130,12 @@ pub fn main() -> u8 {
                 s.pd.made_of.push("Circuit, 21 parts")
             }
             if !mode.starts_with("build") {
-                let ix: u64 = if mode == "boardempty" { 0 } else if mode == "boardecho" { 7 } else if mode == "boardreverb" { 8 } else if mode.starts_with("easy") { if mode.starts_with("easy1") && mode.len() > 5 && mode[5..6] < "a" { std.num.parse_u64(mode[4..6]) ?? 0 } else { std.num.parse_u64(mode[4..5]) ?? 0 } } else if mode.len() == 6 { std.num.parse_u64(mode[5..6]) ?? 2 } else { 2 }
+                let ix: u64 = if mode == "boardempty" { 0 } else if mode == "boardecho" { 7 } else if mode == "boardreverb" { 8 } else if mode == "boardsway" { 9 } else if mode.starts_with("easy") { if mode.starts_with("easy1") && mode.len() > 5 && mode[5..6] < "a" { std.num.parse_u64(mode[4..6]) ?? 0 } else { std.num.parse_u64(mode[4..5]) ?? 0 } } else if mode.len() == 6 { std.num.parse_u64(mode[5..6]) ?? 2 } else { 2 }
                 namblood.pd_start(mut s, ix, false)
             }
             if mode == "board" || mode == "boardecho" { s.pd.part = 10 }
             if mode == "boardreverb" { s.pd.part = 9 }
+            if mode == "boardsway" { for p in s.pd.d.parts { if p.kind == namblood.PK_LFO { s.pd.part = p.id } } }
             // `easyN` Easy pedal N, its first piece picked; `easyNfull` with the row full;
             // `easyNcircuit` the circuit behind it.
             if mode.starts_with("easy") {
@@ -146,6 +147,8 @@ pub fn main() -> u8 {
                 if mode.ends_with("drag") { s.pd.grab = .Some(namblood.PcGrab { kind: 1, id: s.pd.d.pieces[1].id, x: 760.0, y: 240.0, w: 164.0, h: 260.0, dx: -210.0, dy: 26.0, at: .Some(0) }) }
                 if mode.ends_with("new") { s.pd.grab = .Some(namblood.PcGrab { kind: 4, id: 0, x: 29.0, y: 300.0, w: 212.0, h: 42.0, dx: 440.0, dy: 60.0, at: .Some(1) }) }
                 if mode.ends_with("away") { s.pd.grab = .Some(namblood.PcGrab { kind: 1, id: s.pd.d.pieces[0].id, x: 420.0, y: 240.0, w: 164.0, h: 260.0, dx: 60.0, dy: 290.0 }) }
+                // `easyNoff` its first and third pieces switched off.
+                if mode.ends_with("off") || mode.ends_with("offcircuit") { for i in 0..s.pd.d.pieces.len() { if i % 2 == 0 { namblood.pc_switch(mut s, s.pd.d.pieces[i].id) } } }
                 if mode.ends_with("circuit") || mode.ends_with("dist") { namblood.pd_on_easy(mut s, false) }
             }
             if args.get_cloned(3) is .Some(k) {
@@ -169,7 +172,11 @@ pub fn main() -> u8 {
                     }
                     text = "${text}\nspec"
                     for i in 0..60u64 { text = "${text}\t${-20.0 - (i.to_f32() - 14.0) * (i.to_f32() - 14.0) * 0.012 - 22.0 * std.f32.abs(std.f32.sin(i.to_f32() * 0.9))}" }
-                    for i in 0..12u64 { s.pd.live = namblood.pd_live(s.pd.live, text) }
+                    for i in 0..41u64 {
+                        let now = text.clone()
+                        for p in s.pd.d.parts { if p.kind == namblood.PK_LFO { now = "${now}\nsway\t${p.id}\t${std.f32.sin(i.to_f32() * 0.23)}" } }
+                        s.pd.live = namblood.pd_live(s.pd.live, now)
+                    }
                     if k == "rest" { for i in 0..10u64 { s.pd.live = namblood.pd_live(s.pd.live, "level\t0\t0") } }
                 }
                 if k == "note" { namblood.pd_say(mut s.pd, "You already have a pedal called My Very Loud Overdrive. Save again to replace it, or change the name.", true) }
@@ -187,7 +194,7 @@ pub fn main() -> u8 {
                 s.pd.to = namblood.PdAt { x: 38, y: 5 }
                 s.pd.d.wires.truncate(12)
                 namblood.pd_touch(mut s.pd)
-                namblood.pd_examine(mut s)
+                namblood.pd_wait(mut s)
             }
             // A face with every place taken, two of them switches.
             if mode == "boardfull" || mode == "blockfull" {
@@ -251,6 +258,7 @@ pub fn main() -> u8 {
         if !sh.is_open() { return 2u8 }
         defer sh.close()
         if mode == "zoom" { let _ = sh.set_ui_scale(1250) }
+        if s.pd.open { namblood.pd_wait(mut s) }
         let w = ui.Scene.open<namblood.Msg>(64, wide, high)
         let text = w.slab.laid.begin_host(sh)
         let kind = w.step_host_text_with(s, mut sh, text, namblood.draw)

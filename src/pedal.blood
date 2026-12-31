@@ -28,10 +28,12 @@ pub const PK_JFET: u64 = 13
 pub const PK_OPAMP: u64 = 14
 pub const PK_DELAY: u64 = 15
 pub const PK_REVERB: u64 = 16
-pub const PK_COUNT: u64 = 17
+pub const PK_LFO: u64 = 17
+pub const PK_OPTO: u64 = 18
+pub const PK_COUNT: u64 = 19
 
-pub const PD_MAX_PARTS: u64 = 240
-pub const PD_MAX_WIRES: u64 = 600
+pub const PD_MAX_PARTS: u64 = 400
+pub const PD_MAX_WIRES: u64 = 1000
 /// How many knobs and switches fit on a pedal's face.
 pub const PD_FACE: u64 = 24
 /// Knob ids: the picked block's own knobs, then the trimmer picked in the editor.
@@ -91,7 +93,7 @@ pub struct PdAt { pub x: i64 = 0, pub y: i64 = 0 }
 pub struct PdPoint { pub x: i64, pub y: i64, pub ways: u64, pub pin: bool }
 
 pub fn pd_kind_id(kind: u64) -> str {
-    let ids: Vec<str> = ["in", "out", "gnd", "v9", "vref", "r", "c", "l", "pot", "sw", "d", "npn", "pnp", "jfet", "opamp", "delay", "reverb"]
+    let ids: Vec<str> = ["in", "out", "gnd", "v9", "vref", "r", "c", "l", "pot", "sw", "d", "npn", "pnp", "jfet", "opamp", "delay", "reverb", "lfo", "opto"]
     if kind < ids.len() { ids[kind].clone() } else { "r" }
 }
 
@@ -101,7 +103,7 @@ pub fn pd_kind_of(id: str) -> Option<u64> {
 }
 
 pub fn pd_kind_title(kind: u64) -> str {
-    let names: Vec<str> = ["Input", "Output", "Ground", "9 volts", "4.5 volts", "Resistor", "Capacitor", "Coil", "Knob", "Switch", "Diode", "NPN transistor", "PNP transistor", "FET", "Op-amp", "Delay chip", "Reverb unit"]
+    let names: Vec<str> = ["Input", "Output", "Ground", "9 volts", "4.5 volts", "Resistor", "Capacitor", "Coil", "Knob", "Switch", "Diode", "NPN transistor", "PNP transistor", "FET", "Op-amp", "Delay chip", "Reverb unit", "Slow oscillator", "Optocoupler"]
     if kind < names.len() { names[kind].clone() } else { "" }
 }
 
@@ -123,6 +125,8 @@ pub fn pd_kind_about(kind: u64) -> str {
     if kind == PK_OPAMP { return "Makes the difference between + and − many times bigger." }
     if kind == PK_DELAY { return "Plays its input back later. A resistor from Time to ground sets how much: the bigger, the longer and the darker." }
     if kind == PK_REVERB { return "Lets its input ring on, as in a space. A resistor from Decay to ground sets how long: the bigger, the longer." }
+    if kind == PK_LFO { return "Swings up and down by itself, slowly, 3.5 V either way of the middle. A resistor from Rate to ground sets how slowly: the bigger, the slower. Lead it to an optocoupler's light or a delay chip's Time to make either one move." }
+    if kind == PK_OPTO { return "A resistor that a light turns down: the higher the voltage at Light, the fewer ohms, from 2M at 1 V to 1k at 8 V. Its light takes no current." }
     ""
 }
 
@@ -137,6 +141,8 @@ pub fn pd_pins(kind: u64) -> Vec<i64> {
     if kind == PK_PNP { return [-2, 0, 1, 2, 1, -2] }
     if kind == PK_OPAMP { return [-3, 1, -3, -1, 3, 0] }
     if kind == PK_DELAY || kind == PK_REVERB { return [-3, 0, 0, 3, 3, 0] }
+    if kind == PK_LFO { return [0, 3, 3, 0] }
+    if kind == PK_OPTO { return [-2, 0, 1, -2, 1, 2] }
     [-2, 0, 2, 0]
 }
 
@@ -149,6 +155,8 @@ pub fn pd_pin_name(kind: u64, pin: u64) -> str {
         else if kind == PK_OPAMP { ["+ input", "− input", "Output"] }
         else if kind == PK_DELAY { ["Input", "Time", "Output"] }
         else if kind == PK_REVERB { ["Input", "Decay", "Output"] }
+        else if kind == PK_LFO { ["Rate", "Output"] }
+        else if kind == PK_OPTO { ["Light", "One end", "Other end"] }
         else { ["One end", "Other end"] }
     if pin < names.len() { names[pin].clone() } else { "" }
 }
@@ -160,8 +168,10 @@ pub fn pd_models(kind: u64) -> Vec<str> {
     if kind == PK_PNP { return ["2N3906", "2N5087", "AC128"] }
     if kind == PK_JFET { return ["2N5457", "J201"] }
     if kind == PK_OPAMP { return ["TL072", "JRC4558", "LM308"] }
-    if kind == PK_DELAY { return ["PT2399", "MN3205", "MN3207"] }
+    if kind == PK_DELAY { return ["PT2399", "MN3205", "MN3207", "SAD1024"] }
     if kind == PK_REVERB { return ["Spring", "Plate", "Hall"] }
+    if kind == PK_LFO { return ["Sine", "Triangle", "Square"] }
+    if kind == PK_OPTO { return ["Fast", "Slow"] }
     []
 }
 
@@ -186,9 +196,15 @@ pub fn pd_model_about(model: str) -> str {
         "PT2399" => "Echo, 30 ms to 1 s"
         "MN3205" => "Dark, 20 to 205 ms"
         "MN3207" => "Doubling, 3 to 51 ms"
+        "SAD1024" => "Flanging, 0.5 to 25 ms"
         "Spring" => "Splashy, 0.2 to 4 s"
         "Plate" => "Bright, 0.2 to 4 s"
         "Hall" => "Large, 0.3 to 8 s"
+        "Sine" => "Round and even"
+        "Triangle" => "Straight up and down"
+        "Square" => "Jumps between two"
+        "Fast" => "Follows at once"
+        "Slow" => "Lags, as old ones do"
         _ => ""
     }
 }
@@ -229,7 +245,7 @@ pub fn pd_pin_at(p: PdPart, pin: u64) -> PdAt {
 /// What the engine calls a part in its messages.
 pub fn pd_part_name(p: PdPart) -> str {
     if !p.label.is_empty() && (p.kind == PK_POT || p.kind == PK_SW) { return p.label.clone() }
-    let letters: Vec<str> = ["IN", "OUT", "GND", "9V", "4.5V", "R", "C", "L", "P", "S", "D", "Q", "Q", "J", "U", "U", "U"]
+    let letters: Vec<str> = ["IN", "OUT", "GND", "9V", "4.5V", "R", "C", "L", "P", "S", "D", "Q", "Q", "J", "U", "U", "U", "U", "K"]
     if p.kind < PK_R { return letters[p.kind].clone() }
     "${letters[p.kind]}${p.id}"
 }
@@ -307,7 +323,7 @@ pub fn pd_text(d: PdDesign) -> str {
     let out = "nbpedal 1\nname ${if name.is_empty() { "My pedal" } else { name }}\ncolor ${d.color}\n"
     if pd_is_easy(d) {
         out.push("easy")
-        for p in d.pieces { out.push(" ${p.id}:${pc_id(p.kind)}:${p.style}") }
+        for p in d.pieces { out.push(" ${p.id}:${pc_id(p.kind)}:${p.style}${if p.off { ":off" } else { "" }}") }
         out.push("\n")
     }
     for p in d.parts {
@@ -331,7 +347,7 @@ pub fn pd_parse(text: str) -> PdDesign {
             d.easy = true
             for word in line.split(" ") {
                 let f = word.split(":")
-                if f.len() == 3 && pc_of(f[1]) is .Some(kind) { d.pieces.push(PdPiece { id: std.num.parse_u64(f[0]) ?? 0, kind, style: std.num.parse_u64(f[2]) ?? 0 }) }
+                if f.len() >= 3 && pc_of(f[1]) is .Some(kind) { d.pieces.push(PdPiece { id: std.num.parse_u64(f[0]) ?? 0, kind, style: std.num.parse_u64(f[2]) ?? 0, off: f.len() > 3 && f[3] == "off" }) }
             }
         } else if line.starts_with("part ") {
             let f = line.split(" ")
@@ -395,7 +411,7 @@ pub fn pd_value_text(kind: u64, x: f64) -> str {
 /// How late a delay chip is with `ohms` from its Time pin to ground, in milliseconds: the engine's
 /// sums (`delay_seconds`), for a knob that is being turned.
 pub fn pd_delay_ms(model: str, ohms: f64) -> f32 {
-    let (least, most): (f64, f64) = if model == "MN3205" { (20.48, 204.8) } else if model == "MN3207" { (2.56, 51.2) } else { (29.7, 1000.0) }
+    let (least, most): (f64, f64) = if model == "MN3205" { (20.48, 204.8) } else if model == "MN3207" { (2.56, 51.2) } else if model == "SAD1024" { (0.5, 25.0) } else { (29.7, 1000.0) }
     std.num.min<f64>(least * (1.0 + ohms / 2590.0), most).to_f32()
 }
 
@@ -404,6 +420,17 @@ pub fn pd_delay_ms(model: str, ohms: f64) -> f32 {
 pub fn pd_reverb_s(model: str, ohms: f64) -> f32 {
     let (least, most): (f64, f64) = if model == "Hall" { (0.3, 8.0) } else { (0.2, 4.0) }
     std.num.min<f64>(least * (1.0 + ohms / 2590.0), most).to_f32()
+}
+
+/// How many waves an oscillator makes in a second with `ohms` from its Rate pin to ground: the
+/// engine's sums (`lfo_seconds`).
+pub fn pd_lfo_hz(ohms: f64) -> f32 { (1.0 / std.num.min<f64>(0.05 * (1.0 + ohms / 2590.0), 20.0)).to_f32() }
+
+/// "0.35 Hz", "4.2 Hz".
+pub fn pd_slow_text(hz: f32) -> str {
+    if hz >= 0.995 { return "${fixed1(hz)} Hz" }
+    let n = std.f32.round(hz * 100.0).to_u64()
+    if n < 10 { "0.0${n} Hz" } else { "0.${n} Hz" }
 }
 
 pub fn pd_s_text(s: f32) -> str { "${fixed1(s)} s" }
@@ -628,7 +655,8 @@ priv fn pd_body(kind: u64) -> (f32, f32, f32, f32) {
     if kind == PK_SW { return (-1.5, -1.4, 1.5, 1.4) }
     if kind == PK_NPN || kind == PK_PNP || kind == PK_JFET { return (-1.4, -1.6, 1.7, 1.6) }
     if kind == PK_OPAMP { return (-2.2, -2.1, 2.2, 2.1) }
-    if kind == PK_DELAY || kind == PK_REVERB { return (-2.3, -2.0, 2.3, 2.0) }
+    if kind == PK_DELAY || kind == PK_REVERB || kind == PK_LFO { return (-2.3, -2.0, 2.3, 2.0) }
+    if kind == PK_OPTO { return (-1.5, -1.6, 1.7, 1.6) }
     (-1.6, -0.9, 1.6, 0.9)
 }
 
@@ -675,6 +703,8 @@ pub struct PdVolt { pub part: u64, pub pin: u64, pub volts: f32 }
 
 @derive(Eq, Show)
 pub struct PdReport {
+    /// Whether anything is known yet.
+    pub ready: bool = false
     pub playable: bool = false
     /// Percent of one core.
     pub load: f32 = 0.0
@@ -688,7 +718,12 @@ pub struct PdReport {
     pub echoes: Vec<PdEcho> = []
     /// How long each reverb unit rings on, in seconds.
     pub tails: Vec<PdTail> = []
+    /// How fast each oscillator goes, in waves a second.
+    pub sways: Vec<PdSway> = []
 }
+
+@derive(Copy, Eq, Show)
+pub struct PdSway { pub part: u64, pub hz: f32 }
 
 @derive(Copy, Eq, Show)
 pub struct PdEcho { pub part: u64, pub ms: f32 }
@@ -697,7 +732,7 @@ pub struct PdEcho { pub part: u64, pub ms: f32 }
 pub struct PdTail { pub part: u64, pub s: f32 }
 
 pub fn pd_report(text: str) -> PdReport {
-    let r = PdReport {}
+    let r = PdReport { ready: true }
     for line in text.lines() {
         let f = line.split("\t")
         if f.len() < 2 { continue }
@@ -711,6 +746,7 @@ pub fn pd_report(text: str) -> PdReport {
             "out" => { r.wave_out = numbers(f) }
             "echo" => { if f.len() > 2 { r.echoes.push(PdEcho { part: std.num.parse_u64(f[1]) ?? 0, ms: (std.num.parse_f64(f[2]) ?? 0.0).to_f32() }) } }
             "tail" => { if f.len() > 2 { r.tails.push(PdTail { part: std.num.parse_u64(f[1]) ?? 0, s: (std.num.parse_f64(f[2]) ?? 0.0).to_f32() }) } }
+            "sway" => { if f.len() > 2 { r.sways.push(PdSway { part: std.num.parse_u64(f[1]) ?? 0, hz: (std.num.parse_f64(f[2]) ?? 0.0).to_f32() }) } }
             "volt" => { if f.len() > 3 { r.volts.push(PdVolt { part: std.num.parse_u64(f[1]) ?? 0, pin: std.num.parse_u64(f[2]) ?? 0, volts: (std.num.parse_f64(f[3]) ?? 0.0).to_f32() }) } }
             _ => {}
         }
@@ -744,7 +780,14 @@ pub struct PdLive {
     pub volts: f32 = 0.0
     /// Moves on while something plays.
     pub phase: f32 = 0.0
+    /// Its oscillators, which never stop while the audio runs.
+    pub trails: Vec<PdTrail> = []
 }
+
+/// Where an oscillator has been, -1..1, the latest last: one look after another.
+@derive(Eq, Show)
+pub struct PdTrail { pub part: u64 = 0, pub at: Vec<f32> = [] }
+pub const PD_TRAIL: u64 = 41
 
 /// 0 at a whisper (-50 dB under a volt), 1 at a volt.
 priv fn pd_glow(volts: f32) -> f32 {
@@ -765,6 +808,13 @@ pub fn pd_live(was: PdLive, text: str) -> PdLive {
             "in" => { l.wave_in = list }
             "out" => { l.wave_out = list }
             "spec" => { spec = list }
+            "sway" => if list.len() == 2 {
+                let t = PdTrail { part: std.num.parse_u64(f[1]) ?? 0 }
+                for old in was.trails { if old.part == t.part { t.at = old.at.clone() } }
+                t.at.push(list[1])
+                if t.at.len() > PD_TRAIL { t.at.remove(0) ?? 0.0 }
+                l.trails.push(t)
+            }
             _ => {}
         }
     }
@@ -798,7 +848,7 @@ pub fn pd_loud(l: PdLive, glow: f32) -> f32 {
 /// Reads what the pedal on the board is doing.
 pub fn pd_watch(mut s: App) needs { Namb } {
     if !s.pd.open || !(s.running || s.linked) {
-        if s.pd.live.phase != 0.0 { s.pd.live = PdLive {} }
+        if s.pd.live.phase != 0.0 || !s.pd.live.trails.is_empty() { s.pd.live = PdLive {} }
         return
     }
     // Asked again now and then: a preset loaded in the DAW makes new blocks.
@@ -850,7 +900,8 @@ pub struct PedalEditor {
     /// A knob was turned since `report`; a look at it is on its way; how long one takes, about.
     pub stale: bool = false
     pub looking: bool = false
-    pub look_ms: i64 = 0
+    /// The engine is trying the drawing out.
+    pub waiting: bool = false
     /// What it is doing right now, and how many times that was read.
     pub live: PdLive = PdLive {}
     pub looks: u64 = 0
@@ -1384,6 +1435,25 @@ priv fn paint_symbol(mut g: ui.canvas.Ctx, p: Pen, kind: u64, up: bool) {
             let up = 1.3 - i.to_f32() * 0.33
             pen_line(mut g, p, [x, 0.0 - up, x, up])
         }
+    } else if kind == PK_LFO {
+        pen_line(mut g, p, [2.2, 0.0, 3.0, 0.0])
+        pen_line(mut g, p, [0.0, 2.0, 0.0, 3.0])
+        pen_line(mut g, p, [-2.2, -2.0, 2.2, -2.0, 2.2, 2.0, -2.2, 2.0, -2.2, -2.0])
+        let wave: Vec<f32> = []
+        for i in 0..13 {
+            wave.push(i.to_f32() * 0.27 - 1.62)
+            wave.push(std.f32.sin(i.to_f32() / 12.0 * 6.2831853) * -1.1)
+        }
+        pen_line(mut g, p, wave)
+    } else if kind == PK_OPTO {
+        // A light, shining on a resistor.
+        pen_circle(mut g, p, 0.2, 0.0, 1.5)
+        pen_line(mut g, p, [-2.0, 0.0, -1.0, 0.0])
+        pen_tri(mut g, p, -1.0, -0.4, -1.0, 0.4, -0.45, 0.0)
+        pen_line(mut g, p, [-0.45, -0.4, -0.45, 0.4])
+        pen_line(mut g, p, [-0.2, -0.45, 0.3, -0.45])
+        pen_line(mut g, p, [-0.2, 0.45, 0.3, 0.45])
+        pen_line(mut g, p, [1.0, -2.0, 1.0, -1.0, 0.65, -0.8, 1.35, -0.45, 0.65, -0.1, 1.35, 0.25, 0.65, 0.6, 1.0, 1.0, 1.0, 2.0])
     } else if kind == PK_GND {
         pen_line(mut g, p, [0.0, 0.0, 0.0, 0.6])
         pen_line(mut g, p, [-0.8, 0.6, 0.8, 0.6])
@@ -1501,6 +1571,8 @@ pub fn draw_pedal_window(s: App, mut v: ui.View<Msg>) {
                 pd_foot(s, mut v)
             }
         }
+        // What still shows of the top bar moves the window as ever.
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: PD_TOP } }) { mut v => window_grip(mut v) }
         // In front of everything, under the pointer.
         if e.simple && !e.chooser && e.grab is .Some(g) { pc_ghost(s, mut v, g) }
     }
@@ -1519,6 +1591,8 @@ priv fn pd_keys(s: App, mut v: ui.View<Msg>) {
         if e.piece != 0 {
             v.key(.Backspace, ui.Mods {}, Msg.PcRemove)
             v.key(.Delete, ui.Mods {}, Msg.PcRemove)
+            // As B does to a block of the chain.
+            v.key(.Char { ch: 98u32 }, ui.Mods {}, Msg.PcSwitch { id: e.piece })
             v.key(.Left, ui.Mods {}, Msg.PcMove { right: false })
             v.key(.Right, ui.Mods {}, Msg.PcMove { right: true })
         }
@@ -1544,6 +1618,7 @@ priv fn pd_keys(s: App, mut v: ui.View<Msg>) {
 priv fn pd_head(s: App, mut v: ui.View<Msg>) {
     let e = s.pd
     v.row("head", ui.Box { align: .Center, gap: 12.0, h: .Fixed { pt: PD_HEAD }, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        window_grip(mut v)
         pedal_tile(mut v, "tile", e.d.color, 2, 28.0)
         let bare = v.style(ui.Style {
             bg: .Some(ui.Color.clear())
@@ -1602,7 +1677,7 @@ pub fn pd_icon(mut v: ui.View<Msg>, key: str, icon: str, label: str, on: bool, m
 priv fn pd_palette(s: App, mut v: ui.View<Msg>) {
     let e = s.pd
     v.scroll("parts", ui.Box { w: .Fixed { pt: PD_LEFT }, h: .Fill, gap: 6.0, pad: ui.Insets.all(10.0) }) { mut v =>
-        let groups: Vec<u64> = [PK_IN, PK_OUT, PK_GND, PK_V9, PK_VREF, PK_COUNT, PK_R, PK_C, PK_POT, PK_SW, PK_L, PK_COUNT, PK_D, PK_OPAMP, PK_NPN, PK_PNP, PK_JFET, PK_DELAY, PK_REVERB, PK_COUNT]
+        let groups: Vec<u64> = [PK_IN, PK_OUT, PK_GND, PK_V9, PK_VREF, PK_COUNT, PK_R, PK_C, PK_POT, PK_SW, PK_L, PK_COUNT, PK_D, PK_OPAMP, PK_NPN, PK_PNP, PK_JFET, PK_DELAY, PK_REVERB, PK_LFO, PK_OPTO, PK_COUNT]
         let titles: Vec<str> = ["Board", "Parts", "Active"]
         let at: u64 = 0
         for g in 0..3 {
@@ -1638,12 +1713,12 @@ priv fn pd_part_tile(mut v: ui.View<Msg>, kind: u64, held: bool) {
         v.describe_click_label("Add: ${pd_kind_title(kind)}")
         let ink = if held { c_text() } else { c_soft() }
         v.canvas_static("sym", ui.Size { w: 50.0, h: 30.0 }) { mut g =>
-            let small = kind == PK_NPN || kind == PK_PNP || kind == PK_JFET || kind == PK_OPAMP
+            let small = kind == PK_NPN || kind == PK_PNP || kind == PK_JFET || kind == PK_OPAMP || kind == PK_OPTO
             // Hung by its middle, not by its pin.
-            let dy: f32 = if kind == PK_GND { -5.0 } else if kind == PK_V9 || kind == PK_VREF { 4.0 } else if kind == PK_POT { -5.0 } else if kind == PK_DELAY || kind == PK_REVERB { -2.0 } else { 0.0 }
-            paint_symbol(mut g, Pen { x: 25.0, y: 15.0 + dy, rot: 0, cell: if kind == PK_DELAY || kind == PK_REVERB { 5.6 } else if small { 7.0 } else { 9.0 }, ink, w: 1.4 }, kind, true)
+            let dy: f32 = if kind == PK_GND { -5.0 } else if kind == PK_V9 || kind == PK_VREF { 4.0 } else if kind == PK_POT { -5.0 } else if kind == PK_DELAY || kind == PK_REVERB || kind == PK_LFO { -2.0 } else { 0.0 }
+            paint_symbol(mut g, Pen { x: 25.0, y: 15.0 + dy, rot: 0, cell: if kind == PK_DELAY || kind == PK_REVERB || kind == PK_LFO { 5.6 } else if small { 7.0 } else { 9.0 }, ink, w: 1.4 }, kind, true)
         }
-        let short: Vec<str> = ["Input", "Output", "Ground", "9 V", "4.5 V", "Resistor", "Capacitor", "Coil", "Knob", "Switch", "Diode", "NPN", "PNP", "FET", "Op-amp", "Delay", "Reverb"]
+        let short: Vec<str> = ["Input", "Output", "Ground", "9 V", "4.5 V", "Resistor", "Capacitor", "Coil", "Knob", "Switch", "Diode", "NPN", "PNP", "FET", "Op-amp", "Delay", "Reverb", "Oscillator", "Opto"]
         txt(mut v, "t", short[kind].clone(), 9.5, ui.FACE_MEDIUM, if held { c_text() } else { c_muted() })
     }
 }
@@ -1810,9 +1885,9 @@ priv fn pd_labels(e: PedalEditor, mut v: ui.View<Msg>, view: PdView, w: f32, h: 
         let label = pd_label(p)
         if label.is_empty() { continue }
         // Beside the part, on the side its symbol leaves free.
-        let (lx, ly): (f32, f32) = if p.kind == PK_NPN || p.kind == PK_PNP || p.kind == PK_JFET { (2.0, 0.0) }
+        let (lx, ly): (f32, f32) = if p.kind == PK_NPN || p.kind == PK_PNP || p.kind == PK_JFET || p.kind == PK_OPTO { (2.0, 0.0) }
             else if p.kind == PK_OPAMP { (1.7, 2.15) }
-            else if p.kind == PK_DELAY || p.kind == PK_REVERB { (0.0, -2.45) }
+            else if p.kind == PK_DELAY || p.kind == PK_REVERB || p.kind == PK_LFO { (0.0, -2.45) }
             else if p.kind == PK_SW { (0.0, -1.75) }
             else if p.kind == PK_V9 || p.kind == PK_VREF { (0.0, -1.3) }
             else if p.kind == PK_IN || p.kind == PK_OUT { (0.0, -1.35) }
@@ -1925,6 +2000,8 @@ priv fn pd_strip(s: App, mut v: ui.View<Msg>, w: f32) {
                     let words = v.style(text_style(12.0, ui.FACE_REGULAR, c_soft()))
                     v.text_box("t", says, .Fill, .Hug, words)
                 }
+            } else if !r.ready {
+                txt(mut v, "t", "Trying it out…", 12.0, ui.FACE_REGULAR, c_muted())
             } else if r.notes.is_empty() {
                 v.row("ok", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                     let dot = v.style(ui.Style { bg: .Some(c_ok()), corners: .Capsule })
@@ -2014,7 +2091,7 @@ priv fn pd_eased(mut v: ui.View<Msg>, curve: Vec<f32>) -> Vec<f32> {
     let out: Vec<f32> = []
     // Silence is far below the picture: come from its lower edge rather than from there.
     let floor = pd_top(curve) - 60.0
-    for i in 0..curve.len() { out.push(v.spring("c${i}", std.num.max<f32>(curve[i], if floor > -160.0 { floor } else { -160.0 }), motion.SETTLE)) }
+    for i in 0..curve.len() { out.push(v.spring("c${i}", std.num.max<f32>(curve[i], if floor > -160.0 { floor } else { -160.0 }), motion.SWIFT)) }
     out
 }
 
@@ -2196,6 +2273,14 @@ priv fn pd_part_side(s: App, mut v: ui.View<Msg>, p: PdPart) {
             txt(mut v, "s", pd_s_text(x.s), 13.0, ui.FACE_TABULAR_MONO, c_text())
         }
     }
+    for x in e.report.sways {
+        if x.part != p.id { continue }
+        v.row("sway", ui.Box { align: .Center }) { mut v =>
+            eyebrow(mut v, "h", "It goes at", c_muted())
+            v.space()
+            txt(mut v, "hz", pd_slow_text(x.hz), 13.0, ui.FACE_TABULAR_MONO, c_text())
+        }
+    }
     if p.kind == PK_POT {
         v.col("taper", ui.Box { gap: 6.0 }) { mut v =>
             eyebrow(mut v, "h", "How it turns", c_muted())
@@ -2321,6 +2406,7 @@ priv fn pd_chooser(s: App, mut v: ui.View<Msg>) {
     v.describe_dialog()
     v.key(.Escape, ui.Mods {}, Msg.PdEscape)
     v.row("head", ui.Box { align: .Center, h: .Fixed { pt: 60.0 }, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+        window_grip(mut v)
         v.col("t", ui.Box { gap: 2.0, w: .Hug }) { mut v =>
             txt(mut v, "t", if e.open { "Open another pedal" } else { "Build a pedal" }, 17.0, ui.FACE_SEMIBOLD, c_text())
             if !e.note.is_empty() { txt(mut v, "s", shorten(e.note, 70), 12.0, ui.FACE_REGULAR, if e.note_bad { c_warn() } else { c_soft() }) }
@@ -2400,12 +2486,32 @@ pub fn pd_block(s: App) -> Option<u64> {
     .None
 }
 
-/// Has the engine try the drawing out.
+/// Has the engine try the drawing out, meanwhile: `pd_look` hears how that went.
 pub fn pd_examine(mut s: App) needs { Namb } {
+    Namb.pedal_look(std.bytes.of_str(pd_text(s.pd.d)), 1i32)
+    s.pd.stale = false
+    s.pd.waiting = true
+}
+
+/// Takes what the engine found, if it is done, and has it try out what changed since.
+pub fn pd_look(mut s: App) needs { Namb } {
+    let text = pedal_looked_text()
+    if !text.is_empty() {
+        s.pd.report = pd_report(text)
+        s.pd.waiting = false
+    }
+    if s.pd.stale && !s.pd.waiting {
+        Namb.pedal_look(std.bytes.of_str(pd_text(s.pd.d)), 0i32)
+        s.pd.stale = false
+        s.pd.waiting = true
+    }
+}
+
+/// Tries the drawing out and waits for it, for what can't go on without knowing.
+pub fn pd_wait(mut s: App) needs { Namb } {
     s.pd.report = pd_report(pedal_report_text(pd_text(s.pd.d)))
     s.pd.stale = false
-    // About what that took: what is hard to play is slow to try, and echoes and tails are waited for.
-    s.pd.look_ms = (s.pd.report.load * 2.5).to_i64() + 20 * (s.pd.report.echoes.len() + s.pd.report.tails.len()).to_i64()
+    s.pd.waiting = false
 }
 
 /// Plays the drawing as it is now.
@@ -2628,6 +2734,7 @@ pub fn pd_made_of(text: str) -> str {
     for p in d.pieces {
         if !out.is_empty() { out.push(", ") }
         out.push(pc_title(p.kind))
+        if p.off { out.push(" (off)") }
     }
     out
 }
@@ -2638,7 +2745,12 @@ pub fn pd_grouped(list: Vec<PdEntry>) -> Vec<PdGroup> {
     for i in 0..list.len() {
         let at: Option<u64> = .None
         for g in 0..out.len() { if out[g].title == list[i].group { at = .Some(g) } }
-        if at is .Some(g) { out[g].picks.push(i) } else { out.push(PdGroup { title: list[i].group.clone(), picks: [i] }) }
+        if at is .Some(g) { out[g].picks.push(i) } else {
+            // What sways comes before the echoes, as it mostly does on a board.
+            let before = out.len()
+            if list[i].group == "Modulation" { for g in 0..out.len() { if before == out.len() && (out[g].title == "Delay" || out[g].title == "Reverb") { before = g } } }
+            out.insert(before, PdGroup { title: list[i].group.clone(), picks: [i] }) ?? ()
+        }
     }
     out
 }
@@ -2785,7 +2897,9 @@ pub fn pd_done(mut s: App) needs { Namb } {
     pd_let_go(mut s.pd)
     if !pd_push(mut s) { return }
     let name = pd_parse(pd_text(s.pd.d)).name
-    let bad = !s.pd.report.playable
+    // Pieces always play; of a circuit it has to be known.
+    if !s.pd.simple && (s.pd.waiting || s.pd.stale) { pd_wait(mut s) }
+    let bad = !s.pd.simple && !s.pd.report.playable
     pd_riff_stop(mut s)
     Namb.pedal_watch(-1i32)
     s.pd = PedalEditor {}

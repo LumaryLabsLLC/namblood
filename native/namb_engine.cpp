@@ -14,6 +14,7 @@
 
 #include "namb.h"
 
+#include <condition_variable>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -26,6 +27,7 @@
 #include <sstream>
 #include <memory>
 #include <string>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -497,6 +499,16 @@ public:
     circuit_.process(input[0], output[0], n);
   }
 
+  void sway_with(const PedalDsp& left) { circuit_.sway_with(left.circuit_); }
+  void show(namb_scope::Scope& scope) const
+  {
+    int n = 0;
+    for (const auto& c : circuit_.chips())
+      if (c.lfo())
+        scope.sway(n++, c.part, c.sway());
+    scope.sways(n);
+  }
+
 private:
   void follow()
   {
@@ -906,6 +918,8 @@ struct Engine
     const bool two = op.dl->NumOutputChannels() >= 2;
 
     const bool watched = b.uid == scope.uid.load(std::memory_order_relaxed);
+    if (watched && b.kind == Block::Pedal)
+      static_cast<const PedalDsp*>(op.dl)->show(scope);
 
     if (!lane_st[op.a])
     {
@@ -946,6 +960,8 @@ struct Engine
       std::copy(L, L + n, R);
       return;
     }
+    if (b.kind == Block::Pedal) // a tremolo or a chorus moves both sides at once
+      static_cast<PedalDsp*>(op.dr)->sway_with(*static_cast<const PedalDsp*>(op.dl));
     model_pass(b, op.dr, R, b.delay_r, b.delay_pos_r, n);
     double* wet = op.dr->NumOutputChannels() >= 2 ? buf_r.data() : buf_l.data();
     if (voiced)
@@ -2299,8 +2315,11 @@ int32_t namb_init(void)
   return 0;
 }
 
+static void look_no_more();
+
 void namb_shutdown(void)
 {
+  look_no_more();
   if (g == nullptr)
     return;
   save_drums_if_dirty();
@@ -2463,7 +2482,7 @@ int32_t namb_pedal_set(int32_t index, const uint8_t* text, size_t len)
   }
 }
 
-uint64_t namb_pedal_examine(const uint8_t* text, size_t len, uint8_t* buf, size_t cap)
+static std::string examined(const std::string& text)
 {
   std::string s;
   char num[32];
@@ -2473,7 +2492,7 @@ uint64_t namb_pedal_examine(const uint8_t* text, size_t len, uint8_t* buf, size_
   };
   try
   {
-    const namb_circuit::Design d = namb_circuit::parse(to_string(text, len));
+    const namb_circuit::Design d = namb_circuit::parse(text);
     const namb_circuit::Report r = namb_circuit::examine(d, kRate);
     s += std::string("playable\t") + (r.playable ? "1" : "0") + "\nload";
     put(r.load);
@@ -2497,6 +2516,12 @@ uint64_t namb_pedal_examine(const uint8_t* text, size_t len, uint8_t* buf, size_
       put(e.ms);
       s += "\n";
     }
+    for (const auto& w : r.sways)
+    {
+      s += "sway\t" + std::to_string(w.part);
+      put(w.hz);
+      s += "\n";
+    }
     for (const auto& t : r.tails)
     {
       s += "tail\t" + std::to_string(t.part);
@@ -2516,7 +2541,93 @@ uint64_t namb_pedal_examine(const uint8_t* text, size_t len, uint8_t* buf, size_
   {
     s = std::string("playable\t0\nerror\t0\t") + ex.what() + "\n";
   }
-  return copy_out(s, buf, cap);
+  return s;
+}
+
+uint64_t namb_pedal_examine(const uint8_t* text, size_t len, uint8_t* buf, size_t cap) { return copy_out(examined(to_string(text, len)), buf, cap); }
+
+namespace
+{
+// Tries pedals out one at a time, so the window never waits for it.
+struct Looker
+{
+  std::mutex m;
+  std::condition_variable cv;
+  std::string want, done;
+  bool wants = false, busy = false, ready = false, started = false;
+  uint64_t round = 0;
+
+  void run()
+  {
+    std::unique_lock<std::mutex> lock(m);
+    for (;;)
+    {
+      cv.wait(lock, [&] { return wants; });
+      const std::string text = std::move(want);
+      const uint64_t mine = round;
+      wants = false;
+      busy = true;
+      lock.unlock();
+      std::string s = examined(text);
+      lock.lock();
+      busy = false;
+      if (mine == round)
+      {
+        done = std::move(s);
+        ready = true;
+      }
+      cv.notify_all();
+    }
+  }
+
+  // Never taken apart: its thread waits in it until the program ends.
+  static Looker& one()
+  {
+    static Looker* const l = new Looker();
+    return *l;
+  }
+};
+} // namespace
+
+// The program is ending: a try under way still uses what is about to go.
+static void look_no_more()
+{
+  Looker& l = Looker::one();
+  std::unique_lock<std::mutex> lock(l.m);
+  l.wants = false;
+  l.cv.wait(lock, [&] { return !l.busy; });
+}
+
+void namb_pedal_look(const uint8_t* text, size_t len, int32_t fresh)
+{
+  Looker& l = Looker::one();
+  const std::lock_guard<std::mutex> lock(l.m);
+  l.want = to_string(text, len);
+  l.wants = true;
+  if (fresh != 0)
+  {
+    ++l.round;
+    l.ready = false;
+  }
+  if (!l.started)
+  {
+    l.started = true;
+    // However the program ends, a try under way is over before what it reads is taken apart.
+    (void)namb_circuit::kinds();
+    std::atexit(look_no_more);
+    std::thread([&l] { l.run(); }).detach();
+  }
+  l.cv.notify_all();
+}
+
+uint64_t namb_pedal_looked(uint8_t* buf, size_t cap)
+{
+  Looker& l = Looker::one();
+  const std::lock_guard<std::mutex> lock(l.m);
+  if (!l.ready)
+    return 0;
+  l.ready = false;
+  return copy_out(l.done, buf, cap);
 }
 
 uint64_t namb_pedal_read(const uint8_t* path, size_t len, uint8_t* buf, size_t cap)
@@ -3114,8 +3225,8 @@ extern "C" void objc_msgSend(void);
 extern "C" {
 
 // The top bar moves the window, as a title bar does: the app draws over the real one. Phase 0
-// starts a drag at the mouse, 1 follows it, 2 ends it; 3 zooms the window (a double-click).
-// Main thread only. Screen positions, so the window moving under the mouse does not matter.
+// starts a drag at the mouse, 1 follows it, 2 ends it. Twice in a row without moving is a
+// double-click, which zooms the window. Main thread only. Screen positions, so the window moving under the mouse does not matter.
 int32_t namb_window_drag(int32_t phase)
 {
   struct Point { double x, y; };
@@ -3126,7 +3237,7 @@ int32_t namb_window_drag(int32_t phase)
   using MsgU = unsigned long (*)(void*, void*);
   using MsgAt = void* (*)(void*, void*, unsigned long);
   static Point start_mouse{}, start_origin{};
-  static bool dragging = false;
+  static bool dragging = false, moved = false;
   void* app = reinterpret_cast<Msg0>(objc_msgSend)(objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
   if (!app)
     return 0;
@@ -3139,11 +3250,6 @@ int32_t namb_window_drag(int32_t phase)
   }
   if (!w)
     return 0;
-  if (phase == 3)
-  {
-    reinterpret_cast<MsgObj>(objc_msgSend)(w, sel_registerName("performZoom:"), nullptr);
-    return 1;
-  }
   // +[NSEvent mouseLocation] is in screen points, y up; so is a window's frame origin.
   const Point mouse = reinterpret_cast<MsgPt>(objc_msgSend)(objc_getClass("NSEvent"), sel_registerName("mouseLocation"));
   if (phase == 0)
@@ -3155,14 +3261,53 @@ int32_t namb_window_drag(int32_t phase)
     start_mouse = mouse;
     start_origin = {f.x, f.y};
     dragging = true;
+    moved = false;
     return 1;
   }
   if (!dragging)
     return 0;
-  reinterpret_cast<MsgSetPt>(objc_msgSend)(w, sel_registerName("setFrameOrigin:"),
-                                          Point{start_origin.x + mouse.x - start_mouse.x, start_origin.y + mouse.y - start_mouse.y});
-  if (phase == 2)
-    dragging = false;
+  // A hand wobbles as it clicks: the window stays put until this is clearly a drag, and starts
+  // from there without a jump.
+  const auto near = [&](const Point& p) { return std::abs(mouse.x - p.x) + std::abs(mouse.y - p.y) < 5.0; };
+  if (!moved && !near(start_mouse))
+  {
+    moved = true;
+    start_mouse = mouse;
+  }
+  if (moved)
+    reinterpret_cast<MsgSetPt>(objc_msgSend)(w, sel_registerName("setFrameOrigin:"),
+                                            Point{start_origin.x + mouse.x - start_mouse.x, start_origin.y + mouse.y - start_mouse.y});
+  if (phase != 2)
+    return 1;
+  dragging = false;
+  // Let go where it was pressed, that was a click, and two of them do what a title bar's do.
+  using MsgD = double (*)(void*, void*);
+  using MsgStr = void* (*)(void*, void*, const char*);
+  using MsgFor = void* (*)(void*, void*, void*);
+  static Point last_mouse{};
+  static double last_click = -1e9;
+  if (moved)
+  {
+    last_click = -1e9;
+    return 1;
+  }
+  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  const double most = reinterpret_cast<MsgD>(objc_msgSend)(objc_getClass("NSEvent"), sel_registerName("doubleClickInterval"));
+  const bool twice = now - last_click < most && near(last_mouse);
+  last_click = twice ? -1e9 : now;
+  last_mouse = mouse;
+  if (!twice)
+    return 1;
+  // What the player chose in System Settings, Desktop & Dock; unset, it is zoom.
+  std::string action;
+  const auto text = [](const char* t) { return reinterpret_cast<MsgStr>(objc_msgSend)(objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), t); };
+  void* prefs = reinterpret_cast<Msg0>(objc_msgSend)(objc_getClass("NSUserDefaults"), sel_registerName("standardUserDefaults"));
+  if (void* chosen = prefs ? reinterpret_cast<MsgFor>(objc_msgSend)(prefs, sel_registerName("stringForKey:"), text("AppleActionOnDoubleClick")) : nullptr)
+    if (void* utf8 = reinterpret_cast<Msg0>(objc_msgSend)(chosen, sel_registerName("UTF8String")))
+      action = static_cast<const char*>(utf8);
+  if (action == "None")
+    return 1;
+  reinterpret_cast<MsgObj>(objc_msgSend)(w, sel_registerName(action == "Minimize" ? "performMiniaturize:" : "performZoom:"), nullptr);
   return 1;
 }
 

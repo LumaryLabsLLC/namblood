@@ -54,6 +54,8 @@ pub extern service Namb {
     fn pedal_text(index: i32, mut buf: [u8]) -> u64 = "namb_pedal_text"
     fn pedal_set(index: i32, text: [u8]) -> i32 = "namb_pedal_set"
     fn pedal_examine(text: [u8], mut buf: [u8]) -> u64 = "namb_pedal_examine"
+    fn pedal_look(text: [u8], fresh: i32) = "namb_pedal_look"
+    fn pedal_looked(mut buf: [u8]) -> u64 = "namb_pedal_looked"
     fn pedal_files(mut buf: [u8]) -> u64 = "namb_pedal_files"
     fn pedal_read(path: [u8], mut buf: [u8]) -> u64 = "namb_pedal_read"
     fn pedal_save(text: [u8]) -> i32 = "namb_pedal_save"
@@ -241,6 +243,8 @@ pub fn pedal_files_text() -> str needs { Namb } { read_long_text { mut b => Namb
 pub fn pedal_file_text(path: str) -> str needs { Namb } { read_long_text { mut b => Namb.pedal_read(std.bytes.of_str(path), mut b) } }
 /// The open pedal as it plays (`namb_pedal_live`).
 pub fn pedal_live_text() -> str needs { Namb } { read_text { mut b => Namb.pedal_live(mut b) } }
+/// What `pedal_look` found, once; empty until then.
+pub fn pedal_looked_text() -> str needs { Namb } { read_long_text { mut b => Namb.pedal_looked(mut b) } }
 pub fn pedal_report_text(text: str) -> str needs { Namb } { read_long_text { mut b => Namb.pedal_examine(std.bytes.of_str(text), mut b) } }
 
 /// Paths from the native file picker (Linux), one per line: `.None` when cancelled or when

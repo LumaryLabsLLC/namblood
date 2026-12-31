@@ -120,6 +120,7 @@ pub fn has_drawn_icon(name: str) -> bool {
         "xmark" => true
         "checkmark" => true
         "plus" => true
+        "power" => true
         "minus" => true
         "chevron.up" => true
         "chevron.down" => true
@@ -197,6 +198,10 @@ pub fn paint_icon(mut g: ui.canvas.Ctx, name: str, ink: ui.Color, d: f32, stroke
             iline(mut g, d, st, [18.0, 6.0, 6.0, 18.0])
         }
         "checkmark" => { iline(mut g, d, st, [4.5, 12.5, 9.5, 17.5, 19.5, 6.5]) }
+        "power" => {
+            iline(mut g, d, st, [12.0, 2.8, 12.0, 11.0])
+            iarc(mut g, d, st, 12.0, 12.8, 7.6, -0.95, pi + 0.95)
+        }
         "plus" => {
             iline(mut g, d, st, [12.0, 5.0, 12.0, 19.0])
             iline(mut g, d, st, [5.0, 12.0, 19.0, 12.0])

@@ -38,10 +38,38 @@ public:
     count_.store(at, std::memory_order_release);
   }
 
+  // Audio thread: where the oscillator that is part `part` is, -1..1; the `n`th of the pedal.
+  void sway(int n, int part, double at)
+  {
+    if (n < kSways)
+    {
+      part_[size_t(n)].store(part, std::memory_order_relaxed);
+      sway_[size_t(n)].store(float(at), std::memory_order_relaxed);
+    }
+  }
+  void sways(int n) { sways_.store(std::min(n, kSways), std::memory_order_relaxed); }
+
   // One other thread. `volts` are a full-scale sample's. Lines of tab-separated numbers: level, the
   // loudest volts in and out; in and out, two periods of the note; spec, the output's loudness in
-  // each band in dB. Only "level 0 0" when nothing plays.
+  // each band in dB. Only "level 0 0" when nothing plays. And always, while the engine runs, a line
+  // for each oscillator: sway, its part and where it is.
   std::string read(double rate, double volts)
+  {
+    std::string text = look(rate, volts);
+    if (uid.load(std::memory_order_relaxed) != 0 && still_ <= 5)
+      for (int i = 0; i < sways_.load(std::memory_order_relaxed); ++i)
+      {
+        text += "sway\t" + std::to_string(part_[size_t(i)].load(std::memory_order_relaxed));
+        add(text, sway_[size_t(i)].load(std::memory_order_relaxed), 3);
+        text += "\n";
+      }
+    return text;
+  }
+
+private:
+  static constexpr int kSways = 8;
+
+  std::string look(double rate, double volts)
   {
     const uint64_t now = count_.load(std::memory_order_acquire);
     // A large buffer may leave a turn or two without anything new.
@@ -116,7 +144,6 @@ public:
     return text;
   }
 
-private:
   static void add(std::string& text, double v, int places)
   {
     char buf[32];
@@ -206,6 +233,9 @@ private:
 
   std::array<std::atomic<float>, kRing> in_{}, out_{};
   std::atomic<uint64_t> count_{0};
+  std::array<std::atomic<float>, kSways> sway_{};
+  std::array<std::atomic<int>, kSways> part_{};
+  std::atomic<int> sways_{0};
   // The reader's own.
   uint64_t last_ = 0;
   int still_ = 0;

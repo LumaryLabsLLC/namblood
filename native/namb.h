@@ -188,14 +188,19 @@ int32_t namb_pedal_set(int32_t index, const uint8_t* text, size_t len); // rewir
 // Listens in on block `index` as it plays (-1: on none), and what there is to see of it now, as
 // tab-separated lines: level VOLTS_IN VOLTS_OUT, both 0 in silence and then nothing else; in and
 // out, two periods of the note, 120 points in volts; spec, the output's 60 bands in dB (over 1 V)
-// from 30 Hz to 15 kHz.
+// from 30 Hz to 15 kHz. In silence too: sway PART AT, where each of its oscillators is, -1..1.
 void namb_pedal_watch(int32_t index);
 uint64_t namb_pedal_live(uint8_t* buf, size_t cap);
 // Tries a pedal out, offline. Tab-separated lines: playable 0|1; load PERCENT; error|note PART TEXT
 // (PART 0 when it is about no single part); curve, 60 levels in dB from 30 Hz to 15 kHz; in and
 // out, two periods of a 220 Hz note in volts; echo PART MS, how late a delay chip is; tail PART
-// SECONDS, how long a reverb unit rings on; volt PART PIN VOLTS, at rest.
+// SECONDS, how long a reverb unit rings on; sway PART HZ, how fast an oscillator goes; volt PART PIN VOLTS, at rest.
 uint64_t namb_pedal_examine(const uint8_t* text, size_t len, uint8_t* buf, size_t cap);
+// The same on a thread of its own, since it can take half a second. Only the latest one asked for
+// is tried next; with `fresh` 1 the one under way counts no more either. `looked` hands the lines
+// over once, and is 0 until they are there.
+void namb_pedal_look(const uint8_t* text, size_t len, int32_t fresh);
+uint64_t namb_pedal_looked(uint8_t* buf, size_t cap);
 uint64_t namb_pedal_files(uint8_t* buf, size_t cap);                      // the saved ones, "name\tpath" lines
 uint64_t namb_pedal_read(const uint8_t* path, size_t len, uint8_t* buf, size_t cap); // 0 on error
 int32_t namb_pedal_save(const uint8_t* text, size_t len);            // under its own name; 0 or -1
@@ -361,7 +366,7 @@ void namb_link_front(void* srv);                      // ask the editor to come 
 // content. Main thread. Returns how many windows it set, 0 before the window exists.
 int32_t namb_window_min_size(double min_w, double min_h);
 // The app's top bar stands in for the title bar: 0 starts moving the window with the mouse, 1
-// follows it, 2 ends; 3 zooms (a double-click). Main thread.
+// follows it, 2 ends. Two clicks on it zoom the window. Main thread.
 int32_t namb_window_drag(int32_t phase);
 // Resizes the window's content to w x h points (within its screen) and centers it. Main thread.
 int32_t namb_window_size(double w, double h);
