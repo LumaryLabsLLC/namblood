@@ -1,0 +1,1177 @@
+namespace namblood
+
+priv fn small_pedal() -> PdDesign {
+    pd_parse("nbpedal 1\nname My first\ncolor 3\npart 1 in 6 14 0 0 - 0 -1 0\npart 2 out 30 14 0 0 - 0 -1 0\npart 3 c 11 14 0 1e-07 - 0 -1 0\npart 4 npn 20 14 0 0 BC108 0 -1 0\npart 5 pot 21 7 4 100000 - 1 0 5 Fuzz face\nwire 8 14 9 14 0\nwire 13 14 18 14 0\n")
+}
+
+priv fn close(a: f64, b: f64) -> bool { a > b * 0.9999 && a < b * 1.0001 }
+
+priv fn reads(a: Option<f64>, b: f64) -> bool { a is .Some(x) && close(x, b) }
+
+/// The ways away from a point, 99 where nothing ends.
+priv fn ways_at(pts: Vec<PdPoint>, x: i64, y: i64) -> u64 {
+    for p in pts { if p.x == x && p.y == y { return p.ways } }
+    99
+}
+
+test "a pedal's text is read and written" {
+    let d = small_pedal()
+    assert d.name == "My first"
+    assert d.color == 3
+    assert d.parts.len() == 5
+    assert d.wires.len() == 2
+    assert d.parts[2].value == 1.0e-7
+    assert d.parts[3].model == "BC108"
+    assert d.parts[4].label == "Fuzz face"
+    assert d.parts[4].knob == 0
+    assert d.parts[3].knob == -1
+    assert pd_parse(pd_text(d)) == d
+    // A name can't break the text into lines of its own.
+    d.name = "Bad\npart 9 r 0 0"
+    assert pd_parse(pd_text(d)).parts.len() == 5
+}
+
+test "values are written and read as on a schematic" {
+    assert pd_value_text(PK_R, 4700.0) == "4.7k"
+    assert pd_value_text(PK_R, 470.0) == "470"
+    assert pd_value_text(PK_R, 1.0e6) == "1M"
+    assert pd_value_text(PK_R, 51000.0) == "51k"
+    assert pd_value_text(PK_R, 999.9) == "1k"
+    assert pd_value_text(PK_C, 1.0e-7) == "100n"
+    assert pd_value_text(PK_C, 2.2e-6) == "2.2µ"
+    assert pd_value_text(PK_C, 4.7e-11) == "47p"
+    assert pd_value_text(PK_C, 1.0e-6) == "1µ"
+    assert pd_value_text(PK_L, 0.5) == "500m"
+    assert reads(pd_value_read(PK_R, "4.7k"), 4700.0)
+    assert reads(pd_value_read(PK_R, "4k7"), 4700.0)
+    assert reads(pd_value_read(PK_R, "1M"), 1.0e6)
+    assert reads(pd_value_read(PK_R, " 470 Ω"), 470.0)
+    assert reads(pd_value_read(PK_C, "0.1uF"), 1.0e-7)
+    assert reads(pd_value_read(PK_C, "2µ2"), 2.2e-6)
+    assert reads(pd_value_read(PK_C, "47"), 4.7e-8)
+    assert reads(pd_value_read(PK_C, "100 pF"), 1.0e-10)
+    assert reads(pd_value_read(PK_L, "500m"), 0.5)
+    assert pd_value_read(PK_R, "loud") is .None
+    assert pd_value_read(PK_R, "0") is .None
+    // What is shown reads back as itself.
+    for x in [1.0f64, 2.2, 47.0, 330.0, 5600.0, 68000.0, 1.0e6, 2.2e7] { assert reads(pd_value_read(PK_R, pd_value_text(PK_R, x)), x) }
+}
+
+test "values step along the ones parts are made in" {
+    assert close(pd_value_step(PK_R, 4700.0, true), 5600.0)
+    assert close(pd_value_step(PK_R, 1000.0, false), 820.0)
+    assert close(pd_value_step(PK_C, 1.0e-7, true), 1.5e-7)
+    assert close(pd_value_step(PK_POT, 100000.0, true), 250000.0)
+    assert close(pd_value_step(PK_R, 2.2e7, true), 2.2e7)
+    assert close(pd_value_step(PK_R, 1.0, false), 1.0)
+}
+
+test "parts turn and mirror as the engine has it" {
+    // The same places the engine's `pin_at` gives.
+    let r = PdPart { id: 1, kind: PK_R, x: 10, y: 10, rot: 1 }
+    assert pd_pin_at(r, 0) == PdAt { x: 10, y: 8 }
+    assert pd_pin_at(r, 1) == PdAt { x: 10, y: 12 }
+    let pot = PdPart { id: 1, kind: PK_POT, x: 21, y: 7, rot: 4 }
+    assert pd_pin_at(pot, 1) == PdAt { x: 21, y: 5 }
+    let pot3 = PdPart { id: 1, kind: PK_POT, x: 32, y: 15, rot: 3 }
+    assert pd_pin_at(pot3, 0) == PdAt { x: 32, y: 17 }
+    assert pd_pin_at(pot3, 1) == PdAt { x: 34, y: 15 }
+    assert pd_pin_at(pot3, 2) == PdAt { x: 32, y: 13 }
+    for rot in 0..8 {
+        let (a, b) = pd_turn(2.0, 1.0, rot)
+        let (x, y) = pd_unturn(a, b, rot)
+        assert x == 2.0 && y == 1.0
+    }
+}
+
+test "wires follow the part they are on" {
+    let d = small_pedal()
+    let m = pd_moved(d, 3, 1, 2)
+    assert m.parts[2].x == 12 && m.parts[2].y == 16
+    assert m.wires[0] == PdWire { x1: 8, y1: 14, x2: 10, y2: 16 }
+    assert m.wires[1] == PdWire { x1: 14, y1: 16, x2: 18, y2: 14 }
+    let t = pd_turned(d, 3, false)
+    assert t.wires[0].x2 == 11 && t.wires[0].y2 == 12
+    assert t.wires[1].x1 == 11 && t.wires[1].y1 == 16
+    // Four turns, or two mirrors, are none.
+    assert pd_turned(pd_turned(pd_turned(t, 3, false), 3, false), 3, false) == d
+    assert pd_turned(pd_turned(d, 4, true), 4, true) == d
+}
+
+test "a part dropped onto a wire goes into it" {
+    let d = PdDesign { wires: [PdWire { x1: 0, y1: 0, x2: 20, y2: 0 }, PdWire { x1: 0, y1: 9, x2: 9, y2: 0, bend: 1 }] }
+    d.parts.push(pd_new_part(d, PK_R, 10, 0, 0))
+    pd_cut_in(mut d, 1)
+    assert d.wires.len() == 3
+    assert d.wires[0] == PdWire { x1: 0, y1: 0, x2: 8, y2: 0 }
+    assert d.wires[1] == PdWire { x1: 12, y1: 0, x2: 20, y2: 0 }
+    // Turned around, its ends swap sides.
+    let e = PdDesign { wires: [PdWire { x1: 0, y1: 0, x2: 20, y2: 0 }], parts: [PdPart { id: 1, kind: PK_D, x: 10, y: 0, rot: 2 }] }
+    pd_cut_in(mut e, 1)
+    assert e.wires[0].x2 == 8 && e.wires[1].x1 == 12
+    // Exactly as long as the wire: the part takes its place.
+    let f = PdDesign { wires: [PdWire { x1: 8, y1: 0, x2: 12, y2: 0 }], parts: [PdPart { id: 1, kind: PK_R, x: 10, y: 0 }] }
+    pd_cut_in(mut f, 1)
+    assert f.wires.is_empty()
+    // Around a bend, on the second leg.
+    let g = PdDesign { wires: [PdWire { x1: 0, y1: 0, x2: 5, y2: 20, bend: 0 }], parts: [PdPart { id: 1, kind: PK_R, x: 5, y: 10, rot: 1 }] }
+    pd_cut_in(mut g, 1)
+    assert g.wires[0] == PdWire { x1: 0, y1: 0, x2: 5, y2: 8, bend: 0 }
+    assert g.wires[1] == PdWire { x1: 5, y1: 12, x2: 5, y2: 20 }
+}
+
+test "loose ends and junctions" {
+    let d = PdDesign {
+        parts: [PdPart { id: 1, kind: PK_R, x: 2, y: 0 }]
+        wires: [PdWire { x1: 4, y1: 0, x2: 10, y2: 0 }, PdWire { x1: 7, y1: 0, x2: 7, y2: 5 }, PdWire { x1: 6, y1: 3, x2: 9, y2: 3 }]
+    }
+    let pts = pd_points(d)
+    assert ways_at(pts, 0, 0) == 1
+    assert ways_at(pts, 4, 0) == 2
+    assert ways_at(pts, 7, 0) == 3
+    // Crossing without an end there joins nothing.
+    assert ways_at(pts, 7, 3) == 99
+    assert ways_at(pts, 10, 0) == 1
+}
+
+test "a new wire keeps off the pins on its way" {
+    let d = PdDesign { parts: [PdPart { id: 1, kind: PK_GND, x: 5, y: 0 }] }
+    assert pd_wire_between(d, PdAt { x: 0, y: 0 }, PdAt { x: 9, y: 4 }).bend == 1
+    assert pd_wire_between(d, PdAt { x: 0, y: 4 }, PdAt { x: 9, y: 9 }).bend == 0
+}
+
+test "the pointer finds pins, parts and wires" {
+    let d = small_pedal()
+    assert pd_pin_near(d, 8.3, 13.8, 0.8) == .Some(PdAt { x: 8, y: 14 })
+    assert pd_pin_near(d, 25.0, 25.0, 0.8) is .None
+    assert pd_part_near(d, 11.4, 14.5) == .Some(3)
+    assert pd_part_near(d, 20.0, 15.0) == .Some(4)
+    assert pd_part_near(d, 40.0, 40.0) is .None
+    assert pd_wire_near(d, 15.0, 14.3, 0.45) == .Some(1)
+    assert pd_wire_near(d, 15.0, 15.0, 0.45) is .None
+}
+
+test "knobs take free places on the face" {
+    let d = small_pedal()
+    let k = pd_new_part(d, PK_POT, 0, 0, 0)
+    assert k.id == 6
+    assert k.knob == 1
+    assert k.label == "Knob 2"
+    assert pd_new_part(d, PK_NPN, 0, 0, 0).model == "2N3904"
+    assert pd_new_part(d, PK_R, 0, 0, 0).knob == -1
+}
+
+test "the engine's report" {
+    let r = pd_report("playable\t1\nload\t4.5\nnote\t3\tC3 has an end that isn't connected.\nerror\t0\tAdd the output.\ncurve\t-3\t0\t2.5\nin\t0.1\t-0.1\nout\t1e-05\t2\nvolt\t4\t1\t5.26\n")
+    assert r.playable
+    assert r.load == 4.5
+    assert r.notes.len() == 2
+    assert r.notes[0].part == 3 && !r.notes[0].bad
+    assert r.notes[1].bad
+    assert r.curve.len() == 3
+    assert r.wave_out[1] == 2.0
+    assert r.volts[0] == PdVolt { part: 4, pin: 1, volts: 5.26 }
+}
+
+/// A board where a grid step is 10 points and the corner is (0, 0).
+priv fn bench(d: PdDesign) -> PedalEditor {
+    let e = PedalEditor { open: true, d: d.clone(), fit: false, view: PdView { cell: 10.0, ox: 0.0, oy: 0.0 } }
+    pd_touch(mut e)
+    e
+}
+
+/// The pointer at a grid point.
+priv fn press(mut e: PedalEditor, phase: u64, x: f32, y: f32) -> bool { pd_pointer(mut e, phase, x * 10.0, y * 10.0, 600.0, 400.0) == PdDid.Changed }
+
+test "a part is placed, picked and moved with its wires" {
+    let e = bench(small_pedal())
+    e.tool = PK_R
+    assert !press(mut e, 0, 40.0, 20.0)
+    assert !press(mut e, 1, 40.0, 25.0)
+    assert press(mut e, 2, 40.2, 25.4)
+    assert e.tool == PD_NO_TOOL
+    assert e.d.parts.len() == 6
+    assert e.d.parts[5].x == 40 && e.d.parts[5].y == 25
+    assert e.part == 6
+    // Drag C3 down: its wires come along, and it is one step to undo.
+    assert !press(mut e, 0, 11.0, 14.3)
+    assert e.part == 3
+    assert !press(mut e, 1, 11.0, 17.3)
+    assert press(mut e, 2, 11.0, 17.3)
+    assert e.d.parts[2].y == 17
+    assert e.d.wires[0].y2 == 17
+    assert pd_step_back(mut e, false)
+    assert e.d.parts[2].y == 14
+    assert pd_step_back(mut e, false)
+    assert e.d == small_pedal()
+    assert !pd_step_back(mut e, false)
+    assert pd_step_back(mut e, true)
+    assert e.d.parts.len() == 6
+    // A click only picks.
+    assert !press(mut e, 0, 11.0, 14.3)
+    assert !press(mut e, 2, 11.0, 14.3)
+    assert e.undo.len() == 1
+}
+
+test "wires are drawn by dragging or by clicking" {
+    let e = bench(small_pedal())
+    // Drag from the collector to the output.
+    assert !press(mut e, 0, 21.0, 12.0)
+    assert !press(mut e, 1, 25.0, 13.0)
+    assert press(mut e, 2, 28.2, 14.1)
+    assert e.d.wires.len() == 3
+    assert e.d.wires[2].x1 == 21 && e.d.wires[2].y1 == 12 && e.d.wires[2].x2 == 28 && e.d.wires[2].y2 == 14
+    assert !e.wiring
+    // Click a pin, click a free spot, click another wire: two wires, and it is done.
+    assert !press(mut e, 0, 21.0, 16.0)
+    assert !press(mut e, 2, 21.0, 16.0)
+    assert e.wiring
+    assert !press(mut e, 1, 21.0, 20.0)
+    assert press(mut e, 0, 21.0, 20.0)
+    assert !press(mut e, 2, 21.0, 20.0)
+    assert e.wiring
+    assert press(mut e, 0, 15.0, 14.0)
+    assert !e.wiring
+    assert e.d.wires.len() == 5
+    // Pulling on a wire branches it.
+    assert !press(mut e, 0, 16.0, 14.2)
+    assert e.wire is .Some(_)
+    assert !press(mut e, 1, 16.0, 18.0)
+    assert press(mut e, 2, 16.0, 25.0)
+    assert e.d.wires[5].x1 == 16 && e.d.wires[5].y1 == 14 && e.d.wires[5].y2 == 25
+}
+
+test "empty space moves the view, and lets go of what is picked" {
+    let e = bench(small_pedal())
+    e.part = 3
+    let _ = press(mut e, 0, 40.0, 30.0)
+    let _ = press(mut e, 2, 40.0, 30.0)
+    assert e.part == 0
+    let _ = press(mut e, 0, 40.0, 30.0)
+    let _ = press(mut e, 1, 35.0, 30.0)
+    let _ = press(mut e, 2, 35.0, 30.0)
+    assert e.view.ox == 5.0 && e.view.oy == 0.0
+    assert e.undo.is_empty()
+    // Zooming keeps the place under the pointer where it is.
+    let z = pd_zoomed(PdView { cell: 10.0, ox: 5.0, oy: 0.0 }, 2.0, 100.0, 50.0)
+    assert z.cell == 20.0 && z.ox == 10.0 && z.oy == 2.5
+}
+
+test "keys turn, copy and delete" {
+    let e = bench(small_pedal())
+    e.part = 5
+    assert pd_do(mut e, PD_DO_COPY) == PdDid.Changed
+    assert e.part == 6
+    assert e.d.parts[5].knob == 1
+    assert pd_do(mut e, PD_DO_TURN) == PdDid.Changed
+    assert e.d.parts[5].rot == 5
+    assert pd_do(mut e, PD_DO_DELETE) == PdDid.Changed
+    assert e.part == 0
+    assert e.d == small_pedal()
+    e.wire = .Some(0)
+    assert pd_do(mut e, PD_DO_DELETE) == PdDid.Changed
+    assert e.d.wires.len() == 1
+    assert pd_do(mut e, PD_DO_DELETE) == PdDid.Nothing
+    // Undo leaves the knobs where they are now.
+    e.d.parts[4].pos = 9.0
+    assert pd_step_back(mut e, false)
+    assert e.d.parts[4].pos == 9.0
+}
+
+test "knobs trade places on the face" {
+    let d = small_pedal()
+    d.parts.push(pd_new_part(d, PK_POT, 0, 0, 0))
+    let r = pd_reorder(d, 5, true)
+    assert r.parts[4].knob == 1 && r.parts[5].knob == 0
+    assert pd_reorder(d, 5, false) == d
+}
+
+test "the whole drawing fits the board" {
+    let v = pd_fit(small_pedal(), 800.0, 500.0)
+    for p in small_pedal().parts {
+        let x = (p.x.to_f32() - v.ox) * v.cell
+        let y = (p.y.to_f32() - v.oy) * v.cell
+        assert x > 0.0 && x < 800.0 && y > 0.0 && y < 500.0
+    }
+    assert pd_fit(PdDesign {}, 800.0, 500.0).cell > 8.0
+    // The longest Easy row too, on the smallest board.
+    let six: Vec<PdPiece> = []
+    for i in 0..PC_MAX { six.push(PdPiece { id: i + 1, kind: if i == 2 { PC_DELAY } else { PC_DIST } }) }
+    let long = pd_build(six)
+    let far = pd_fit(long, 740.0, 420.0)
+    for p in long.parts {
+        let x = (p.x.to_f32() - far.ox) * far.cell
+        assert x > 0.0 && x < 740.0
+    }
+}
+
+test "a pedal block tells its paint and its controls" {
+    let b = parse_block_info("kind=pedal\nname=Fuzz\nuid=4\ncolor=5\nknob0=kGain\nknob2=sFat\nknob30=kNo\n")
+    assert b.kind == "pedal"
+    assert b.color == 5
+    assert b.knobs == ["Gain", "", "Fat"]
+    assert b.switches == [false, false, true]
+    b.turned[2] = 10.0
+    assert block_value(b, K_PEDAL + 2) == 10.0
+    // Past the last control there is nothing to read.
+    assert block_value(b, K_PEDAL + 23) == 0.0
+    assert block_param(K_PEDAL + 3) == B_KNOB + 3i32
+    // However many there are, they stand in rows the panel has room for.
+    for n in 2..PD_FACE + 3 {
+        let (rows, size) = pedal_rows(n)
+        assert (n + rows - 1) / rows <= 9
+        assert (size + 14.0) * ((n + rows - 1) / rows).to_f32() < 740.0
+    }
+}
+
+/// Everything the window does to the chain, on the real engine (which starts no sound).
+test "a pedal is built, changed, given up and finished" {
+    provide { Namb } {
+        Namb.chain_clear()
+        let s = App {}
+        // An empty board goes into the slot that was picked.
+        s.slot = .Some(Slot { row: 0, col: 3 })
+        pd_new(mut s)
+        assert s.pd.chooser && !s.pd.open
+        assert s.pd.starters.len() == 9
+        s.pd.easy_list = false
+        pd_start(mut s, 0, false)
+        assert s.pd.open && s.pd.made
+        assert s.chain.len() == 1
+        assert s.chain[0].kind == "pedal" && s.chain[0].col == 3
+        assert !s.pd.report.playable || s.pd.report.notes.len() > 0
+
+        // A wire drawn from the input to the output makes it play.
+        let w: f32 = 1000.0
+        let h: f32 = 700.0
+        let view = pd_view(s.pd, w, h)
+        let a = pd_pin_at(s.pd.d.parts[0], 0)
+        let b = pd_pin_at(s.pd.d.parts[1], 0)
+        let ax = (a.x.to_f32() - view.ox) * view.cell
+        let ay = (a.y.to_f32() - view.oy) * view.cell
+        let bx = (b.x.to_f32() - view.ox) * view.cell
+        let by = (b.y.to_f32() - view.oy) * view.cell
+        pd_on_pointer(mut s, 0, ax, ay, w, h)
+        pd_on_pointer(mut s, 1, (ax + bx) / 2.0, by, w, h)
+        pd_on_pointer(mut s, 1, bx, by, w, h)
+        pd_on_pointer(mut s, 2, bx, by, w, h)
+        assert s.pd.d.wires.len() == 1
+        assert s.pd.report.playable
+        // What plays is what is drawn.
+        assert pd_parse(pedal_block_text(0)) == s.pd.d
+
+        // A knob dropped on the wire goes into it, shows on the block, and comes off with undo.
+        pd_take_tool(mut s, PK_POT)
+        pd_on_pointer(mut s, 0, (ax + bx) / 2.0, ay, w, h)
+        pd_on_pointer(mut s, 2, (ax + bx) / 2.0, ay, w, h)
+        assert s.pd.d.parts.len() == 3
+        assert s.chain[0].knobs.len() == 1
+        knob_set(mut s, K_PEDAL, 7.5)
+        assert s.pd.d.parts[2].pos == 7.5
+        assert Namb.block_get(0i32, B_KNOB) == 7.5
+        pd_on_undo(mut s, false)
+        assert s.pd.d.parts.len() == 2
+        assert s.chain[0].knobs.len() == 0
+        pd_on_undo(mut s, true)
+        assert s.pd.d.parts.len() == 3
+
+        // Finished, it stays; edited again and given up, it is as it was.
+        pd_done(mut s)
+        assert !s.pd.open
+        assert s.chain.len() == 1
+        let before = pedal_block_text(0)
+        pd_edit(mut s, 0)
+        assert s.pd.open && !s.pd.made
+        pd_on_switch(mut s, 0)
+        s.pd.part = s.pd.d.parts[2].id
+        pd_on_do(mut s, PD_DO_DELETE)
+        assert pedal_block_text(0) != before
+        pd_cancel(mut s)
+        assert !s.pd.open
+        assert pedal_block_text(0) == before
+
+        // A new one that isn't added leaves nothing behind.
+        s.slot = .None
+        pd_new(mut s)
+        s.pd.easy_list = false
+        pd_start(mut s, 2, false)
+        assert s.chain.len() == 2
+        // Its values take what is typed, and refuse what isn't one.
+        s.pd.part = 14
+        s.pd.typing = true
+        s.pd.draft = "10k"
+        pd_commit_value(mut s)
+        assert s.pd.d.parts[pd_part_ix(s.pd.d, 14) ?? 0].value == 10000.0
+        s.pd.typing = true
+        s.pd.draft = "loud"
+        pd_done(mut s)
+        assert s.pd.open && s.pd.note_bad
+        assert s.pd.d.parts[pd_part_ix(s.pd.d, 14) ?? 0].value == 10000.0
+        pd_cancel(mut s)
+        assert s.chain.len() == 1
+
+        // A block that goes away under the window closes it.
+        pd_edit(mut s, 0)
+        Namb.chain_clear()
+        refresh_chain(mut s)
+        pd_on_step(mut s, true)
+        s.pd.part = s.pd.d.parts[2].id
+        pd_on_do(mut s, PD_DO_TURN)
+        assert !s.pd.open
+    }
+}
+
+/// Clicks at (x, y) of the window faster than it draws: no frame between press and release.
+priv fn quick_tap(mut w: ui.Scene<Msg>, mut sh: ui.FakeShell, mut s: App, x: f32, y: f32) needs { Namb } {
+    let evs: Vec<ui.Input> = [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }]
+    for ev in evs {
+        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
+            match move m {
+                Msg.PdTool { kind } => pd_take_tool(mut a, kind)
+                Msg.PdPointer { phase, sx, sy, w, h } => pd_on_pointer(mut a, phase, sx, sy, w, h)
+                _ => {}
+            }
+            c
+        }
+    }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+test "a part is taken and put down with two quick taps, every time" {
+    provide { Namb } {
+        Namb.chain_clear()
+        let s = App { inputs: ["In"], outputs: ["Out"] }
+        pd_new(mut s)
+        s.pd.easy_list = false
+        pd_start(mut s, 0, false)
+        let w = ui.Scene.open<Msg>(64, 1280.0, 900.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        // The diode's tile, then the board, in the places they have in a 1280 x 900 window.
+        for n in 0..6u64 {
+            quick_tap(mut w, mut sh, mut s, 55.0, 530.0)
+            assert s.pd.tool == PK_D
+            quick_tap(mut w, mut sh, mut s, 300.0 + 90.0 * n.to_f32(), 560.0)
+            assert s.pd.tool == PD_NO_TOOL
+            assert s.pd.d.parts.len() == 3 + n
+        }
+        pd_cancel(mut s)
+    }
+}
+
+priv fn delay_at(time: f32, repeats: f32, mix: f32, style: u64) -> PdDesign {
+    let d = pd_build([PdPiece { id: 1, kind: PC_DELAY, style }])
+    d.parts[pd_at_place(d, 0) ?? 0].pos = time
+    d.parts[pd_at_place(d, 1) ?? 0].pos = repeats
+    d.parts[pd_at_place(d, 3) ?? 0].pos = mix
+    d
+}
+
+test "a delay's knobs do what they say" {
+    provide { Namb } {
+        for style in 0..3u64 {
+            // The time on its card is the engine's.
+            for time in [0.0f32, 3.0, 10.0] {
+                let d = delay_at(time, 5.0, 5.0, style)
+                let r = pd_report(pedal_report_text(pd_text(d)))
+                assert r.playable && r.notes.is_empty() && r.echoes.len() == 1
+                let off = r.echoes[0].ms / pc_delay_ms(d, 0)
+                assert off > 0.99 && off < 1.01
+            }
+            // With no Mix it is the guitar alone; with all of it the echo is within 4 dB of it, which
+            // adds between 1.5 and 3 dB.
+            let dry = pd_report(pedal_report_text(pd_text(delay_at(5.0, 5.0, 0.0, style))))
+            let wet = pd_report(pedal_report_text(pd_text(delay_at(5.0, 5.0, 10.0, style))))
+            assert dry.curve[25] > -0.3 && dry.curve[25] < 0.3
+            assert wet.curve[25] - dry.curve[25] > 1.5 && wet.curve[25] - dry.curve[25] < 3.3
+            // Its Tone takes the top off the echoes, not off the guitar.
+            let dull = delay_at(5.0, 5.0, 10.0, style)
+            let open = dull.clone()
+            dull.parts[pd_at_place(dull, 2) ?? 0].pos = 0.0
+            open.parts[pd_at_place(open, 2) ?? 0].pos = 10.0
+            let dulled = pd_report(pedal_report_text(pd_text(dull)))
+            assert pd_report(pedal_report_text(pd_text(open))).curve[45] - dulled.curve[45] > 1.0
+            assert dulled.curve[45] > dry.curve[45] - 0.5
+            // All the Repeats there are still die away.
+            assert pd_report(pedal_report_text(pd_text(delay_at(10.0, 10.0, 10.0, style)))).notes.is_empty()
+        }
+        let d = pd_build([PdPiece { id: 1, kind: PC_DELAY }])
+        assert pd_ms_text(pc_delay_ms(d, 0)) == "316 ms"
+    }
+}
+
+priv fn reverb_at(decay: f32, tone: f32, mix: f32, style: u64) -> PdReport needs { Namb } {
+    let d = pd_build([PdPiece { id: 1, kind: PC_REVERB, style }])
+    d.parts[pd_at_place(d, 0) ?? 0].pos = decay
+    d.parts[pd_at_place(d, 1) ?? 0].pos = tone
+    d.parts[pd_at_place(d, 2) ?? 0].pos = mix
+    let r = pd_report(pedal_report_text(pd_text(d)))
+    assert r.playable && r.notes.is_empty() && r.tails.len() == 1 && r.echoes.is_empty()
+    // The time on its card is the engine's.
+    let off = r.tails[0].s / pc_reverb_s(d, 0)
+    assert off > 0.99 && off < 1.01
+    r
+}
+
+test "every kind of part has its names, pins and place" {
+    for kind in 0..PK_COUNT {
+        assert pd_kind_of(pd_kind_id(kind)) == .Some(kind)
+        assert !pd_kind_title(kind).is_empty() && !pd_kind_about(kind).is_empty()
+        let p = PdPart { id: 7, kind }
+        assert !pd_part_name(p).is_empty()
+        for m in pd_models(kind) { assert !pd_model_about(m).is_empty() }
+        for n in 0..(pd_pins(kind).len() / 2) { assert !pd_pin_name(kind, n).is_empty() }
+    }
+    // And each can be put on a board and drawn there, picked, with its label.
+    provide { Namb } {
+        Namb.chain_clear()
+        let s = App {}
+        s.running = true
+        pd_new(mut s)
+        s.pd.easy_list = false
+        pd_start(mut s, 0, false)
+        for kind in 0..PK_COUNT {
+            let models = pd_models(kind)
+            s.pd.d.parts.push(PdPart { id: 50 + kind, kind, x: 14 + (kind % 3).to_i64() * 8, y: 10 + (kind / 3).to_i64() * 6, value: 1000.0, model: if models.is_empty() { "" } else { models[0].clone() } })
+        }
+        for kind in 0..PK_COUNT {
+            s.pd.part = 50 + kind
+            let w = ui.Scene.open<Msg>(64, 1280.0, 900.0)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        }
+        pd_cancel(mut s)
+    }
+}
+
+test "a reverb's three knobs do what they say" {
+    provide { Namb } {
+        for style in 0..3u64 {
+            assert reverb_at(10.0, 5.0, 5.0, style).tails[0].s > reverb_at(3.0, 5.0, 5.0, style).tails[0].s * 2.0
+            // With no Mix it is the guitar alone; with all of it the unit is as loud, so the two are 3 dB up.
+            let dry = reverb_at(5.0, 10.0, 0.0, style)
+            let wet = reverb_at(5.0, 10.0, 10.0, style)
+            assert dry.curve[25] > -0.3 && dry.curve[25] < 0.3
+            assert wet.curve[25] - dry.curve[25] > 2.0 && wet.curve[25] - dry.curve[25] < 3.3
+            // Its lows are left out, and Tone takes the top off it.
+            assert wet.curve[2] - dry.curve[2] < 0.6
+            let dark = reverb_at(5.0, 0.0, 10.0, style)
+            assert wet.curve[42] - dark.curve[42] > 0.8
+            assert wet.curve[15] - dark.curve[15] < 0.5
+        }
+        let d = pd_build([PdPiece { id: 1, kind: PC_REVERB }])
+        assert pd_s_text(pc_reverb_s(d, 0)) == "1.7 s"
+    }
+}
+
+test "a delay and a reverb share the face with a drive and a volume" {
+    let d = pd_build([PdPiece { id: 1, kind: PC_DRIVE }, PdPiece { id: 2, kind: PC_DELAY }, PdPiece { id: 3, kind: PC_REVERB }, PdPiece { id: 4, kind: PC_VOLUME }])
+    let names: Vec<str> = ["Drive", "Body", "Tone", "Level", "Time", "Repeats", "Tone 2", "Mix", "Decay", "Tone 3", "Mix 2", "Volume"]
+    for n in 0..names.len() { assert d.parts[pd_at_place(d, n.to_i64()) ?? 0].label == names[n] }
+    assert pd_is_easy(pd_parse(pd_text(d)))
+    assert d.parts.len() <= PD_MAX_PARTS && pc_fits(d, PC_TONE)
+    provide { Namb } { assert pd_report(pedal_report_text(pd_text(d))).playable }
+}
+
+test "knobs go along with their piece" {
+    let d = pd_build([PdPiece { id: 1, kind: PC_DRIVE }, PdPiece { id: 2, kind: PC_DELAY }, PdPiece { id: 3, kind: PC_VOLUME }])
+    d.parts[pd_at_place(d, 5) ?? 0].pos = 9.0
+    d.parts[pd_at_place(d, 7) ?? 0].label = "Wet"
+    d.parts[pd_at_place(d, 8) ?? 0].pos = 2.0
+    let next = pd_with_pieces(d, [PdPiece { id: 2, kind: PC_DELAY }, PdPiece { id: 3, kind: PC_VOLUME }, PdPiece { id: 4, kind: PC_DELAY }])
+    assert next.parts[pd_at_place(next, 1) ?? 0].pos == 9.0
+    assert next.parts[pd_at_place(next, 3) ?? 0].label == "Wet"
+    assert next.parts[pd_at_place(next, 4) ?? 0].pos == 2.0
+    assert next.parts[pd_at_place(next, 5) ?? 0].label == "Time 2"
+}
+
+test "any six pieces fit the face and the engine" {
+    for kind in 0..PC_COUNT {
+        assert pc_knobs(kind) * PC_MAX <= PD_FACE
+        let six: Vec<PdPiece> = []
+        for i in 0..PC_MAX { six.push(PdPiece { id: i + 1, kind }) }
+        let d = pd_build(six)
+        assert d.parts.len() <= PD_MAX_PARTS && d.wires.len() <= PD_MAX_WIRES
+        assert pd_is_easy(pd_parse(pd_text(d)))
+    }
+}
+
+/// Every piece alone, in each of its characters.
+priv fn each_piece() -> Vec<PdPiece> {
+    let all: Vec<PdPiece> = []
+    for kind in 0..PC_COUNT {
+        all.push(PdPiece { id: 1, kind })
+        for style in 1..std.num.max<u64>(pc_styles(kind).len(), 1) { all.push(PdPiece { id: 1, kind, style }) }
+    }
+    all
+}
+
+test "an Easy pedal is a whole circuit, and comes back from its text as Easy" {
+    for p in each_piece() {
+        let d = pd_build([p])
+        assert pd_is_easy(d)
+        let back = pd_parse(pd_text(d))
+        assert pd_is_easy(back)
+        assert back.pieces == d.pieces
+        // No wire or pin is left hanging.
+        for q in pd_points(d) { assert q.ways != 1 }
+    }
+    for i in 0..pd_recipes().len() { assert pd_is_easy(pd_recipe(i)) }
+    // A place on the face for every knob, in the order of the pieces.
+    let six: Vec<PdPiece> = []
+    for i in 0..PC_MAX { six.push(PdPiece { id: i + 1, kind: PC_FUZZ }) }
+    let d = pd_build(six)
+    assert d.parts.len() <= PD_MAX_PARTS
+    for i in 0..PC_MAX * pc_knobs(PC_FUZZ) { assert pd_at_place(d, i.to_i64()).is_some() }
+    assert d.parts[pd_at_place(d, 0) ?? 0].label == "Fuzz"
+    assert d.parts[pd_at_place(d, 1) ?? 0].label == "Bias"
+    assert d.parts[pd_at_place(d, 4) ?? 0].label == "Fuzz 2"
+}
+
+test "a circuit changed by hand is not Easy any more" {
+    let d = pd_recipe(2)
+    d.parts[pd_at_place(d, 0) ?? 0].pos = 2.0
+    d.parts[pd_at_place(d, 0) ?? 0].label = "Dirt"
+    assert pd_is_easy(d)
+    let moved = pd_moved(d, d.parts[4].id, 1, 0)
+    assert !pd_is_easy(moved)
+    // It is saved as a plain circuit then.
+    assert !pd_parse(pd_text(moved)).easy
+    let other = d.clone()
+    other.parts[2].value = other.parts[2].value * 2.0
+    assert !pd_is_easy(other)
+    // The knob and its name stay with their piece when the row changes.
+    let pieces: Vec<PdPiece> = []
+    pieces.push(PdPiece { id: 9, kind: PC_WARM })
+    for p in d.pieces { pieces.push(p) }
+    let next = pd_with_pieces(d, pieces)
+    let k = pd_at_place(next, pc_knobs(PC_WARM).to_i64()) ?? 0
+    assert next.parts[k].label == "Dirt" && next.parts[k].pos == 2.0
+    assert next.name == d.name && next.color == d.color
+}
+
+test "a new piece goes where it makes sense" {
+    let d = pd_recipe(3)
+    // Before the Volume at the end, unless a piece is picked.
+    assert pc_place(d, 0, PC_SCOOP) == 1
+    assert pc_place(d, d.pieces[0].id, PC_SCOOP) == 1
+    assert pc_place(d, d.pieces[1].id, PC_SCOOP) == 1
+    assert pc_place(d, 0, PC_VOLUME) == 2
+    assert pc_place(pd_build([]), 0, PC_FUZZ) == 0
+    // What distorts keeps before the echoes, even with one of them picked; the rest does as asked.
+    let far = pd_build([PdPiece { id: 1, kind: PC_BOOST }, PdPiece { id: 2, kind: PC_DELAY }, PdPiece { id: 3, kind: PC_REVERB }])
+    for kind in [PC_WARM, PC_DRIVE, PC_DIST, PC_FUZZ] { assert pc_place(far, 3, kind) == 1 && pc_place(far, 0, kind) == 1 && pc_place(far, 1, kind) == 1 }
+    assert pc_place(far, 2, PC_TONE) == 2 && pc_place(far, 0, PC_VOLUME) == 3
+}
+
+/// Piece `p` alone with its knob `n` all the way down, and all the way up.
+priv fn dial_ends(p: PdPiece, n: u64) -> (PdReport, PdReport) needs { Namb } {
+    let d = pd_build([p])
+    d.parts[pd_at_place(d, n.to_i64()) ?? 0].pos = 0.0
+    let down = pd_report(pedal_report_text(pd_text(d)))
+    d.parts[pd_at_place(d, n.to_i64()) ?? 0].pos = 10.0
+    let up = pd_report(pedal_report_text(pd_text(d)))
+    assert down.playable && up.playable
+    (down, up)
+}
+
+test "every Easy piece plays, and each knob does what it says" {
+    provide { Namb } {
+        for p in each_piece() {
+            for n in 0..pc_knobs(p.kind) {
+                // The delay's and the reverb's have tests of their own.
+                if p.kind == PC_DELAY || p.kind == PC_REVERB { continue }
+                let (down, up) = dial_ends(p, n)
+                let low = up.curve[8] - down.curve[8]
+                let high = up.curve[50] - down.curve[50]
+                match pc_knob(p.kind, n) {
+                    "Bass" => { assert low > 10.0 && high < 3.0 && high > -3.0 }
+                    "Treble" => { assert high > 10.0 && low < 3.0 && low > -3.0 }
+                    "Tone" => { assert high > 5.0 && low < 3.0 && low > -3.0 }
+                    "Body" => { assert low > 3.0 && low > high + 3.0 }
+                    "Tight" => { assert low < -3.0 && low < high - 3.0 }
+                    "Shape" => { assert high > 5.0 && low < -5.0 }
+                    "Depth" => { assert up.curve[30] < down.curve[30] - 5.0 }
+                    "Level" => { assert pd_loudest(up.wave_out) > 20.0 * pd_loudest(down.wave_out) }
+                    "Volume" => { assert high > 60.0 && up.curve[30] > 11.0 }
+                    "Boost" => { assert low > 5.0 && high > 5.0 }
+                    "Drive" => { assert high > 5.0 }
+                    "Dist" => { assert high > 5.0 }
+                    "Fuzz" => { assert high > 5.0 }
+                    // How it is bent, or where it starts: anything but the same.
+                    _ => { assert up.curve != down.curve || up.wave_out != down.wave_out }
+                }
+            }
+        }
+        // The ready-made ones all make a sound that can be heard, none far louder than the rest.
+        for i in 1..pd_recipes().len() {
+            let r = pd_report(pedal_report_text(pd_text(pd_recipe(i))))
+            assert r.playable && r.notes.is_empty()
+            assert pd_loudest(r.wave_out) > 0.2 && pd_loudest(r.wave_out) < 2.0
+        }
+        let same = pd_report(pedal_report_text(pd_text(pd_build([]))))
+        assert same.playable && same.notes.is_empty()
+        // Six of the hungriest still play.
+        for kind in [PC_FUZZ, PC_WARM, PC_DIST] {
+            let six: Vec<PdPiece> = []
+            for i in 0..PC_MAX { six.push(PdPiece { id: i + 1, kind }) }
+            assert pd_report(pedal_report_text(pd_text(pd_build(six)))).playable
+        }
+    }
+}
+
+test "an Easy pedal is put together, opened up and brought back" {
+    provide { Namb } {
+        Namb.chain_clear()
+        let s = App {}
+        pd_new(mut s)
+        assert s.pd.easy_list
+        pd_start(mut s, 0, false)
+        assert s.pd.open && s.pd.simple && s.pd.d.pieces.is_empty()
+        assert s.pd.report.playable
+
+        pc_add(mut s, PC_VOLUME)
+        s.pd.piece = 0
+        pc_add(mut s, PC_DRIVE)
+        assert s.pd.d.pieces.len() == 2 && s.pd.d.pieces[0].kind == PC_DRIVE
+        assert s.pd.d.pieces[0].id == s.pd.piece
+        assert s.chain[0].knobs.len() == 5
+        assert pd_is_easy(pd_parse(pedal_block_text(0)))
+
+        // Its knob is the block's, and follows it along the row.
+        knob_set(mut s, K_PEDAL, 9.0)
+        pc_move(mut s, true)
+        assert s.pd.d.pieces[1].kind == PC_DRIVE
+        assert Namb.block_get(0i32, B_KNOB + 1i32) == 9.0
+        pc_move(mut s, true)
+        assert s.pd.d.pieces[1].kind == PC_DRIVE
+        pc_style(mut s, 2)
+        assert s.pd.d.pieces[1].style == 2
+        pc_style(mut s, 7)
+        assert s.pd.d.pieces[1].style == 2
+        pd_on_undo(mut s, false)
+        assert s.pd.d.pieces[1].style == 0
+        assert s.pd.simple
+
+        // Opened up and changed by hand it stays a circuit, until that is undone.
+        pd_on_easy(mut s, false)
+        assert !s.pd.simple
+        pd_on_easy(mut s, true)
+        assert s.pd.simple
+        pd_on_easy(mut s, false)
+        s.pd.part = s.pd.d.parts[1].id
+        pd_on_do(mut s, PD_DO_DOWN)
+        pd_on_easy(mut s, true)
+        assert !s.pd.simple && s.pd.note_bad
+        pd_on_undo(mut s, false)
+        pd_on_easy(mut s, true)
+        assert s.pd.simple
+
+        // The row takes no more than it holds, and gives them all back.
+        while s.pd.d.pieces.len() < PC_MAX { pc_add(mut s, PC_TONE) }
+        pc_add(mut s, PC_TONE)
+        assert s.pd.d.pieces.len() == PC_MAX && s.pd.note_bad
+        s.pd.piece = s.pd.d.pieces[0].id
+        for i in 0..PC_MAX { pc_remove(mut s) }
+        assert s.pd.d.pieces.is_empty() && s.pd.piece == 0
+        pd_on_undo(mut s, false)
+        assert s.pd.d.pieces.len() == 1
+
+        // Done and edited again, it opens as Easy. A warning on show doesn't hold it up.
+        pd_say(mut s.pd, "The row is full.", true)
+        pd_done(mut s)
+        assert !s.pd.open
+        pd_edit(mut s, 0)
+        assert s.pd.simple
+        pd_cancel(mut s)
+    }
+}
+
+test "a value is taken whole with a click, and typing replaces it" {
+    let e = PedalEditor { d: pd_parse("nbpedal 1\nname A\ncolor 0\npart 1 r 10 10 0 10000 - 0 -1 0\n"), part: 1 }
+    pd_on_field(mut e, FieldEdit { change: ui.FieldChange { operation: .Commit, selection: ui.FieldSelection {}, text: "2k2", time_ns: 1 } })
+    assert e.typing
+    assert e.draft == "2k2"
+}
+
+test "a part in the hand outlives a lost press" {
+    let e = PedalEditor { d: pd_build([]), tool: PK_R }
+    let _ = pd_pointer(mut e, 0, 200.0, 200.0, 800.0, 600.0)
+    let _ = pd_pointer(mut e, 3, 200.0, 200.0, 800.0, 600.0)
+    assert e.tool == PK_R && e.doing == PD_IDLE
+    let n = e.d.parts.len()
+    let _ = pd_pointer(mut e, 0, 200.0, 200.0, 800.0, 600.0)
+    let _ = pd_pointer(mut e, 2, 200.0, 200.0, 800.0, 600.0)
+    assert e.d.parts.len() == n + 1
+}
+
+test "samples play in place of the guitar and stop with the window" {
+    provide { Namb } {
+        Namb.chain_clear()
+        let s = App {}
+        // As if the audio were running already: a test opens no device.
+        s.running = true
+        s.rig.source = 0
+        pd_new(mut s)
+        pd_start(mut s, 1, false)
+        assert Namb.riff_playing() == -1i32
+        for i in 0..pd_riffs().len() {
+            pd_on_riff(mut s, i)
+            assert s.pd.riff is .Some(k) && k == i
+            assert Namb.riff_playing() == i.to_i32()
+            assert s.pd.note.is_empty()
+        }
+        // The same one again stops it, and the audio that was running goes on.
+        pd_on_riff(mut s, 5)
+        assert s.pd.riff.is_none() && Namb.riff_playing() == -1i32
+        assert s.running
+
+        // It plays on through Circuit, undo and another pedal, and ends with Done or Cancel.
+        pd_on_riff(mut s, 2)
+        pd_on_easy(mut s, false)
+        pd_on_easy(mut s, true)
+        pd_choose(mut s)
+        pd_start(mut s, 2, false)
+        pd_on_undo(mut s, false)
+        assert Namb.riff_playing() == 2i32
+        pd_done(mut s)
+        assert Namb.riff_playing() == -1i32
+        pd_edit(mut s, 0)
+        assert s.pd.riff.is_none()
+        pd_on_riff(mut s, 4)
+        pd_cancel(mut s)
+        assert Namb.riff_playing() == -1i32
+        assert s.running && s.rig.source == 0
+
+        // A sample that isn't there says so and leaves the input on.
+        s.pd.riff = .None
+        pd_on_riff(mut s, 0)
+        assert Namb.riff(99i32) == 0i32 && Namb.riff_playing() == -1i32
+        Namb.chain_clear()
+    }
+}
+
+test "a pedal file that can't be written or read is said so, and changes nothing" {
+    provide { Namb } {
+        Namb.chain_clear()
+        let s = App {}
+        s.running = true
+        s.slot = .Some(Slot { row: 0, col: 1 })
+        pd_new(mut s)
+        s.pd.easy_list = true
+        pd_start(mut s, 8, false)
+        s.pd.d.name = "Dark: 1/8 echo"
+        assert pd_file_name(s.pd.d) == "Dark- 1-8 echo.nbpedal"
+        pd_export_to(mut s, "no/such/folder/echo.nbpedal")
+        assert s.pd.note_bad && s.pd.note.starts_with("Could not export the pedal")
+        let was = s.pd.d.clone()
+        pd_choose(mut s)
+        assert s.pd.note.is_empty()
+        pd_import_files(mut s, [])
+        assert s.pd.note.is_empty()
+        pd_import_files(mut s, ["no-such.nbpedal"])
+        assert s.pd.chooser && s.pd.note_bad && s.pd.note.starts_with("Could not import no-such: ")
+        assert s.pd.d == was
+        pd_cancel(mut s)
+    }
+}
+
+test "undo brings back the pedal that was there before another was opened, name and knobs too" {
+    provide { Namb } {
+        Namb.chain_clear()
+        let s = App {}
+        s.running = true
+        s.slot = .Some(Slot { row: 0, col: 1 })
+        pd_new(mut s)
+        s.pd.easy_list = true
+        pd_start(mut s, 8, false)
+        s.pd.d.name = "Mine"
+        s.pd.d.color = 6
+        s.pd.saved_as = "Mine"
+        let was = s.pd.d.clone()
+        pd_choose(mut s)
+        s.pd.easy_list = false
+        pd_start(mut s, 2, false)
+        assert s.pd.d.name == "Soft drive" && !s.pd.simple
+        s.pd.saved_as = "Soft drive"
+        pd_on_undo(mut s, false)
+        assert s.pd.d == was && s.pd.simple
+        // Saving now would write over a file, so it has to look at the names again.
+        assert s.pd.saved_as == ""
+        pd_on_undo(mut s, true)
+        assert s.pd.d.name == "Soft drive" && !s.pd.simple
+        // Steps within a pedal keep its name and colour as before.
+        let next = s.pd.d.clone()
+        next.wires.truncate(next.wires.len() - 1)
+        pd_change(mut s.pd, next)
+        s.pd.d.name = "Softer"
+        pd_on_undo(mut s, false)
+        assert s.pd.d.name == "Softer"
+        pd_on_undo(mut s, false)
+        assert s.pd.d.name == "Mine"
+        pd_cancel(mut s)
+    }
+}
+
+test "the pedals to start from are listed by type, each of them once" {
+    provide { Namb } {
+        let s = App {}
+        s.running = true
+        pd_new(mut s)
+        for list in [pd_recipes(), s.pd.starters.clone()] {
+            let groups = pd_grouped(list)
+            let titles: Vec<str> = []
+            let seen: Vec<u64> = []
+            for g in groups {
+                titles.push(g.title.clone())
+                for i in g.picks {
+                    assert !seen.contains(i)
+                    seen.push(i)
+                }
+            }
+            assert titles == ["", "Boost", "Drive and fuzz", "Delay", "Reverb"]
+            assert seen.len() == list.len()
+            // The empty one comes first, alone.
+            assert groups[0].picks == [0u64]
+        }
+    }
+}
+
+test "a saved pedal says what it is made of" {
+    assert pd_made_of(pd_text(pd_recipe(9))) == "Overdrive, Delay, Volume"
+    assert pd_made_of(pd_text(pd_recipe(11))) == "Delay, Reverb, Volume"
+    assert pd_made_of(pd_text(pd_recipe(0))) == "Empty"
+    let d = pd_recipe(1)
+    d.wires.truncate(d.wires.len() - 1)
+    assert pd_made_of(pd_text(d)) == "Circuit, ${d.parts.len()} parts"
+    assert pd_made_of("") == "Can't be read"
+}
+
+// --- Dragging pieces, with a real pointer.
+
+/// The pointer goes down at the first of `path`, along it, and up at its end.
+priv fn pull(mut w: ui.Scene<Msg>, mut s: App, path: Vec<(f32, f32)>, drop: bool) needs { Namb } {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let (x0, y0) = path[0]
+    let evs: Vec<ui.Input> = [ui.Input.Move { x: x0, y: y0 }, ui.Input.Down { x: x0, y: y0 }]
+    for k in 1..path.len() {
+        let (x, y) = path[k]
+        let (px, py) = path[k - 1]
+        for n in 1..5u64 { evs.push(ui.Input.Move { x: px + (x - px) * n.to_f32() / 4.0, y: py + (y - py) * n.to_f32() / 4.0 }) }
+    }
+    let (x1, y1) = path[path.len() - 1]
+    if drop { evs.push(ui.Input.Up { x: x1, y: y1 }) }
+    for ev in evs {
+        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
+            match move m {
+                Msg.PcDrag { kind, id, phase, x, y, w, h, dx, dy, px, py, win_w, win_h } => { pc_drag(mut a, PcGrab { kind, id, x, y, w, h, dx, dy, px, py }, phase, win_w, win_h) }
+                Msg.PcAdd { kind } => { pc_add(mut a, kind) }
+                Msg.PcPick { id } => { a.pd.piece = id }
+                _ => {}
+            }
+            c
+        }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+test "pieces are dragged into the row, along it and out of it" {
+    provide { Namb } {
+        Namb.chain_clear()
+        let s = App {}
+        s.running = true
+        pd_new(mut s)
+        s.pd.easy_list = true
+        pd_start(mut s, 0, false)
+        let w = ui.Scene.open<Msg>(64, 1280.0, 900.0)
+        // Cards stand where they go at once: time doesn't pass here.
+        w.prefer(.Instant)
+        // The list starts under the head: a tile every 47 points, from 12 in.
+        let mid: f32 = 760.0
+        let y: f32 = 320.0
+
+        // Into the empty row; and let go in the list again, nothing.
+        pull(mut w, mut s, [(120.0, tile_y(PC_DRIVE)), (mid, y)], true)
+        assert s.pd.d.pieces.len() == 1 && s.pd.d.pieces[0].kind == PC_DRIVE && s.pd.grab is .None
+        pull(mut w, mut s, [(120.0, tile_y(PC_FUZZ)), (180.0, tile_y(PC_FUZZ) + 60.0)], true)
+        assert s.pd.d.pieces.len() == 1
+        // Right of it, left of it, and between the two, wherever the tile is held.
+        pull(mut w, mut s, [(120.0, tile_y(PC_VOLUME)), (1150.0, y)], true)
+        pull(mut w, mut s, [(120.0, tile_y(PC_BOOST)), (400.0, y)], true)
+        assert pc_kinds(s.pd.d) == [PC_BOOST, PC_DRIVE, PC_VOLUME]
+        pull(mut w, mut s, [(34.0, tile_y(PC_SCOOP)), (mid + 90.0, y)], true)
+        assert pc_kinds(s.pd.d) == [PC_BOOST, PC_DRIVE, PC_SCOOP, PC_VOLUME]
+        assert s.pd.report.playable && s.chain[0].knobs.len() == 10
+
+        // The first card to the end, held by its head; its knob goes along.
+        knob_set(mut s, K_PEDAL, 9.0)
+        let step = pc_wide(4, 1280.0 - 32.0 - PC_LEFT - 3.0) + 14.0
+        let first = mid - 1.5 * step
+        pull(mut w, mut s, [(first, 215.0), (first + 30.0, 230.0), (first + 3.0 * step, 230.0)], true)
+        assert pc_kinds(s.pd.d) == [PC_DRIVE, PC_SCOOP, PC_VOLUME, PC_BOOST]
+        assert s.pd.d.parts[pd_at_place(s.pd.d, 7) ?? 0].pos == 9.0
+        // That was one step to undo.
+        pd_on_undo(mut s, false)
+        assert pc_kinds(s.pd.d) == [PC_BOOST, PC_DRIVE, PC_SCOOP, PC_VOLUME]
+
+        // Out of the row and back in without letting go: it is still there.
+        pull(mut w, mut s, [(first, 215.0), (first, 700.0), (first, 230.0)], true)
+        assert pc_kinds(s.pd.d) == [PC_BOOST, PC_DRIVE, PC_SCOOP, PC_VOLUME]
+        // Let go outside, it is gone.
+        pull(mut w, mut s, [(first, 215.0), (first, 700.0)], true)
+        assert pc_kinds(s.pd.d) == [PC_DRIVE, PC_SCOOP, PC_VOLUME]
+
+        // Escape while it is held leaves it all as it was, whatever the pointer does then.
+        pull(mut w, mut s, [(120.0, tile_y(PC_FUZZ)), (mid, y)], false)
+        assert s.pd.grab is .Some(g) && g.at is .Some(at) && at == 2
+        let _ = pd_escape(mut s)
+        assert s.pd.open && s.pd.grab is .None && s.pd.d.pieces.len() == 3
+        pc_drag(mut s, PcGrab { kind: PC_FUZZ, dx: 600.0 }, 2, 1280.0, 900.0)
+        assert s.pd.d.pieces.len() == 3
+
+        // A full row takes no more, and says so.
+        while s.pd.d.pieces.len() < PC_MAX { pc_add(mut s, PC_TONE) }
+        let again = ui.Scene.open<Msg>(64, 1280.0, 900.0)
+        again.prefer(.Instant)
+        pull(mut again, mut s, [(120.0, tile_y(PC_FUZZ)), (mid, y)], true)
+        assert s.pd.d.pieces.len() == PC_MAX && s.pd.note_bad
+        pd_cancel(mut s)
+    }
+}
+
+priv fn tile_y(kind: u64) -> f32 { 40.0 + 56.0 + 12.0 + 40.0 + kind.to_f32() * 47.0 }
+
+priv fn pc_kinds(d: PdDesign) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in d.pieces { out.push(p.kind) }
+    out
+}
+
+test "where a piece would go follows the pointer over the row" {
+    let last: u64 = 0
+    for i in 0..90u64 {
+        let x = 270.0 + i.to_f32() * 11.0
+        let at = pc_drop(5, x, 300.0, 1280.0, 900.0)
+        assert at is .Some(k) && k >= last && k <= 5
+        last = at ?? 0
+    }
+    assert last == 5
+    assert pc_drop(5, 120.0, 300.0, 1280.0, 900.0) is .None
+    assert pc_drop(5, 700.0, 860.0, 1280.0, 900.0) is .None
+    assert pc_drop(0, 700.0, 300.0, 1280.0, 900.0) == .Some(0)
+    // Six cards, the cables and the ends fit the smallest window.
+    let w: f32 = 1180.0 - 32.0 - PC_LEFT - 3.0
+    assert pc_wide(6, w) * 6.0 + 7.0 * 14.0 + 88.0 <= w
+}
+
+test "the live pictures rise at once and fade away" {
+    let loud = "level\t0.1\t0.5\nin\t0\t0.1\t-0.1\nout\t0\t0.5\t-0.5\nspec\t-20\t-90"
+    let a = pd_live(PdLive {}, loud)
+    assert a.on && a.wave_out.len() == 3 && a.top_out == 0.5 && a.volts == 0.5
+    assert a.bands[0] > 0.3 && a.bands[1] < 0.01
+    assert a.glow_out > 0.8 && a.glow_in < a.glow_out
+    // Silent, the last wave settles, and after a while the trial note may come back.
+    let b = pd_live(a, "level\t0\t0")
+    assert !b.on && b.hold > 0.9 && b.wave_out.len() == 3 && b.wave_out[1] < a.wave_out[1] && b.glow_out < a.glow_out && b.bands[0] < a.bands[0]
+    for i in 0..60u64 { b = pd_live(b, "level\t0\t0") }
+    assert b.hold == 0.0 && b.glow_out == 0.0 && b.bands[0] == 0.0
+    // The pictures on the cards stay small through a gap, and come back to full size without a jump.
+    assert pd_loud(a, 1.0) == 1.0 && pd_loud(PdLive { hold: 0.9 }, 0.0) == 0.25 && pd_loud(b, 0.0) == 1.0
+    let half = pd_loud(PdLive { hold: 0.17 }, 0.0)
+    assert half > 0.5 && half < 0.75
+    // What can't be read is silence.
+    assert !pd_live(PdLive {}, "").on
+}
+
+test "the pictures of the pieces stay in their frame at any knob" {
+    for kind in 0..PC_COUNT {
+        for a in [0.0f32, 5.0, 10.0] {
+            for b in [0.0f32, 5.0, 10.0] {
+                for y in pc_points(kind, [a, b, 5.0, 5.0], 2.0, 1.0) { assert y >= -1.0 && y <= 1.0 }
+            }
+        }
+    }
+}
+
+/// The pointer goes down at (`x`, `y`), wobbles by `off`, and up; says whether anything was in the
+/// hand at any time.
+priv fn tap(mut w: ui.Scene<Msg>, mut s: App, x: f32, y: f32, off: f32) -> bool needs { Namb } {
+    pull(mut w, mut s, [(x, y), (x + off, y)], false)
+    let held = s.pd.grab.is_some()
+    pull(mut w, mut s, [(x, y), (x + off, y)], true)
+    held
+}
+
+test "a click on a piece picks it and moves nothing, and one in the list adds it once" {
+    provide { Namb } {
+        Namb.chain_clear()
+        let s = App {}
+        s.running = true
+        pd_new(mut s)
+        s.pd.easy_list = true
+        pd_start(mut s, 0, false)
+        pc_add(mut s, PC_BOOST)
+        pc_add(mut s, PC_DELAY)
+        let w = ui.Scene.open<Msg>(64, 1280.0, 900.0)
+        w.prefer(.Instant)
+        let half = (164.0 + 14.0) / 2.0
+        for off in [0.0f32, 2.0, 4.0] {
+            for k in 0..2u64 {
+                assert !tap(mut w, mut s, 760.0 + (if k == 0 { 0.0 - half } else { half }), 215.0, off)
+                assert s.pd.piece == s.pd.d.pieces[k].id && s.pd.grab is .None && s.pd.press is .None
+                assert pc_kinds(s.pd.d) == [PC_BOOST, PC_DELAY]
+            }
+        }
+        // In the list; the Fuzz goes before the Delay, though that is the one picked.
+        pull(mut w, mut s, [(120.0, tile_y(PC_FUZZ)), (122.0, tile_y(PC_FUZZ))], true)
+        assert pc_kinds(s.pd.d) == [PC_BOOST, PC_FUZZ, PC_DELAY]
+        pd_cancel(mut s)
+    }
+}
+
+/// How much of the time a wave is in its upper half: a pure one 0.5, a thin spike a tenth or less.
+priv fn width_of(wave: Vec<f32>) -> f32 {
+    let top = wave[0]
+    let low = wave[0]
+    for y in wave { top = std.num.max<f32>(top, y); low = std.num.min<f32>(low, y) }
+    let n: u64 = 0
+    for y in wave { if y > (top + low) / 2.0 { n += 1 } }
+    n.to_f32() / wave.len().to_f32()
+}
+
+priv fn row_report(kinds: Vec<u64>) -> PdReport needs { Namb } {
+    let row: Vec<PdPiece> = []
+    for k in kinds { row.push(PdPiece { id: row.len() + 1, kind: k }) }
+    pd_report(pedal_report_text(pd_text(pd_build(row))))
+}
+
+test "a Fuzz stays thick and loud, whatever is before it" {
+    provide { Namb } {
+        let rows: Vec<Vec<u64>> = [[PC_FUZZ], [PC_BOOST, PC_FUZZ], [PC_BOOST, PC_FUZZ, PC_DELAY], [PC_BOOST, PC_DELAY, PC_FUZZ], [PC_DIST, PC_FUZZ], [PC_FUZZ, PC_FUZZ]]
+        for row in rows {
+            let r = row_report(row.clone())
+            assert r.playable
+            assert width_of(r.wave_out) > 0.25 && width_of(r.wave_out) < 0.75
+            assert pd_loudest(r.wave_out) > 0.5
+        }
+    }
+}
+
+test "a filter does the same after any piece as it does alone" {
+    provide { Namb } {
+        for filter in [PC_BASS, PC_TONE, PC_SCOOP] {
+            let alone = row_report([filter])
+            for first in [PC_WARM, PC_DRIVE, PC_DIST, PC_FUZZ, PC_BASS, PC_TONE, PC_SCOOP] {
+                let before = row_report([first])
+                let both = row_report([first, filter])
+                for i in [8u64, 30, 50] {
+                    let off = both.curve[i] - before.curve[i] - alone.curve[i]
+                    assert off > -2.5 && off < 2.5
+                }
+            }
+        }
+    }
+}

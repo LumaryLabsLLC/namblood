@@ -120,6 +120,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item build/namblood.exe "$out/NAM Blood.exe"
 Set-ExeIcon "$out/NAM Blood.exe" icon/NAM-Blood-icon.ico
 Copy-Item -Recurse assets/drums "$out/drums"
+Copy-Item -Recurse assets/riffs "$out/riffs"
 Copy-Item icon/NAM-Blood-icon.png "$out/NAMBlood-icon.png"
 $redist = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
 if ($redist) { Copy-Item "$($redist.FullName)\*.dll" $out }

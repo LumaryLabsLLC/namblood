@@ -35,11 +35,14 @@
 #include "json.hpp"
 
 #include "../third_party/miniaudio/miniaudio.h"
+#include "namb_circuit.h"
 #include "namb_drums.h"
 #include "namb_logo.h"
 #include "namb_metro.h"
 #include "namb_midi.h"
 #include "namb_paths.h"
+#include "namb_pedals.h"
+#include "namb_scope.h"
 #include "namb_tuner.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -377,6 +380,8 @@ struct Gate
   }
 };
 
+constexpr double kRiffFade = 0.002; // seconds
+
 // A DI recording decoded to engine-rate mono floats.
 struct DiBuffer
 {
@@ -390,9 +395,12 @@ struct Block
   enum Kind
   {
     Nam,
-    Ir
+    Ir,
+    Pedal // wired up by the player: `design` is its schematic
   };
   Kind kind = Nam;
+  std::string design; // namb_circuit.h's text, a knob's place in it only where it started
+  bool echoes = false; // a Pedal with a delay chip or a reverb unit
   std::shared_ptr<nam::DSP> dsp;
   std::string file, name, title, gear;
   std::string image; // the TONE3000 tone's photo (https URL), when known
@@ -444,6 +452,8 @@ struct Block
     params[NAMB_B_LOW_CUT_HZ] = 20.0;
     params[NAMB_B_HIGH_CUT_HZ] = 20000.0;
     params[NAMB_B_PREDELAY_MS] = 0.0;
+    for (int i = 0; i < NAMB_PEDAL_KNOBS; ++i)
+      params[NAMB_B_KNOB + i] = 5.0;
     delay.assign(size_t(kMaxPredelayMs / 1000.0 * kRate) + 1, 0.0);
     delay_r.assign(delay.size(), 0.0);
   }
@@ -452,6 +462,8 @@ struct Block
   // Gain on the processed signal only: loudness normalize for a capture, energy and cab pad for an IR.
   double wet_db() const
   {
+    if (kind == Pedal)
+      return 0.0;
     if (kind == Nam)
       return has_loudness && p(NAMB_B_NORMALIZE) > 0.5 ? kTargetLoudnessDb - loudness_db : 0.0;
     return ir_norm_db + (ir_long.load(std::memory_order_relaxed) ? 0.0 : kIrGainDb);
@@ -467,6 +479,34 @@ struct Block
 };
 
 using BlockPtr = std::shared_ptr<Block>;
+
+// A designed pedal's circuit, run where a capture's model would be. It follows the block's knobs.
+class PedalDsp : public nam::DSP
+{
+public:
+  // `knobs` are the block's; the block (or the plan that keeps it) outlives this.
+  PedalDsp(const namb_circuit::Design& d, const std::atomic<double>* knobs) : nam::DSP(1, 1, kRate), circuit_(d, kRate), knobs_(knobs)
+  {
+    follow();
+    if (circuit_.playable)
+      circuit_.reset();
+  }
+  void process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int n) override
+  {
+    follow();
+    circuit_.process(input[0], output[0], n);
+  }
+
+private:
+  void follow()
+  {
+    for (int i = 0; i < NAMB_PEDAL_KNOBS; ++i)
+      circuit_.set_knob(i, knobs_[i].load(std::memory_order_relaxed));
+  }
+  namb_circuit::Circuit circuit_;
+  const std::atomic<double>* knobs_;
+};
+static_assert(namb_circuit::kKnobs == NAMB_PEDAL_KNOBS);
 
 // What the audio thread runs: a routing plan over four lanes (one per grid row), compiled on
 // the UI thread and never edited in place.
@@ -614,6 +654,12 @@ struct Engine
 
   Hot<Chain> chain;
   Hot<DiBuffer> di;
+  // A riff of the pedal designer's: while it is on, it stands in for whatever the source is.
+  Hot<DiBuffer> riff;
+  int riff_loaded = -1; // UI thread: which one `riff` holds
+  std::atomic<bool> riff_on{false}, riff_restart{false};
+  double riff_mix = 0.0; // audio thread: 0 the source, 1 the riff
+  size_t riff_pos = 0;
 
   // UI-thread copy of the chain; edits change it and then publish a new Chain.
   std::vector<BlockPtr> blocks;
@@ -658,6 +704,7 @@ struct Engine
   namb_drums::Machine drums;
   std::vector<double> drum_l, drum_r;
   namb_tuner::Tuner tuner;
+  namb_scope::Scope scope; // on the pedal that is open on the board
   namb_metro::Metronome metro;
   namb_midi::Table midi;
   // The DAW's playhead for the metronome: set from each transport report, run on between them.
@@ -858,9 +905,13 @@ struct Engine
     const bool voiced = b.voice.any();
     const bool two = op.dl->NumOutputChannels() >= 2;
 
+    const bool watched = b.uid == scope.uid.load(std::memory_order_relaxed);
+
     if (!lane_st[op.a])
     {
       model_pass(b, op.dl, L, b.delay, b.delay_pos, n);
+      if (watched)
+        scope.push(buf_amp.data(), buf_l.data(), n);
       if (voiced)
         b.voice.run(0, buf_l.data(), n);
       if (two)
@@ -883,6 +934,8 @@ struct Engine
 
     // Stereo: left through the model (a two-channel IR gives its left side) ...
     model_pass(b, op.dl, L, b.delay, b.delay_pos, n);
+    if (watched)
+      scope.push(buf_amp.data(), buf_l.data(), n);
     if (voiced)
       b.voice.run(0, buf_l.data(), n);
     for (int i = 0; i < n; ++i)
@@ -1014,6 +1067,9 @@ struct Engine
 
     // Source.
     DiBuffer* d = di.active;
+    DiBuffer* rf = riff.active != nullptr && !riff.active->samples.empty() ? riff.active : nullptr;
+    const bool rf_on = riff_on.load(std::memory_order_relaxed);
+    const double rf_smooth = std::exp(-1.0 / (kRiffFade * fs)); // so it neither starts nor stops with a click
     for (int i = 0; i < n; ++i)
     {
       double x = 0.0;
@@ -1029,6 +1085,15 @@ struct Engine
       else
       {
         x = in_src[i * in_stride];
+      }
+      if (rf != nullptr && (rf_on || riff_mix > 0.0))
+      {
+        riff_mix = rf_smooth * riff_mix + (1 - rf_smooth) * (rf_on ? 1.0 : 0.0);
+        if (!rf_on && riff_mix < 1e-4)
+          riff_mix = 0.0;
+        x += riff_mix * (rf->samples[riff_pos] - x);
+        if (++riff_pos >= rf->samples.size())
+          riff_pos = 0;
       }
       in_gain_smooth = smooth * in_gain_smooth + (1 - smooth) * in_target;
       buf_in[i] = x * in_gain_smooth;
@@ -1170,6 +1235,9 @@ struct Engine
     di.poll();
     if (di.retired != nullptr || di_pos >= (di.active ? di.active->samples.size() : 0))
       di_pos = 0;
+    riff.poll();
+    if (riff_restart.exchange(false) || riff_pos >= (riff.active ? riff.active->samples.size() : 0))
+      riff_pos = 0;
 
     const auto t0 = std::chrono::steady_clock::now();
     const int ch = std::min<int>(int(p(NAMB_P_IN_CHANNEL)), std::max(0, in_channels - 1));
@@ -1237,6 +1305,8 @@ struct Engine
     peq.reset();
     peq_r.reset();
     di_pos = 0;
+    riff_pos = 0;
+    riff_mix = riff_on ? 1.0 : 0.0; // nothing of the input slips out before it
     in_gain_smooth = db_to_gain(p(NAMB_P_INPUT_DB));
     out_gain_smooth = db_to_gain(p(NAMB_P_OUTPUT_DB));
     for (auto& b : blocks)
@@ -1322,7 +1392,10 @@ struct Engine
           try
           {
             nam::dspData data;
-            b->dsp_r = std::shared_ptr<nam::DSP>(load_dsp(b->file, data).release());
+            if (b->kind == Block::Pedal)
+              b->dsp_r = std::make_shared<PedalDsp>(namb_circuit::parse(b->design), &b->params[NAMB_B_KNOB]);
+            else
+              b->dsp_r = std::shared_ptr<nam::DSP>(load_dsp(b->file, data).release());
           }
           catch (...)
           {
@@ -1408,8 +1481,10 @@ struct Engine
       c->drum_out = kDrumLane;
     }
 
-    // The noise gate goes after each NAM block whose signal meets no later NAM block (hiss comes
-    // from the amp, and reverb tails after it stay untouched), or on the input when nothing does.
+    // The noise gate goes after each NAM block or designed pedal whose signal meets no later one (hiss
+    // comes from the amp, and reverb tails and echoes after it stay untouched), or on the input when
+    // nothing does.
+    auto rings_on = [](const Block* b) { return b->kind == Block::Ir || b->echoes; };
     auto feeds_nam = [&](size_t k, int lane) {
       bool in[kLanes] = {};
       in[lane] = true;
@@ -1429,7 +1504,7 @@ struct Engine
           in[o.a] = false;
           break;
         case Op::Run:
-          if (in[o.a] && o.blk->kind == Block::Nam)
+          if (in[o.a] && !rings_on(o.blk))
             return true;
           break;
         default:
@@ -1443,7 +1518,7 @@ struct Engine
     {
       const Op& o = c->ops[k];
       gated.push_back(o);
-      const bool source = o.k == Op::In || (o.k == Op::Run && o.blk->kind == Block::Nam);
+      const bool source = o.k == Op::In || (o.k == Op::Run && !rings_on(o.blk));
       // The gate listens to the guitar: it never touches the drums' chain.
       const bool on_drums = o.a == kDrumLane;
       if (source && !on_drums && !feeds_nam(k, o.a))
@@ -1613,9 +1688,48 @@ bool ends_with(const std::string& s, const std::string& tail)
 
 std::string home_dir() { return namb_paths::home(); }
 
-// Loads a .nam capture or a .wav IR into a ready block.
+std::string read_file(const std::string& path);
+
+// A block that plays a design. Its knobs start where the design has them.
+BlockPtr make_pedal(const std::string& text)
+{
+  const namb_circuit::Design d = namb_circuit::parse(text);
+  auto b = std::make_shared<Block>();
+  b->kind = Block::Pedal;
+  b->design = namb_circuit::write(d);
+  b->name = d.name.empty() ? "Pedal" : d.name;
+  b->gear = "pedal";
+  b->meta = "color=" + std::to_string(d.color) + "\n";
+  for (const auto& p : d.parts)
+    b->echoes = b->echoes || p.kind == namb_circuit::Kind::Delay || p.kind == namb_circuit::Kind::Reverb;
+  for (const auto& p : d.parts)
+    if (p.knob >= 0)
+    {
+      b->params[NAMB_B_KNOB + p.knob] = p.pos;
+      b->meta += "knob" + std::to_string(p.knob) + "=" + (p.kind == namb_circuit::Kind::Switch ? "s" : "k") + clean(p.label) + "\n";
+    }
+  b->dsp = std::make_shared<PedalDsp>(d, &b->params[NAMB_B_KNOB]);
+  b->prime();
+  return b;
+}
+
+// Its design with the knobs where they are now.
+std::string pedal_text(const Block& b)
+{
+  namb_circuit::Design d = namb_circuit::parse(b.design);
+  for (auto& p : d.parts)
+    if (p.knob >= 0)
+      p.pos = std::clamp(b.p(NAMB_B_KNOB + p.knob), 0.0, 10.0);
+  return namb_circuit::write(d);
+}
+
+const char* kind_name(const Block& b) { return b.kind == Block::Ir ? "ir" : b.kind == Block::Pedal ? "pedal" : "nam"; }
+
+// Loads a .nam capture, a .wav IR or a .nbpedal design into a ready block.
 BlockPtr make_block(const std::string& file)
 {
+  if (ends_with(lower(file), ".nbpedal"))
+    return make_pedal(read_file(file));
   auto b = std::make_shared<Block>();
   std::error_code ec;
   const auto abs = std::filesystem::absolute(file, ec);
@@ -1694,7 +1808,7 @@ void set_ir_length(Block& b)
 std::string block_info(const Block& b)
 {
   std::string s;
-  s += std::string("kind=") + (b.kind == Block::Ir ? "ir" : "nam") + "\n";
+  s += std::string("kind=") + kind_name(b) + "\n";
   s += "name=" + clean(b.name) + "\n";
   if (!b.title.empty())
     s += "title=" + clean(b.title) + "\n";
@@ -1888,6 +2002,7 @@ std::string safe_name(std::string s)
 
 struct PresetBlock
 {
+  std::string pedal; // a designed pedal's text, in place of a file
   std::string file, title, gear, image, creator;
   long long tone_id = 0;
   int row = -1, col = -1; // grid slot; -1 places it after the previous block
@@ -2120,6 +2235,7 @@ Preset parse_json_text(const std::string& text, const std::string& fallback_name
     {
       PresetBlock pb;
       pb.file = jb.value("file", "");
+      pb.pedal = jb.value("pedal", "");
       pb.title = jb.value("title", "");
       pb.image = jb.value("image", "");
       pb.tone_id = jb.value("tone_id", 0LL);
@@ -2135,7 +2251,7 @@ Preset parse_json_text(const std::string& text, const std::string& fallback_name
       for (const auto& kp : kBlockParams)
         if (kp.id >= NAMB_B_BASS && jb.contains(kp.key) && jb[kp.key].is_number())
           pb.voice.push_back({kp.id, jb[kp.key].get<double>()});
-      if (!pb.file.empty() && out.blocks.size() < NAMB_MAX_BLOCKS)
+      if ((!pb.file.empty() || !pb.pedal.empty()) && out.blocks.size() < NAMB_MAX_BLOCKS)
         out.blocks.push_back(pb);
     }
   if (j.contains("routing") && j["routing"].is_object())
@@ -2193,6 +2309,7 @@ void namb_shutdown(void)
     ma_context_uninit(&g->context);
   delete g->chain.active;
   delete g->di.active;
+  delete g->riff.active;
   delete g;
   g = nullptr;
 }
@@ -2250,6 +2367,301 @@ int32_t namb_slot_insert(int32_t row, int32_t col, const uint8_t* path, size_t l
   }
 }
 
+// ---- Pedals the player wires up
+
+uint64_t namb_pedal_starters(uint8_t* buf, size_t cap)
+{
+  std::string s;
+  for (const auto& p : namb_pedals::kStarters)
+    s += std::string(p.name) + "\t" + p.about + "\t" + p.type + "\n";
+  return copy_out(s, buf, cap);
+}
+
+uint64_t namb_pedal_starter(int32_t index, uint8_t* buf, size_t cap)
+{
+  if (index < 0 || index >= namb_pedals::kStarterCount)
+    return 0;
+  return copy_out(namb_pedals::kStarters[index].text, buf, cap);
+}
+
+int32_t namb_pedal_insert(int32_t row, int32_t col, const uint8_t* text, size_t len)
+{
+  if (namb_init() != 0 && g == nullptr)
+    return -1;
+  try
+  {
+    BlockPtr b = make_pedal(to_string(text, len));
+    place_new(b, row, col);
+    g->publish_chain();
+    return index_of(b.get());
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not add the pedal: ") + ex.what());
+    return -1;
+  }
+}
+
+uint64_t namb_pedal_text(int32_t index, uint8_t* buf, size_t cap)
+{
+  if (!g || index < 0 || size_t(index) >= g->blocks.size() || g->blocks[size_t(index)]->kind != Block::Pedal)
+    return 0;
+  return copy_out(pedal_text(*g->blocks[size_t(index)]), buf, cap);
+}
+
+void namb_pedal_watch(int32_t index)
+{
+  if (!g)
+    return;
+  g->scope.uid = index >= 0 && size_t(index) < g->blocks.size() ? g->blocks[size_t(index)]->uid : 0;
+  namb_link_note(NAMB_LINK_WATCH, index, 0, 0.0);
+}
+
+uint64_t namb_pedal_live(uint8_t* buf, size_t cap)
+{
+  const int64_t remote = namb_link_remote_live(buf, cap);
+  if (remote >= 0)
+    return uint64_t(remote);
+  return g ? copy_out(g->scope.read(kRate, namb_circuit::kVolts), buf, cap) : 0;
+}
+
+// Any one thread, as long as the instance lives.
+uint64_t namb_instance_pedal_live(void* inst, uint8_t* buf, size_t cap)
+{
+  auto* e = static_cast<Engine*>(inst);
+  return e != nullptr && e->scope.uid.load() != 0 ? copy_out(e->scope.read(kRate, namb_circuit::kVolts), buf, cap) : 0;
+}
+
+int32_t namb_pedal_set(int32_t index, const uint8_t* text, size_t len)
+{
+  if (!g || index < 0 || size_t(index) >= g->blocks.size() || g->blocks[size_t(index)]->kind != Block::Pedal)
+  {
+    set_error("No such pedal.");
+    return -1;
+  }
+  try
+  {
+    const Block& old = *g->blocks[size_t(index)];
+    BlockPtr b = make_pedal(to_string(text, len));
+    if (b->design == old.design)
+      return 0;
+    for (int i = 0; i < NAMB_B_KNOB; ++i)
+      b->params[i] = old.p(i);
+    b->uid = old.uid;
+    b->row = old.row;
+    b->col = old.col;
+    b->prime();
+    g->blocks[size_t(index)] = b;
+    g->publish_chain();
+    namb_link_note(NAMB_LINK_PEDAL, index, 0, 0.0);
+    return 0;
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not change the pedal: ") + ex.what());
+    return -1;
+  }
+}
+
+uint64_t namb_pedal_examine(const uint8_t* text, size_t len, uint8_t* buf, size_t cap)
+{
+  std::string s;
+  char num[32];
+  auto put = [&](double v) {
+    std::snprintf(num, sizeof num, "\t%.4g", v);
+    s += num;
+  };
+  try
+  {
+    const namb_circuit::Design d = namb_circuit::parse(to_string(text, len));
+    const namb_circuit::Report r = namb_circuit::examine(d, kRate);
+    s += std::string("playable\t") + (r.playable ? "1" : "0") + "\nload";
+    put(r.load);
+    s += "\n";
+    for (const auto& m : r.messages)
+      s += std::string(m.error ? "error" : "note") + "\t" + std::to_string(m.part) + "\t" + m.text + "\n";
+    auto list = [&](const char* name, const std::vector<double>& v) {
+      if (v.empty())
+        return;
+      s += name;
+      for (double x : v)
+        put(x);
+      s += "\n";
+    };
+    list("curve", r.response);
+    list("in", r.wave_in);
+    list("out", r.wave_out);
+    for (const auto& e : r.echoes)
+    {
+      s += "echo\t" + std::to_string(e.part);
+      put(e.ms);
+      s += "\n";
+    }
+    for (const auto& t : r.tails)
+    {
+      s += "tail\t" + std::to_string(t.part);
+      put(t.seconds);
+      s += "\n";
+    }
+    for (size_t i = 0; i < d.parts.size() && i < r.pin_volts.size(); ++i)
+      for (int k = 0; k < namb_circuit::info(d.parts[i].kind).pins; ++k)
+        if (const double v = r.pin_volts[i][size_t(k)]; std::isfinite(v))
+        {
+          s += "volt\t" + std::to_string(d.parts[i].id) + "\t" + std::to_string(k);
+          put(v);
+          s += "\n";
+        }
+  }
+  catch (const std::exception& ex)
+  {
+    s = std::string("playable\t0\nerror\t0\t") + ex.what() + "\n";
+  }
+  return copy_out(s, buf, cap);
+}
+
+uint64_t namb_pedal_read(const uint8_t* path, size_t len, uint8_t* buf, size_t cap)
+{
+  try
+  {
+    return copy_out(namb_circuit::write(namb_circuit::parse(read_file(to_string(path, len)))), buf, cap);
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not open the pedal: ") + ex.what());
+    return 0;
+  }
+}
+
+uint64_t namb_pedal_files(uint8_t* buf, size_t cap)
+{
+  std::vector<std::pair<std::string, std::string>> found;
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(namb_paths::music() + "/Pedals", ec), end; !ec && it != end; it.increment(ec))
+    if (it->is_regular_file(ec) && lower(it->path().extension().string()) == ".nbpedal")
+      found.push_back({clean(it->path().stem().string()), it->path().string()});
+  std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return lower(a.first) < lower(b.first); });
+  std::string s;
+  for (const auto& [name, path] : found)
+    s += name + "\t" + path + "\n";
+  return copy_out(s, buf, cap);
+}
+
+// The player's own pedals live here.
+static std::string pedals_dir()
+{
+  const std::string dir = namb_paths::music() + "/Pedals";
+  std::filesystem::create_directories(dir);
+  return dir;
+}
+
+// The file a pedal called `name` is kept in; no system takes these in a file's name. The window's
+// `pd_file_stem` says the same.
+static std::string pedal_file(std::string name)
+{
+  for (char& c : name)
+    if (std::string("/:\\*?\"<>|").find(c) != std::string::npos)
+      c = '-';
+  return (name.empty() ? "Untitled" : name) + ".nbpedal";
+}
+
+// Written beside it first, so a full disk never leaves half a pedal in place of a whole one.
+static void write_pedal(const namb_circuit::Design& d, const std::string& path)
+{
+  const std::string tmp = path + ".tmp";
+  std::ofstream f(tmp, std::ios::trunc | std::ios::binary);
+  f << namb_circuit::write(d);
+  f.close();
+  std::error_code ec;
+  if (f)
+    std::filesystem::rename(tmp, path, ec);
+  if (!f || ec)
+  {
+    std::error_code gone;
+    std::filesystem::remove(tmp, gone);
+    throw std::runtime_error("could not write " + path);
+  }
+}
+
+int32_t namb_pedal_export(const uint8_t* text, size_t len, const uint8_t* path, size_t path_len)
+{
+  try
+  {
+    const namb_circuit::Design d = namb_circuit::parse(to_string(text, len));
+    std::string to = to_string(path, path_len);
+    if (!ends_with(lower(to), ".nbpedal"))
+    {
+      to += ".nbpedal";
+      std::error_code ec;
+      if (std::filesystem::exists(to, ec)) // the dialog asked about another name
+        throw std::runtime_error(base_name(to) + " is already there. Pick another name");
+    }
+    write_pedal(d, to);
+    return 0;
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not export the pedal: ") + ex.what() + ".");
+    return -1;
+  }
+}
+
+uint64_t namb_pedal_import(const uint8_t* path, size_t len, uint8_t* buf, size_t cap)
+{
+  const std::string from = to_string(path, len);
+  try
+  {
+    std::error_code ec;
+    if (const auto size = std::filesystem::file_size(from, ec); !ec && size > (1u << 20))
+      throw std::runtime_error("not a NAM Blood pedal");
+    namb_circuit::Design d = namb_circuit::parse(read_file(from));
+    if (d.name.empty())
+      d.name = std::filesystem::path(from).stem().string();
+    const std::string dir = pedals_dir(), name = d.name;
+    for (int n = 1; n < 1000; ++n)
+    {
+      if (n > 1)
+        d.name = namb_circuit::cut(name, 34) + " " + std::to_string(n); // the window shows 40 letters
+      const std::string to = dir + "/" + pedal_file(d.name);
+      if (!std::filesystem::exists(to, ec))
+      {
+        write_pedal(d, to);
+        return copy_out(to, buf, cap);
+      }
+      bool same = false;
+      try
+      {
+        same = namb_circuit::write(namb_circuit::parse(read_file(to))) == namb_circuit::write(d);
+      }
+      catch (const std::exception&) // whatever that is, it stays
+      {
+      }
+      if (same)
+        return copy_out(to, buf, cap);
+    }
+    throw std::runtime_error("there are too many pedals called " + name);
+  }
+  catch (const std::exception& ex)
+  {
+    set_error("Could not import " + base_name(from) + ": " + ex.what() + ".");
+    return 0;
+  }
+}
+
+int32_t namb_pedal_save(const uint8_t* text, size_t len)
+{
+  try
+  {
+    const namb_circuit::Design d = namb_circuit::parse(to_string(text, len));
+    write_pedal(d, pedals_dir() + "/" + pedal_file(d.name));
+    return 0;
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not save the pedal: ") + ex.what());
+    return -1;
+  }
+}
+
 int32_t namb_chain_insert(int32_t index, const uint8_t* path, size_t len)
 {
   if (namb_init() != 0 && g == nullptr)
@@ -2284,7 +2696,7 @@ int32_t namb_chain_replace(int32_t index, const uint8_t* path, size_t len)
   {
     BlockPtr b = make_block(to_string(path, len));
     const Block& old = *g->blocks[size_t(index)];
-    for (int i = 0; i < NAMB_B_COUNT; ++i)
+    for (int i = 0; i < (b->kind == Block::Pedal ? int(NAMB_B_KNOB) : int(NAMB_B_COUNT)); ++i)
       b->params[i] = old.p(i);
     b->row = old.row;
     b->col = old.col;
@@ -2458,7 +2870,7 @@ std::string state_json(const std::string& name, bool rig_only)
         continue;
       nlohmann::json jb;
       jb["file"] = b->file;
-      jb["kind"] = b->kind == Block::Ir ? "ir" : "nam";
+      jb["kind"] = kind_name(*b);
       jb["title"] = b->title;
       jb["gear"] = b->gear;
       if (!b->image.empty())
@@ -2469,6 +2881,8 @@ std::string state_json(const std::string& name, bool rig_only)
         jb["creator"] = b->creator;
       for (const auto& kp : kBlockParams)
         jb[kp.key] = b->p(kp.id);
+      if (b->kind == Block::Pedal) // the whole pedal goes along, so a shared preset plays
+        jb["pedal"] = pedal_text(*b);
       jb["row"] = b->row;
       jb["col"] = b->col;
       j["blocks"].push_back(jb);
@@ -2525,28 +2939,49 @@ void apply_preset(const Preset& pr_in, bool keep_drums)
           drum_chain.push_back(b);
     }
     // Blocks already loaded are reused (same model, same uid, so the UI can animate them back).
+    // A pedal counts as the same when its circuit is, wherever its knobs are.
+    const std::string kPedalKey = "\npedal\n";
+    auto shape = [](const std::string& text) {
+      namb_circuit::Design d = namb_circuit::parse(text);
+      for (auto& p : d.parts)
+        if (p.knob >= 0)
+          p.pos = 0;
+      return namb_circuit::write(d);
+    };
     std::multimap<std::string, BlockPtr> have;
     for (const auto& b : g->blocks)
       if (!(keep_drums && b->row == NAMB_DRUM_ROW))
-        have.emplace(b->file, b);
+        have.emplace(b->kind == Block::Pedal ? kPedalKey + shape(b->design) : b->file, b);
     std::vector<BlockPtr> next;
     for (const auto& pb : pr.blocks)
     {
       BlockPtr b;
       try
       {
-        auto it = have.find(pb.file);
+        auto it = have.find(pb.pedal.empty() ? pb.file : kPedalKey + shape(pb.pedal));
         if (it != have.end() && it->second)
         {
           b = it->second;
           have.erase(it);
+          if (!pb.pedal.empty())
+            for (const auto& p : namb_circuit::parse(pb.pedal).parts)
+              if (p.knob >= 0)
+                b->params[NAMB_B_KNOB + p.knob] = p.pos;
+        }
+        else if (!pb.pedal.empty())
+        {
+          b = make_pedal(pb.pedal);
+          // Undoing a change to a pedal: to the window it is still the same one.
+          for (const auto& old : g->blocks)
+            if (old->kind == Block::Pedal && old->row == pb.row && old->col == pb.col)
+              b->uid = old->uid;
         }
         else
           b = make_block(pb.file);
       }
       catch (const std::exception& ex)
       {
-        throw std::runtime_error(base_name(pb.file) + ": " + ex.what());
+        throw std::runtime_error((pb.pedal.empty() ? base_name(pb.file) : std::string("a pedal")) + ": " + ex.what());
       }
       b->title = pb.title;
       b->image = pb.image.rfind("https://", 0) == 0 ? pb.image : "";
@@ -2899,6 +3334,47 @@ int32_t namb_load_di(const uint8_t* path, size_t len)
 }
 
 int32_t namb_has_di(void) { return g && g->di.active ? 1 : 0; }
+
+int32_t namb_riff(int32_t index)
+{
+  static const char* const files[NAMB_RIFFS] = {"picking", "strumming", "rock", "lead", "groove", "driving"};
+  if (namb_init() != 0 && g == nullptr)
+    return -1;
+  if (index < 0 || index >= NAMB_RIFFS)
+  {
+    g->riff_on = false;
+    namb_link_note(NAMB_LINK_RIFF, -1, 0, 0.0);
+    return 0;
+  }
+  if (g->riff_loaded != index)
+  {
+    try
+    {
+      static const std::string dir = namb_drums::find_asset_dir("riffs", "picking.flac", "NAMB_RIFFS_DIR");
+      if (dir.empty())
+        throw std::runtime_error("the app's riffs are missing");
+      auto buf = decode_mono(dir + "/" + files[index] + ".flac");
+      // The one playing dies away before the next takes its place.
+      if (g->riff_on.exchange(false) && g->running)
+        std::this_thread::sleep_for(std::chrono::duration<double>(6 * kRiffFade));
+      g->publish(g->riff, buf.release());
+      g->riff_loaded = index;
+    }
+    catch (const std::exception& ex)
+    {
+      g->riff_on = false;
+      namb_link_note(NAMB_LINK_RIFF, -1, 0, 0.0);
+      set_error(std::string("Could not play the sample: ") + ex.what());
+      return -1;
+    }
+  }
+  g->riff_restart = true;
+  g->riff_on = true;
+  namb_link_note(NAMB_LINK_RIFF, index, 0, 0.0);
+  return 0;
+}
+
+int32_t namb_riff_playing(void) { return g && g->riff_on ? g->riff_loaded : -1; }
 
 int32_t namb_refresh_devices(void)
 {
@@ -3327,10 +3803,13 @@ void namb_audio_stop(void)
   // Nothing is in flight now: settle any hand-off the callback did not pick up.
   g->chain.poll();
   g->di.poll();
+  g->riff.poll();
   delete g->chain.retired;
   delete g->di.retired;
+  delete g->riff.retired;
   g->chain.retired = nullptr;
   g->di.retired = nullptr;
+  g->riff.retired = nullptr;
   g->m_in = -180;
   g->m_out = -180;
   g->m_gate = 0;
@@ -3413,6 +3892,7 @@ int32_t namb_render_file(const uint8_t* in_path, size_t in_len, const uint8_t* o
     // Run with live settings but the file as the source.
     const double saved_source = g->p(NAMB_P_SOURCE);
     g->params[NAMB_P_SOURCE] = 0.0;
+    const bool saved_riff = g->riff_on.exchange(false);
     g->reset_state();
     std::vector<float> outbuf(size_t(kMaxBlock) * 2);
     size_t pos = 0;
@@ -3425,6 +3905,7 @@ int32_t namb_render_file(const uint8_t* in_path, size_t in_len, const uint8_t* o
     }
     ma_encoder_uninit(&enc);
     g->params[NAMB_P_SOURCE] = saved_source;
+    g->riff_on = saved_riff;
     g->reset_state();
   }
   catch (const std::exception& ex)
@@ -3467,6 +3948,7 @@ void namb_instance_free(void* inst)
   e->running = false;
   delete e->chain.active;
   delete e->di.active;
+  delete e->riff.active;
   if (g == e)
     g = nullptr;
   delete e;
@@ -3673,6 +4155,8 @@ int32_t namb_state_apply(const uint8_t* text, size_t len)
     return -1;
   }
 }
+
+void namb_link_sync(void) { namb_link_note(NAMB_LINK_STATE, 0, 0, 0.0); }
 
 // Marks the current rig as the saved one (no "Edited" dot), as after loading a preset.
 void namb_history_reset(void)

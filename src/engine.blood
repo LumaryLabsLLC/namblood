@@ -47,6 +47,18 @@ pub extern service Namb {
     fn logo(mut buf: [u8]) -> u64 = "namb_logo"
     fn set_ui_zoom(pct: i32) = "namb_set_ui_zoom"
     fn chain_clear() = "namb_chain_clear"
+    // Pedals wired up from parts (pedal.blood); a pedal travels as text.
+    fn pedal_starters(mut buf: [u8]) -> u64 = "namb_pedal_starters"
+    fn pedal_starter(index: i32, mut buf: [u8]) -> u64 = "namb_pedal_starter"
+    fn pedal_insert(row: i32, col: i32, text: [u8]) -> i32 = "namb_pedal_insert"
+    fn pedal_text(index: i32, mut buf: [u8]) -> u64 = "namb_pedal_text"
+    fn pedal_set(index: i32, text: [u8]) -> i32 = "namb_pedal_set"
+    fn pedal_examine(text: [u8], mut buf: [u8]) -> u64 = "namb_pedal_examine"
+    fn pedal_files(mut buf: [u8]) -> u64 = "namb_pedal_files"
+    fn pedal_read(path: [u8], mut buf: [u8]) -> u64 = "namb_pedal_read"
+    fn pedal_save(text: [u8]) -> i32 = "namb_pedal_save"
+    fn pedal_export(text: [u8], path: [u8]) -> i32 = "namb_pedal_export"
+    fn pedal_import(path: [u8], mut buf: [u8]) -> u64 = "namb_pedal_import"
     fn block_set(index: i32, param: i32, value: f64) = "namb_block_set"
     fn block_get(index: i32, param: i32) -> f64 = "namb_block_get"
     fn block_label(index: i32, title: [u8], gear: [u8]) = "namb_block_label"
@@ -60,6 +72,11 @@ pub extern service Namb {
     fn presets_dir(mut buf: [u8]) -> u64 = "namb_presets_dir"
     fn get_param(id: i32) -> f64 = "namb_get_param"
     fn load_di(path: [u8]) -> i32 = "namb_load_di"
+    fn link_sync() = "namb_link_sync"
+    fn riff(index: i32) -> i32 = "namb_riff"
+    fn pedal_watch(index: i32) = "namb_pedal_watch"
+    fn pedal_live(mut buf: [u8]) -> u64 = "namb_pedal_live"
+    fn riff_playing() -> i32 = "namb_riff_playing"
     fn device_count(capture: i32) -> i32 = "namb_device_count"
     fn device_name(capture: i32, index: i32, mut buf: [u8]) -> u64 = "namb_device_name"
     fn audio_pref_rate() -> i32 = "namb_audio_pref_rate"
@@ -155,6 +172,8 @@ pub const B_TONE: i32 = 9
 pub const B_LOW_CUT_HZ: i32 = 10
 pub const B_HIGH_CUT_HZ: i32 = 11
 pub const B_PREDELAY_MS: i32 = 12
+/// + 0..7: the knobs on the face of a pedal wired up here.
+pub const B_KNOB: i32 = 13
 // The grid, as in `namb.h`: 4 rows of 8 slots.
 pub const ROWS: u64 = 4
 pub const COLS: u64 = 8
@@ -204,6 +223,25 @@ priv fn read_text(fill: |mut [u8]| -> u64) -> str {
     let len = std.num.min<u64>(n, TEXT_CAP)
     std.text.from_utf8(buf.slice(0, len)) ?? ""
 }
+
+/// The same for texts that may be long: a pedal with all its parts, or the engine's report on it.
+priv const LONG_TEXT_CAP: u64 = 131072
+
+priv fn read_long_text(fill: |mut [u8]| -> u64) -> str {
+    let buf = Vec.filled<u8>(LONG_TEXT_CAP, 0u8)
+    let n = fill(mut buf)
+    let len = std.num.min<u64>(n, LONG_TEXT_CAP)
+    std.text.from_utf8(buf.slice(0, len)) ?? ""
+}
+
+pub fn pedal_starters_text() -> str needs { Namb } { read_long_text { mut b => Namb.pedal_starters(mut b) } }
+pub fn pedal_starter_text(ix: u64) -> str needs { Namb } { read_long_text { mut b => Namb.pedal_starter(ix.to_i32(), mut b) } }
+pub fn pedal_block_text(ix: u64) -> str needs { Namb } { read_long_text { mut b => Namb.pedal_text(ix.to_i32(), mut b) } }
+pub fn pedal_files_text() -> str needs { Namb } { read_long_text { mut b => Namb.pedal_files(mut b) } }
+pub fn pedal_file_text(path: str) -> str needs { Namb } { read_long_text { mut b => Namb.pedal_read(std.bytes.of_str(path), mut b) } }
+/// The open pedal as it plays (`namb_pedal_live`).
+pub fn pedal_live_text() -> str needs { Namb } { read_text { mut b => Namb.pedal_live(mut b) } }
+pub fn pedal_report_text(text: str) -> str needs { Namb } { read_long_text { mut b => Namb.pedal_examine(std.bytes.of_str(text), mut b) } }
 
 /// Paths from the native file picker (Linux), one per line: `.None` when cancelled or when
 /// there is no picker.

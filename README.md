@@ -139,6 +139,18 @@ then: EQ → output gain → limiter
 - The models run at 48 kHz. The interface runs at the sample rate you pick (it is set on the device), and audio is converted between the two. The buffer size is yours to pick, from 16 to 2048 samples. Blocks are swapped without the audio thread allocating or locking.
 
 
+## Build your own pedal
+
+**Build a pedal** in the block picker opens the pedal designer. What you draw is what you hear: the engine works out the circuit's voltages as you play.
+
+- **Easy** lines up ready-made pieces: Boost, Warmth, Overdrive, Distortion, Fuzz, Bass, Tone, Scoop, Volume, Delay and Reverb. Drag them into the row, along it to change their order, and out of it to take them away, or tap one to add it. Each has the controls it needs (an Overdrive has Drive, Body, Tone and Level; a Fuzz has a Bias that starves it until it sputters) and most have a few flavours, and there are complete pedals to start from.
+- **Circuit** is a schematic: resistors, capacitors, coils, knobs, switches, diodes, transistors, op-amps, delay chips and reverb units, wired however you like. An Easy pedal opens here too, as the circuit it is.
+- **Delay** has Time, Repeats, Tone and Mix, as an **Echo** (up to 0.6 s), a **Slapback** or a **Double**. In Circuit it is a chip (PT2399, MN3205 or MN3207) whose time is set by a resistor from its Time pin to ground; longer is darker, as on the real ones.
+- **Reverb** has Decay, Tone and Mix, as a **Spring**, a **Plate** or a **Hall**. In Circuit it is a unit with those three types, and a resistor from its Decay pin to ground sets how long it rings on (up to 4 s, or 8 s for the Hall).
+- **Hear it with** plays a guitar or bass sample through the pedal while you work on it.
+- The graphs follow what you play: **Tone** shows how the pedal shapes the lows and highs, with what is coming out right now behind it, and **What you hear** shows the note going in and coming out. In silence it draws a trial note instead.
+- **Save to my pedals** keeps it in `~/Music/NAM Blood/Pedals`, for any rig. **Export…** writes it to a `.nbpedal` file to pass on, and **Import…**, in the list that **Build a pedal** and **Open…** show, adds the files others give you. An imported pedal never replaces one of yours: it gets a number if the name is taken. Presets carry their pedals with them.
+
 ## Tempo and metronome
 
 The footer holds the tempo the metronome and the drums play at. Click **TAP** in time (four taps or more settle it), scroll over the number (a trackpad moves it gently), use the arrows beside **BPM**, or click the number and type one (40–240). **METRONOME ▶** starts a click: a higher one on the downbeat, and four lights for the beat. Its level shows beside it; click the dB to type one. The click plays on the drums' bus, so it isn't muted by the tuner and doesn't go through the guitar's effects. With the drums playing it keeps their bar, and in a DAW it follows the transport: the DAW's tempo and its beats, clicking only while the DAW plays.
@@ -201,5 +213,6 @@ The first build fetches the plugin SDKs (`make plugin-deps`: CLAP, clap-wrapper,
 - `src/` — Blood UI (`main.blood`, `drums.blood`, `tuner.blood`, `midi.blood`, `widgets.blood`, `t3k.blood`, `engine.blood`), tests, and `snapshot.blood` (renders the window to PNG: `./build/snapshot out.png [demo|live|picker|split|menu|in|drums|sounds|drumfx|midi|tuner|metro]`; the README's pictures come from it, with made-up data).
 - `native/` — engine (`namb_engine.cpp`, drum machine in `namb_drums.h`, metronome in `namb_metro.h`, MIDI mappings in `namb_midi.h`, pitch detection in `namb_tuner.h`, per-system folders in `namb_paths.h`, Linux file dialogs in `namb_dialog.cpp`, the updater in `namb_update.cpp` with its public key in `namb_update_key.h`, the Lumary Labs wordmark in `namb_logo.h`), TONE3000 client (`t3k.cpp`, with each system's HTTPS, credential store and image decoding in `t3k_plat_mac.mm`, `t3k_plat_win.cpp` and `t3k_plat_linux.cpp`), CLI renderer (`namb_cli.c`: `namb_cli IN.wav OUT.wav BLOCK...`, `--preset`, `--presets`, `--devices`).
 - `assets/drums/` — the drum kit's samples and its license.
+- `assets/riffs/` — the guitar and bass samples the pedal designer plays, and their license (`make riffs` builds them).
 - `tools/` — `release.sh` (macOS release), `homebrew.sh` (the Homebrew cask), `build_linux.sh` and `linux/Dockerfile`, `build_windows.ps1`, the drum kit builder and test helpers.
 - `third_party/` — NeuralAmpModelerCore, miniaudio, Blood sources.

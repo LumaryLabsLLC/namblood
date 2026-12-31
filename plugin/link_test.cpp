@@ -6,6 +6,9 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 static int failures = 0;
@@ -92,6 +95,100 @@ int main(int argc, char** argv)
     CHECK(namb_chain_count() == 0, "removes it in the plugin");
   }
 
+  // The pedal designer's samples play in the plugin.
+  {
+    auto in_plugin = [&] {
+      namb_instance_use(plugin);
+      const int r = namb_riff_playing();
+      namb_instance_use(editor);
+      return r;
+    };
+    namb_instance_use(editor);
+    CHECK(namb_riff(4) == 0, "the editor starts a sample");
+    settle(srv, 200);
+    CHECK(in_plugin() == 4, "and the plugin plays it");
+    namb_riff(-1);
+    settle(srv, 200);
+    CHECK(in_plugin() == -1, "until the editor stops it");
+  }
+
+  // A pedal wired up in the editor plays in the plugin, knobs and rewiring included.
+  {
+    namb_instance_use(editor);
+    std::vector<uint8_t> boost(size_t(namb_pedal_starter(1, nullptr, 0))), drive(size_t(namb_pedal_starter(2, nullptr, 0)));
+    namb_pedal_starter(1, boost.data(), boost.size());
+    namb_pedal_starter(2, drive.data(), drive.size());
+    auto name_in_plugin = [&] {
+      namb_instance_use(plugin);
+      std::vector<uint8_t> t(size_t(namb_pedal_text(0, nullptr, 0)));
+      namb_pedal_text(0, t.data(), t.size());
+      namb_instance_use(editor);
+      return std::string(t.begin(), t.end());
+    };
+    CHECK(namb_pedal_insert(0, 0, boost.data(), boost.size()) == 0, "the editor adds a pedal");
+    namb_history_commit();
+    settle(srv, 400);
+    CHECK(name_in_plugin().find("name Clean boost") != std::string::npos, "and the plugin plays it");
+    namb_block_set(0, NAMB_B_KNOB, 8.0);
+    settle(srv, 200);
+    CHECK(name_in_plugin().find(" 0 8 Gain") != std::string::npos, "its knobs reach the plugin");
+    CHECK(namb_pedal_set(0, drive.data(), drive.size()) == 0, "the editor rewires it");
+    namb_history_commit();
+    settle(srv, 400);
+    CHECK(name_in_plugin().find("name Soft drive") != std::string::npos, "and the plugin follows");
+
+    // The editor watches it play in the plugin.
+    {
+      namb_host_start(plugin, 48000, 128);
+      namb_pedal_watch(0);
+      settle(srv, 200);
+      auto play = [&] {
+        namb_instance_use(plugin);
+        static double at = 0;
+        float in[128], l[128], r[128];
+        for (int k = 0; k < 60; ++k)
+        {
+          for (float& x : in)
+            x = float(0.1 * std::sin(at += 2 * M_PI * 196 / 48000));
+          namb_host_process(plugin, in, l, r, 128);
+        }
+        namb_instance_use(editor);
+      };
+      auto live = [] {
+        std::vector<uint8_t> t(8192);
+        const size_t n = size_t(namb_pedal_live(t.data(), t.size()));
+        return std::string(t.begin(), t.begin() + long(std::min(n, t.size())));
+      };
+      std::string seen;
+      for (int i = 0; i < 20 && seen.find("spec\t") == std::string::npos; ++i)
+      {
+        play();
+        settle(srv, 60);
+        seen = live();
+      }
+      CHECK(seen.find("\nin\t") != std::string::npos && seen.find("\nspec\t") != std::string::npos, "the editor sees the pedal play in the plugin");
+      namb_pedal_watch(-1);
+      settle(srv, 200);
+      namb_host_stop(plugin);
+    }
+
+    // On the board nothing is a step in the history yet, and it is still heard.
+    CHECK(namb_pedal_set(0, boost.data(), boost.size()) == 0, "a change on the board");
+    settle(srv, 200);
+    CHECK(name_in_plugin().find("name Clean boost") != std::string::npos, "is heard in the plugin at once");
+    namb_chain_clear();
+    namb_link_sync();
+    settle(srv, 300);
+    CHECK(name_in_plugin().empty(), "so is taking the pedal away");
+    CHECK(namb_pedal_insert(0, 0, drive.data(), drive.size()) == 0, "and putting one there");
+    namb_link_sync();
+    settle(srv, 300);
+    CHECK(name_in_plugin().find("name Soft drive") != std::string::npos, "before it is done");
+    namb_chain_clear();
+    namb_history_commit();
+    settle(srv, 300);
+  }
+
   // The drums: a groove picked and a step set in the editor play in the plugin.
   namb_instance_use(editor);
   CHECK(namb_drum_groove_load(1) == 0, "the editor picks a groove");
@@ -123,6 +220,25 @@ int main(int argc, char** argv)
   usleep(100000);
   const int echo = namb_link_pump(srv);
   CHECK(echo == 0, "without echoing back as a change");
+
+  // An editor that goes without a word (a crash) leaves no sample playing.
+  {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "another editor links");
+    const std::string line = "{\"t\":\"rf\",\"i\":1}\n";
+    CHECK(::write(fd, line.data(), line.size()) == ssize_t(line.size()), "and starts a sample");
+    settle(srv, 300);
+    namb_instance_use(plugin);
+    const int on = namb_riff_playing();
+    ::close(fd);
+    settle(srv, 300);
+    namb_instance_use(plugin);
+    CHECK(on == 1 && namb_riff_playing() == -1, "which stops when it is gone");
+    namb_instance_use(editor);
+  }
 
   namb_link_close(srv);
   usleep(200000);

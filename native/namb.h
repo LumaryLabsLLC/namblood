@@ -141,13 +141,16 @@ enum {
   NAMB_B_LOW_CUT_HZ = 10,   // high-pass, 20 (off) .. 1000 Hz
   NAMB_B_HIGH_CUT_HZ = 11,  // low-pass, 1000 .. 20000 (off) Hz
   NAMB_B_PREDELAY_MS = 12,  // delay before the processed signal, 0..250 ms
-  NAMB_B_COUNT = 13
+  // The knobs and switches on the face of a designed pedal, 0..10 (a switch: 0 up, 10 down).
+  NAMB_B_KNOB = 13,         // + the knob's place, 0..23
+  NAMB_B_COUNT = 37
 };
+#define NAMB_PEDAL_KNOBS 24
 
 int32_t namb_chain_count(void);
 // Loads a file into a new block in the slot of block `index` (moving that block and the ones
 // after it right), or after row 1's last block (-1 or past the end). A .wav becomes an IR
-// block, anything else a NAM block. Returns the new block's index, or -1 on error.
+// block, a .nbpedal a designed pedal, anything else a NAM block. Returns the new block's index, or -1 on error.
 int32_t namb_chain_insert(int32_t index, const uint8_t* path, size_t len);
 // Loads a file into an existing block, keeping its settings. Returns 0 or -1.
 int32_t namb_chain_replace(int32_t index, const uint8_t* path, size_t len);
@@ -164,15 +167,43 @@ void namb_block_set(int32_t index, int32_t param, double value);
 double namb_block_get(int32_t index, int32_t param);
 // A label for the block (such as a TONE3000 tone title) and its gear type (amp, pedal, ...).
 void namb_block_label(int32_t index, const uint8_t* title, size_t title_len, const uint8_t* gear, size_t gear_len);
-// The block as "key=value\n" lines: kind (nam|ir), name, title, gear, file, uid, row, col,
+// The block as "key=value\n" lines: kind (nam|ir|pedal), name, title, gear, file, uid, row, col,
 // live (1 when the signal reaches its slot), image, long, architecture,
-// gear_make, gear_model, gear_type, modeled_by, tone_type, loudness_db, sample_rate.
+// gear_make, gear_model, gear_type, modeled_by, tone_type, loudness_db, sample_rate. A designed
+// pedal has color, and knob0 .. knob23 for the places in use: "k" (knob) or "s" (switch), then its name.
 // The TONE3000 photo shown for a block (an https URL; anything else clears it).
 void namb_block_image(int32_t index, const uint8_t* url, size_t url_len);
 // The TONE3000 tone a block came from and its uploader's username (0 and "" when unknown);
 // shown by namb_block_info as tone_id and creator, and kept in presets.
 void namb_block_source(int32_t index, int64_t tone_id, const uint8_t* creator, size_t creator_len);
 uint64_t namb_block_info(int32_t index, uint8_t* buf, size_t cap);
+
+// Pedals the player wires up from parts. A pedal is text (namb_circuit.h's `write`), lives in a
+// block like a capture does, and travels inside presets. Files are ~/Music/NAM Blood/Pedals/*.nbpedal.
+uint64_t namb_pedal_starters(uint8_t* buf, size_t cap);              // "name\tabout\ttype" lines
+uint64_t namb_pedal_starter(int32_t index, uint8_t* buf, size_t cap); // its text
+int32_t namb_pedal_insert(int32_t row, int32_t col, const uint8_t* text, size_t len); // as namb_slot_insert
+uint64_t namb_pedal_text(int32_t index, uint8_t* buf, size_t cap);   // block `index`'s, knobs as they are now
+int32_t namb_pedal_set(int32_t index, const uint8_t* text, size_t len); // rewires it as it plays; 0 or -1
+// Listens in on block `index` as it plays (-1: on none), and what there is to see of it now, as
+// tab-separated lines: level VOLTS_IN VOLTS_OUT, both 0 in silence and then nothing else; in and
+// out, two periods of the note, 120 points in volts; spec, the output's 60 bands in dB (over 1 V)
+// from 30 Hz to 15 kHz.
+void namb_pedal_watch(int32_t index);
+uint64_t namb_pedal_live(uint8_t* buf, size_t cap);
+// Tries a pedal out, offline. Tab-separated lines: playable 0|1; load PERCENT; error|note PART TEXT
+// (PART 0 when it is about no single part); curve, 60 levels in dB from 30 Hz to 15 kHz; in and
+// out, two periods of a 220 Hz note in volts; echo PART MS, how late a delay chip is; tail PART
+// SECONDS, how long a reverb unit rings on; volt PART PIN VOLTS, at rest.
+uint64_t namb_pedal_examine(const uint8_t* text, size_t len, uint8_t* buf, size_t cap);
+uint64_t namb_pedal_files(uint8_t* buf, size_t cap);                      // the saved ones, "name\tpath" lines
+uint64_t namb_pedal_read(const uint8_t* path, size_t len, uint8_t* buf, size_t cap); // 0 on error
+int32_t namb_pedal_save(const uint8_t* text, size_t len);            // under its own name; 0 or -1
+// Puts a pedal in a file of the player's choosing, to pass on. 0 or -1.
+int32_t namb_pedal_export(const uint8_t* text, size_t len, const uint8_t* path, size_t path_len);
+// Puts a copy of someone's pedal among the saved ones and tells its path; 0 on error. It never takes
+// another's place: when its name is in use it gets a number, unless that one is the very same pedal.
+uint64_t namb_pedal_import(const uint8_t* path, size_t len, uint8_t* buf, size_t cap);
 
 // Presets. A NAM Blood preset (.nbpreset) is JSON listing the global settings and each block's
 // file and settings. Loading also takes a TONE3000 plugin preset (.t3kpreset), whose models
@@ -190,6 +221,13 @@ uint64_t namb_presets(uint8_t* buf, size_t cap);
 // DI (dry guitar) file to loop through the rig instead of live input.
 int32_t namb_load_di(const uint8_t* path, size_t len);
 int32_t namb_has_di(void);
+
+// The pedal designer's riffs (assets/riffs): short loops of dry guitar and bass that play in
+// place of the input, whatever the source is set to. Not part of the rig: never saved, never
+// rendered. 0 to NAMB_RIFFS - 1 starts one from its beginning, -1 goes back to the input.
+enum { NAMB_RIFFS = 6 }; // picking, strumming, rock, lead (guitar), groove, driving (bass)
+int32_t namb_riff(int32_t index); // 0, or -1 when it cannot be played
+int32_t namb_riff_playing(void);  // which one, -1 for none
 
 // Devices. capture = 1 for inputs, 0 for outputs.
 int32_t namb_device_count(int32_t capture);
@@ -275,6 +313,7 @@ void namb_host_reset(void* inst);            // audio thread
 int32_t namb_host_latency(void* inst);   // frames at the host rate
 void namb_host_process(void* inst, const float* in, float* out_l, float* out_r, int32_t frames);
 double namb_instance_meter(void* inst, int32_t id); // any thread
+uint64_t namb_instance_pedal_live(void* inst, uint8_t* buf, size_t cap); // namb_pedal_live, 0 when nobody watches
 void namb_instance_set_param(void* inst, int32_t id, double value); // any thread
 double namb_instance_get_param(void* inst, int32_t id);
 uint64_t namb_state(uint8_t* buf, size_t cap);      // the current rig, as preset JSON
@@ -287,7 +326,8 @@ void namb_history_reset(void);
 // and meters come from it.
 enum { NAMB_LINK_PARAM = 1, NAMB_LINK_BLOCK = 2, NAMB_LINK_ROUTE = 3, NAMB_LINK_STATE = 4,
        NAMB_LINK_DRUMS = 5, NAMB_LINK_DRUM_FILL = 6, NAMB_LINK_DRUM_HIT = 7, NAMB_LINK_MIDI = 8,
-       NAMB_LINK_MIDI_LEARN = 9, NAMB_LINK_SOUNDS = 10 };
+       NAMB_LINK_MIDI_LEARN = 9, NAMB_LINK_SOUNDS = 10, NAMB_LINK_RIFF = 11, NAMB_LINK_PEDAL = 12,
+       NAMB_LINK_WATCH = 13 };
 int32_t namb_link_connect(const uint8_t* path, size_t len); // 0 linked
 int32_t namb_linked(void);
 uint64_t namb_link_arg(uint8_t* buf, size_t cap); // the --link path the app was opened with
@@ -295,8 +335,12 @@ void namb_window_front(void);                      // activate the app and raise
 // Main thread, often: applies what the plugin sent. Bits: 1 the rig changed, 2 the link closed,
 // 4 bring the window to the front.
 int32_t namb_link_poll(void);
+// Sends the plugin the whole rig now, for a change that is no step in the history yet (a pedal on
+// the board). Models it has loaded are kept.
+void namb_link_sync(void);
 void namb_link_note(int32_t kind, int32_t a, int32_t b, double value); // engine hook
 int32_t namb_link_remote_meter(int32_t id, double* out);
+int64_t namb_link_remote_live(uint8_t* buf, size_t cap); // -1 when there is no plugin
 uint64_t namb_link_host(uint8_t* buf, size_t cap); // the DAW's name, as the plugin reports it
 
 // Plugin side: one server per instance. `wake` is called (from the link thread) when messages

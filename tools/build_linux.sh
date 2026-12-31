@@ -44,6 +44,7 @@ run "blood build namblood.main -o build/namblood"
 rm -rf "$OUT" && mkdir -p "$OUT"
 cp build/namblood "$OUT/namblood"
 cp -R assets/drums "$OUT/drums"
+cp -R assets/riffs "$OUT/riffs"
 cp icon/NAM-Blood-icon.png "$OUT/NAMBlood-icon.png"
 cat > "$OUT/install.sh" <<'EOF'
 #!/bin/sh
@@ -53,8 +54,8 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 dest="$HOME/.local/share/nam-blood"
 mkdir -p "$dest" "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/512x512/apps"
-rm -rf "$dest/drums"
-cp -R "$here/namblood" "$here/drums" "$here/NAMBlood-icon.png" "$dest/"
+rm -rf "$dest/drums" "$dest/riffs"
+cp -R "$here/namblood" "$here/drums" "$here/riffs" "$here/NAMBlood-icon.png" "$dest/"
 ln -sf "$dest/namblood" "$HOME/.local/bin/namblood"
 cp "$here/NAMBlood-icon.png" "$HOME/.local/share/icons/hicolor/512x512/apps/nam-blood.png"
 cat > "$HOME/.local/share/applications/nam-blood.desktop" <<DESK

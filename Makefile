@@ -65,10 +65,15 @@ BLOOD_SRC := $(wildcard src/*.blood) package.blood
 drumkit:
 	python3 -I tools/build_drumkit.py third_party/bigrusty assets/drums
 
+# The pedal designer's riffs (assets/riffs) from Karoryfer's guitar and bass notes (CC0): fetches
+# about 45 MB of them the first time; needs ffmpeg.
+riffs:
+	python3 -I tools/build_riffs.py third_party/riffs assets/riffs
+
 release:
 	sh tools/release.sh
 
-.PHONY: release drumkit plugin-deps plugin plugin-install plugin-test link-test all lib run app cli test clean deps
+.PHONY: circuit-test release drumkit riffs plugin-deps plugin plugin-install plugin-test link-test all lib run app cli test clean deps
 
 all: $(APP_BIN)
 
@@ -102,7 +107,7 @@ $(OBJDIR)/nam/%.o: $(NAM)/NAM/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(OBJDIR)/namb_engine.o: native/namb_engine.cpp native/namb.h native/namb_drums.h native/namb_paths.h native/namb_logo.h
+$(OBJDIR)/namb_engine.o: native/namb_engine.cpp native/namb.h native/namb_drums.h native/namb_paths.h native/namb_logo.h native/namb_circuit.h native/namb_pedals.h native/namb_scope.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -163,6 +168,7 @@ app: $(APP_BIN)
 	cp icon/NAM-Blood-icon.icns "$(APP)/Contents/Resources/NAMBlood.icns"
 	cp icon/NAM-Blood-icon.png "$(APP)/Contents/Resources/NAMBlood-icon.png"
 	cp -R assets/drums "$(APP)/Contents/Resources/drums"
+	cp -R assets/riffs "$(APP)/Contents/Resources/riffs"
 	codesign --force $(SIGN_FLAGS) --sign "$(SIGN_ID)" --entitlements assets/namblood.entitlements "$(APP)"
 	@echo "built $(APP)"
 
@@ -173,7 +179,7 @@ plugin: $(LIB)
 	cmake --build build/plugin -j 10
 	@mkdir -p "build/plugin/plugins/NAM Blood.component/Contents/Resources"
 	cp plugin/resources/NAMBlood-icon.png "build/plugin/plugins/NAM Blood.component/Contents/Resources/"
-	@for p in "NAM Blood.clap" "NAM Blood.vst3" "NAM Blood.component"; do rm -rf "build/plugin/plugins/$$p/Contents/Resources/drums"; mkdir -p "build/plugin/plugins/$$p/Contents/Resources"; cp -R assets/drums "build/plugin/plugins/$$p/Contents/Resources/drums"; done
+	@for p in "NAM Blood.clap" "NAM Blood.vst3" "NAM Blood.component"; do mkdir -p "build/plugin/plugins/$$p/Contents/Resources"; for a in drums riffs; do rm -rf "build/plugin/plugins/$$p/Contents/Resources/$$a"; cp -R assets/$$a "build/plugin/plugins/$$p/Contents/Resources/$$a"; done; done
 	@# The AU's component list comes from clap-wrapper's build helper; a relink can drop it.
 	cp build/plugin/nam-blood_auv2-build-helper-output/auv2_Info.plist "build/plugin/plugins/NAM Blood.component/Contents/Info.plist"
 	@for p in "NAM Blood.clap" "NAM Blood.vst3" "NAM Blood.component"; do codesign --force $(SIGN_FLAGS) --sign "$(SIGN_ID)" "build/plugin/plugins/$$p"; done
@@ -205,7 +211,21 @@ plugin-test: plugin build/plugin/test_host
 	@test -n "$(CAPTURE)" || (echo "give a capture: make plugin-test CAPTURE=/path/to/capture.nam" && false)
 	build/plugin/test_host "build/plugin/plugins/NAM Blood.clap" "$(CAPTURE)"
 
-test: build/namb_cli
+# The pedal circuit engine: against theory, and with circuits wired at random.
+build/circuit_test: native/circuit_test.cpp native/namb_circuit.h native/namb_pedals.h
+	@mkdir -p build
+	$(CXX) -std=c++20 $(STDLIB) $(OPT) -fno-math-errno $< -o $@
+
+build/pedal_test: native/pedal_test.cpp $(LIB)
+	$(CXX) -std=c++20 $(STDLIB) -O2 -Inative $< $(LIB) $(FRAMEWORKS) -o $@
+
+circuit-test: build/circuit_test build/pedal_test
+	./build/circuit_test
+	./build/circuit_test random 8
+	rm -rf build/test_home && mkdir -p build/test_home
+	cd build/test_home && HOME="$$PWD" ../pedal_test
+
+test: build/namb_cli circuit-test
 	$(BLOOD) test
 	./build/namb_cli assets/test_di.wav build/test_out.wav $(NAM)/example_models/wavenet.nam
 

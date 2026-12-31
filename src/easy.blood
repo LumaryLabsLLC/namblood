@@ -1,0 +1,1331 @@
+namespace namblood
+
+// Easy: a pedal as a row of ready-made pieces, each with the knobs that suit it. The pieces are drawn as a real
+// circuit, part by part, so everything that plays, saves and edits a circuit works on them, and
+// the player can open it up and carry on from there.
+
+@derive(Copy, Eq, Show)
+pub struct PdPiece {
+    pub id: u64 = 0
+    pub kind: u64 = PC_BOOST
+    /// Which of its characters it has (`pc_styles`).
+    pub style: u64 = 0
+}
+
+/// A piece in the hand: a new one from the list (`id` 0), or one of the row.
+@derive(Copy, Eq, Show)
+pub struct PcGrab {
+    pub kind: u64 = PC_BOOST
+    pub id: u64 = 0
+    /// Where what was grabbed stood in the window, and how far it has come.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    /// Where the pointer took hold of it.
+    pub px: f32 = 0.0
+    pub py: f32 = 0.0
+    /// Its place among the others if it were let go now; none away from the row.
+    pub at: Option<u64> = .None
+}
+
+/// How far the pointer goes before a press on a piece is a drag.
+pub const PC_SLACK: f32 = 6.0
+pub const PC_BOOST: u64 = 0
+pub const PC_WARM: u64 = 1
+pub const PC_DRIVE: u64 = 2
+pub const PC_DIST: u64 = 3
+pub const PC_FUZZ: u64 = 4
+pub const PC_BASS: u64 = 5
+pub const PC_TONE: u64 = 6
+pub const PC_SCOOP: u64 = 7
+pub const PC_VOLUME: u64 = 8
+pub const PC_DELAY: u64 = 9
+pub const PC_REVERB: u64 = 10
+pub const PC_COUNT: u64 = 11
+
+/// Six of the largest still fit the parts a pedal can have.
+pub const PC_MAX: u64 = 6
+
+pub fn pc_id(kind: u64) -> str {
+    let all: Vec<str> = ["boost", "warm", "drive", "dist", "fuzz", "bass", "tone", "scoop", "volume", "delay", "reverb"]
+    all[kind % PC_COUNT].clone()
+}
+
+pub fn pc_of(id: str) -> Option<u64> {
+    for k in 0..PC_COUNT { if pc_id(k) == id { return .Some(k) } }
+    .None
+}
+
+pub fn pc_title(kind: u64) -> str {
+    let all: Vec<str> = ["Boost", "Warmth", "Overdrive", "Distortion", "Fuzz", "Bass", "Tone", "Scoop", "Volume", "Delay", "Reverb"]
+    all[kind % PC_COUNT].clone()
+}
+
+pub fn pc_about(kind: u64) -> str {
+    let all: Vec<str> = [
+        "Makes the guitar louder and leaves its tone alone. Put it before a drive to push it harder."
+        "A gentle preamp that thickens the sound and rounds it off when you dig in."
+        "Smooth, singing grit that follows how hard you play."
+        "Tighter and harder than overdrive, for crunch and heavy rhythm."
+        "Thick, buzzing and a little wild. It likes to come first."
+        "How much low end gets through. Turn it down before a drive to keep it tight."
+        "Turn it down for darker, up for brighter."
+        "Takes out the middle for a big, hollow sound. The knob leans it dark or bright."
+        "How loud the pedal is. It belongs at the end."
+        "Plays it back to you a moment later, again and again, softer each time. It likes to come after a drive."
+        "Puts the guitar in a space that rings on after each note. It likes to come last, just before the Volume."
+    ]
+    all[kind % PC_COUNT].clone()
+}
+
+/// Its knobs, in the order they have on the pedal's face: the name, what turning it up does, and
+/// where a new one starts. No piece has more than four, so six pieces always fit the face.
+pub fn pc_dials(kind: u64) -> Vec<PcDial> {
+    if kind == PC_BOOST {
+        return [PcDial { name: "Boost", more: "Louder", start: 5.0 }, PcDial { name: "Bass", more: "More low end; 5 leaves it alone", start: 5.0 }, PcDial { name: "Treble", more: "More top end; 5 leaves it alone", start: 5.0 }]
+    }
+    if kind == PC_WARM {
+        return [PcDial { name: "Warmth", more: "Thicker, and rounds off sooner", start: 5.0 }, PcDial { name: "Tone", more: "Brighter", start: 7.0 }, PcDial { name: "Level", more: "Louder, just as warm", start: 8.0 }]
+    }
+    if kind == PC_DRIVE {
+        return [PcDial { name: "Drive", more: "More grit", start: 5.0 }, PcDial { name: "Body", more: "More low end in the grit", start: 3.0 }, PcDial { name: "Tone", more: "Brighter", start: 6.0 }, PcDial { name: "Level", more: "Louder, just as gritty", start: 7.0 }]
+    }
+    if kind == PC_DIST {
+        return [PcDial { name: "Dist", more: "Harder and longer notes", start: 5.0 }, PcDial { name: "Tight", more: "Less low end goes in, so fast riffs stay clear", start: 4.0 }, PcDial { name: "Tone", more: "Brighter", start: 5.0 }, PcDial { name: "Level", more: "Louder, just as hard", start: 7.0 }]
+    }
+    if kind == PC_FUZZ {
+        return [PcDial { name: "Fuzz", more: "More buzz", start: 8.0 }, PcDial { name: "Bias", more: "Starves it: sputters and dies like an old battery", start: 5.0 }, PcDial { name: "Tone", more: "Brighter", start: 7.0 }, PcDial { name: "Level", more: "Louder, just as fuzzy", start: 8.0 }]
+    }
+    if kind == PC_BASS { return [PcDial { name: "Bass", more: "More low end gets through", start: 7.0 }, PcDial { name: "Below", more: "Where the low end begins", start: 5.0 }] }
+    if kind == PC_TONE { return [PcDial { name: "Tone", more: "Brighter", start: 6.0 }, PcDial { name: "Above", more: "Where the top end begins", start: 5.0 }] }
+    if kind == PC_SCOOP { return [PcDial { name: "Shape", more: "Leans from dark to bright", start: 5.0 }, PcDial { name: "Depth", more: "Takes more of the middle out", start: 8.0 }] }
+    if kind == PC_DELAY {
+        return [PcDial { name: "Time", more: "The echo comes later", start: 5.0 }, PcDial { name: "Repeats", more: "More of them", start: 4.0 }, PcDial { name: "Tone", more: "Brighter; down, each one is darker than the last", start: 8.0 }, PcDial { name: "Mix", more: "Louder echoes", start: 5.0 }]
+    }
+    if kind == PC_REVERB {
+        return [PcDial { name: "Decay", more: "Rings on for longer", start: 4.0 }, PcDial { name: "Tone", more: "Brighter", start: 7.0 }, PcDial { name: "Mix", more: "More of the space, less close by", start: 5.0 }]
+    }
+    [PcDial { name: "Volume", more: "Louder", start: 7.0 }]
+}
+
+/// One knob of a piece.
+@derive(Eq, Show)
+pub struct PcDial {
+    pub name: str = ""
+    pub more: str = ""
+    pub start: f32 = 5.0
+}
+
+pub fn pc_knobs(kind: u64) -> u64 { pc_dials(kind).len() }
+
+/// How many a row of pieces has together, and with that the place where the next one's start.
+pub fn pc_faces(pieces: Vec<PdPiece>) -> u64 {
+    let n: u64 = 0
+    for p in pieces { n += pc_knobs(p.kind) }
+    n
+}
+
+/// The place of piece `ix`'s first knob on the face.
+pub fn pc_first(pieces: Vec<PdPiece>, ix: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..ix { n += pc_knobs(pieces[i].kind) }
+    n
+}
+
+/// Whether one more of this kind fits the row and the face.
+pub fn pc_fits(d: PdDesign, kind: u64) -> bool { d.pieces.len() < PC_MAX && pc_faces(d.pieces) + pc_knobs(kind) <= PD_FACE }
+
+/// What its knob `n` says.
+pub fn pc_knob(kind: u64, n: u64) -> str {
+    let all = pc_dials(kind)
+    all[n % all.len()].name.clone()
+}
+
+priv fn pc_start(kind: u64, n: u64) -> f32 {
+    let all = pc_dials(kind)
+    all[n % all.len()].start
+}
+
+/// The characters a piece can have, as "Name\tsays"; none when there is only one.
+pub fn pc_styles(kind: u64) -> Vec<PdEntry> {
+    if kind == PC_DRIVE || kind == PC_DIST {
+        return [PdEntry { name: "Classic", more: "Even and familiar" }, PdEntry { name: "Vintage", more: "Softer, breaks up sooner" }, PdEntry { name: "Open", more: "Louder, more punch" }]
+    }
+    if kind == PC_FUZZ { return [PdEntry { name: "Round", more: "Full and woolly" }, PdEntry { name: "Sharp", more: "Thin and cutting" }] }
+    if kind == PC_DELAY { return [PdEntry { name: "Echo", more: "Up to 0.6 seconds" }, PdEntry { name: "Slapback", more: "Short and dark" }, PdEntry { name: "Double", more: "Like two guitars" }] }
+    if kind == PC_REVERB { return [PdEntry { name: "Spring", more: "Splashy, as in old amps" }, PdEntry { name: "Plate", more: "Smooth and bright" }, PdEntry { name: "Hall", more: "Large and slow to fade" }] }
+    if kind == PC_BOOST { return [PdEntry { name: "Full", more: "All of it, louder" }, PdEntry { name: "Treble", more: "Lifts the top, cuts the lows" }] }
+    []
+}
+
+/// The diode behind each character of the two drives.
+priv fn pc_diode(style: u64) -> str {
+    let all: Vec<str> = ["1N4148", "1N34A", "LED"]
+    all[style % 3].clone()
+}
+
+/// The chip behind each character of the delay, and how far its Time goes.
+priv fn pc_chip(style: u64) -> (str, f64) {
+    if style == 1 { ("MN3205", 25000.0) } else if style == 2 { ("MN3207", 50000.0) } else { ("PT2399", 50000.0) }
+}
+
+/// The unit behind each character of the reverb, by the name the engine has for it.
+priv fn pc_unit(style: u64) -> str {
+    let all: Vec<str> = ["Spring", "Plate", "Hall"]
+    all[style % 3].clone()
+}
+priv const PC_DECAY: f64 = 50000.0
+
+/// What a piece's card says beside its picture: how late a delay is, how long a reverb rings on.
+priv fn pc_shows(d: PdDesign, ix: u64) -> str {
+    if ix >= d.pieces.len() { return "" }
+    let p = d.pieces[ix]
+    if p.kind == PC_DELAY { return pd_ms_text(pc_delay_ms(d, ix)) }
+    if p.kind == PC_REVERB { return pd_s_text(pc_reverb_s(d, ix)) }
+    if p.kind == PC_BASS || p.kind == PC_TONE { return pc_hz_text(pc_edge_hz(d, ix)) }
+    ""
+}
+
+priv fn pc_hz_text(hz: f32) -> str {
+    if hz >= 1000.0 { return "${fixed1(hz / 1000.0)} kHz" }
+    "${(std.f32.round(hz / 10.0) * 10.0).to_i64()} Hz"
+}
+
+/// Where knob `n` of piece `ix` stands, 0..10.
+pub fn pc_at(d: PdDesign, ix: u64, n: u64) -> f32 {
+    if pd_at_place(d, (pc_first(d.pieces, ix) + n).to_i64()) is .Some(k) { d.parts[k].pos } else { 5.0 }
+}
+
+/// Where a Bass piece's low end or a Tone piece's top end begins, with its second knob where it is.
+pub fn pc_edge_hz(d: PdDesign, ix: u64) -> f32 {
+    if ix >= d.pieces.len() { return 0.0 }
+    // The knob takes ohms away as an audio pot does, seen from its other end.
+    let left = (std.f32.exp((10.0 - pc_at(d, ix, 1)) / 10.0 * std.f32.ln(81.0)) - 1.0) / 80.0
+    if d.pieces[ix].kind == PC_BASS { 1.0 / (6.2831853 * 1.0e-8 * (12000.0 + 150000.0 * left)) }
+    else { 1.0 / (6.2831853 * 4.7e-8 * (1500.0 + 22000.0 * left)) }
+}
+
+/// How long a Reverb piece rings on with its Decay knob where it is, in seconds.
+pub fn pc_reverb_s(d: PdDesign, ix: u64) -> f32 {
+    if ix >= d.pieces.len() || d.pieces[ix].kind != PC_REVERB { return 0.0 }
+    let .Some(k) = pd_at_place(d, pc_first(d.pieces, ix).to_i64()) else { return 0.0 }
+    pd_reverb_s(pc_unit(d.pieces[ix].style), PC_DECAY * d.parts[k].pos.to_f64() / 10.0)
+}
+
+/// How late a Delay piece's first echo is with its Time knob where it is, in milliseconds.
+pub fn pc_delay_ms(d: PdDesign, ix: u64) -> f32 {
+    if ix >= d.pieces.len() || d.pieces[ix].kind != PC_DELAY { return 0.0 }
+    let .Some(k) = pd_at_place(d, pc_first(d.pieces, ix).to_i64()) else { return 0.0 }
+    let (chip, ohms) = pc_chip(d.pieces[ix].style)
+    pd_delay_ms(chip, ohms * d.parts[k].pos.to_f64() / 10.0)
+}
+
+/// The place of piece `id` in the row.
+pub fn pc_ix(d: PdDesign, id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    for i in 0..d.pieces.len() { if d.pieces[i].id == id { return .Some(i) } }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Drawing the circuit
+
+/// A circuit being drawn from left to right. The signal runs along `LINE`.
+struct Maker {
+    d: PdDesign = PdDesign {}
+}
+
+priv const LINE: i64 = 14
+
+priv fn mk(mut m: Maker, kind: u64, x: i64, y: i64, rot: u64, value: f64, model: str) {
+    m.d.parts.push(PdPart { id: m.d.parts.len() + 1, kind, x, y, rot, value, model: model.clone() })
+}
+
+/// A piece's knob, at its own place on the face; knob `n` of those with more than one.
+priv fn mk_knob_n(mut m: Maker, x: i64, y: i64, rot: u64, value: f64, taper: u64, place: u64, kind: u64, n: u64) {
+    m.d.parts.push(PdPart { id: m.d.parts.len() + 1, kind: PK_POT, x, y, rot, value, taper, knob: (place + n).to_i64(), pos: pc_start(kind, n), label: pc_knob(kind, n) })
+}
+
+priv fn mk_knob(mut m: Maker, x: i64, y: i64, rot: u64, value: f64, taper: u64, place: u64, kind: u64) { mk_knob_n(mut m, x, y, rot, value, taper, place, kind, 0) }
+
+priv fn mk_wire(mut m: Maker, x1: i64, y1: i64, x2: i64, y2: i64) { m.d.wires.push(PdWire { x1, y1, x2, y2 }) }
+
+/// An op-amp that amplifies: in at (x, LINE), its output at (x + 15, LINE - 1), and the two ends
+/// of its feedback at x + 9 and x + 15, for the caller to join.
+priv fn mk_amp(mut m: Maker, x: i64, c_in: f64, bias: f64, r_low: f64, c_low: f64, model: str) {
+    mk(mut m, PK_C, x + 2, LINE, 0, c_in, "")
+    mk(mut m, PK_R, x + 4, LINE + 3, 1, bias, "")
+    mk(mut m, PK_VREF, x + 4, LINE + 5, 2, 0.0, "")
+    mk_wire(mut m, x + 4, LINE, x + 4, LINE + 1)
+    mk_wire(mut m, x + 4, LINE, x + 9, LINE)
+    mk(mut m, PK_OPAMP, x + 12, LINE - 1, 0, 0.0, model)
+    mk_wire(mut m, x + 9, LINE - 2, x + 8, LINE - 2)
+    mk_wire(mut m, x + 8, LINE - 2, x + 8, LINE + 1)
+    mk(mut m, PK_R, x + 8, LINE + 3, 1, r_low, "")
+    mk(mut m, PK_C, x + 8, LINE + 7, 1, c_low, "")
+    mk(mut m, PK_GND, x + 8, LINE + 9, 0, 0.0, "")
+}
+
+/// A tone knob, `n` of its piece's: the lower it is, the more of the top end goes to ground.
+priv fn mk_dark(mut m: Maker, x: i64, y: i64, place: u64, kind: u64, n: u64, ohms: f64, cap: f64) -> i64 {
+    mk(mut m, PK_R, x + 2, y, 0, 4700.0, "")
+    mk_wire(mut m, x + 4, y, x + 13, y)
+    mk_wire(mut m, x + 8, y, x + 8, y + 1)
+    mk_knob_n(mut m, x + 8, y + 3, 3, ohms, 1, place, kind, n)
+    mk_wire(mut m, x + 10, y + 3, x + 10, y + 1)
+    mk_wire(mut m, x + 10, y + 1, x + 8, y + 1)
+    mk(mut m, PK_C, x + 8, y + 7, 1, cap, "")
+    mk(mut m, PK_GND, x + 8, y + 9, 0, 0.0, "")
+    x + 13
+}
+
+/// A level knob: from all of it down to nothing, which is ground or, for a piece that rides on
+/// half the battery, that.
+priv fn mk_level(mut m: Maker, x: i64, place: u64, kind: u64, n: u64, nothing: u64) -> i64 {
+    mk_wire(mut m, x, LINE, x + 4, LINE)
+    mk_knob_n(mut m, x + 4, LINE + 2, 3, 100000.0, 0, place, kind, n)
+    mk(mut m, nothing, x + 4, LINE + 4, if nothing == PK_VREF { 2 } else { 0 }, 0.0, "")
+    mk_wire(mut m, x + 6, LINE + 2, x + 8, LINE)
+    mk_wire(mut m, x + 8, LINE, x + 11, LINE)
+    x + 11
+}
+
+/// Beside an amplifier's own low end (`mk_amp`), a way for more of it: the knob opens it, or for
+/// `closes` shuts it.
+priv fn mk_lows(mut m: Maker, x: i64, place: u64, kind: u64, n: u64, ohms: f64, cap: f64, closes: bool) {
+    mk_wire(mut m, x + 8, LINE + 5, x + 13, LINE + 5)
+    mk_knob_n(mut m, x + 13, LINE + 7, 3, ohms, if closes { 1 } else { 2 }, place, kind, n)
+    let end = if closes { LINE + 5 } else { LINE + 9 }
+    mk_wire(mut m, x + 15, LINE + 7, x + 15, end)
+    mk_wire(mut m, x + 15, end, x + 13, end)
+    mk(mut m, PK_C, x + 13, LINE + 11, 1, cap, "")
+    mk(mut m, PK_GND, x + 13, LINE + 13, 0, 0.0, "")
+}
+
+/// Bass and treble, the second and third knob of its piece: each turns its end up or down, and in
+/// the middle leaves it alone.
+priv fn mk_two_tone(mut m: Maker, x: i64, place: u64, kind: u64) -> i64 {
+    let up = LINE - 12
+    let low = LINE + 9
+    mk_wire(mut m, x, LINE, x + 1, LINE)
+    mk_wire(mut m, x + 1, up, x + 1, low)
+    // Bass, over the top.
+    mk(mut m, PK_R, x + 3, up, 0, 10000.0, "")
+    mk_wire(mut m, x + 5, up, x + 8, up)
+    mk_knob_n(mut m, x + 10, up, 6, 100000.0, 0, place, kind, 1)
+    mk_wire(mut m, x + 12, up, x + 15, up)
+    mk(mut m, PK_R, x + 17, up, 0, 10000.0, "")
+    mk_wire(mut m, x + 5, up, x + 5, up + 3)
+    mk(mut m, PK_C, x + 7, up + 3, 0, 4.7e-8, "")
+    mk_wire(mut m, x + 9, up + 3, x + 11, up + 3)
+    mk_wire(mut m, x + 10, up + 2, x + 10, up + 4)
+    mk(mut m, PK_C, x + 13, up + 3, 0, 4.7e-8, "")
+    mk_wire(mut m, x + 15, up + 3, x + 15, up)
+    mk(mut m, PK_R, x + 10, up + 6, 1, 10000.0, "")
+    mk_wire(mut m, x + 10, up + 8, x + 10, LINE)
+    // Treble, underneath.
+    mk(mut m, PK_R, x + 3, low, 0, 3900.0, "")
+    mk_wire(mut m, x + 5, low, x + 8, low)
+    mk_knob_n(mut m, x + 10, low, 2, 100000.0, 0, place, kind, 2)
+    mk_wire(mut m, x + 12, low, x + 15, low)
+    mk(mut m, PK_R, x + 17, low, 0, 3900.0, "")
+    mk(mut m, PK_C, x + 10, low - 4, 1, 2.2e-9, "")
+    mk_wire(mut m, x + 10, low - 6, x + 10, LINE)
+    // And the op-amp that holds the two against what comes in.
+    mk_wire(mut m, x + 10, LINE, x + 16, LINE)
+    mk(mut m, PK_OPAMP, x + 19, LINE - 1, 4, 0.0, "TL072")
+    mk_wire(mut m, x + 16, LINE - 2, x + 16, LINE - 4)
+    mk(mut m, PK_VREF, x + 16, LINE - 4, 0, 0.0, "")
+    mk_wire(mut m, x + 22, LINE - 1, x + 24, LINE - 1)
+    mk_wire(mut m, x + 24, up, x + 24, low)
+    mk_wire(mut m, x + 19, up, x + 24, up)
+    mk_wire(mut m, x + 19, low, x + 24, low)
+    mk_wire(mut m, x + 24, LINE, x + 27, LINE)
+    x + 27
+}
+
+/// Draws one piece from (x, LINE) and says where it ends.
+priv fn mk_piece(mut m: Maker, p: PdPiece, x: i64, place: u64) -> i64 {
+    if p.kind == PC_BOOST {
+        // Treble: less gets in and is lifted below the upper mids.
+        let treble = p.style == 1
+        mk_amp(mut m, x, if treble { 1.0e-9 } else { 1.0e-7 }, 1.0e6, 4700.0, if treble { 3.3e-8 } else { 4.7e-7 }, "TL072")
+        mk_knob(mut m, x + 12, LINE - 7, 4, 100000.0, 1, place, p.kind)
+        mk_wire(mut m, x + 9, LINE - 2, x + 9, LINE - 7)
+        mk_wire(mut m, x + 9, LINE - 7, x + 10, LINE - 7)
+        mk_wire(mut m, x + 12, LINE - 9, x + 14, LINE - 7)
+        mk_wire(mut m, x + 14, LINE - 7, x + 15, LINE - 7)
+        mk_wire(mut m, x + 15, LINE - 7, x + 15, LINE - 1)
+        mk_wire(mut m, x + 15, LINE - 1, x + 18, LINE)
+        return mk_two_tone(mut m, x + 18, place, p.kind)
+    }
+    if p.kind == PC_WARM {
+        mk(mut m, PK_C, x + 2, LINE, 0, 2.2e-8, "")
+        mk_wire(mut m, x + 4, LINE, x + 10, LINE)
+        mk_wire(mut m, x + 6, LINE, x + 6, LINE + 1)
+        mk(mut m, PK_R, x + 6, LINE + 3, 1, 1.0e6, "")
+        mk(mut m, PK_GND, x + 6, LINE + 5, 0, 0.0, "")
+        mk(mut m, PK_JFET, x + 12, LINE, 0, 0.0, "J201")
+        mk(mut m, PK_R, x + 13, LINE - 6, 1, 22000.0, "")
+        mk(mut m, PK_V9, x + 13, LINE - 8, 0, 0.0, "")
+        mk_wire(mut m, x + 13, LINE - 4, x + 13, LINE - 2)
+        mk_knob(mut m, x + 13, LINE + 4, 3, 5000.0, 0, place, p.kind)
+        mk(mut m, PK_GND, x + 13, LINE + 6, 0, 0.0, "")
+        mk_wire(mut m, x + 15, LINE + 4, x + 17, LINE + 4)
+        mk(mut m, PK_C, x + 17, LINE + 6, 1, 2.2e-5, "")
+        mk(mut m, PK_GND, x + 17, LINE + 8, 0, 0.0, "")
+        mk_wire(mut m, x + 13, LINE - 3, x + 16, LINE - 3)
+        mk(mut m, PK_C, x + 18, LINE - 3, 0, 4.7e-8, "")
+        mk_wire(mut m, x + 20, LINE - 3, x + 22, LINE)
+        mk(mut m, PK_R, x + 22, LINE + 3, 1, 470000.0, "")
+        mk(mut m, PK_GND, x + 22, LINE + 5, 0, 0.0, "")
+        mk_wire(mut m, x + 22, LINE, x + 22, LINE + 1)
+        mk_wire(mut m, x + 22, LINE, x + 25, LINE)
+        return mk_level(mut m, mk_dark(mut m, x + 25, LINE, place, p.kind, 1, 250000.0, 1.0e-8), place, p.kind, 2, PK_GND)
+    }
+    if p.kind == PC_DRIVE {
+        mk_amp(mut m, x, 2.2e-8, 510000.0, 4700.0, 4.7e-8, "JRC4558")
+        let l = x + 9
+        let r = x + 17
+        mk(mut m, PK_D, x + 12, LINE - 6, 0, 0.0, pc_diode(p.style))
+        mk(mut m, PK_D, x + 12, LINE - 9, 2, 0.0, pc_diode(p.style))
+        for y in [LINE - 6, LINE - 9] {
+            mk_wire(mut m, l, y, l + 1, y)
+            mk_wire(mut m, l + 5, y, r, y)
+        }
+        mk(mut m, PK_R, l + 2, LINE - 13, 0, 51000.0, "")
+        mk_knob(mut m, l + 6, LINE - 13, 4, 500000.0, 1, place, p.kind)
+        mk_wire(mut m, l + 6, LINE - 15, r, LINE - 13)
+        mk_wire(mut m, l, LINE - 2, l, LINE - 13)
+        mk_wire(mut m, r, LINE - 13, r, LINE)
+        mk_wire(mut m, x + 15, LINE - 1, r, LINE - 1)
+        mk_wire(mut m, r, LINE, r + 3, LINE)
+        mk_lows(mut m, x, place, p.kind, 1, 50000.0, 1.0e-6, false)
+        return mk_level(mut m, mk_dark(mut m, r + 3, LINE, place, p.kind, 2, 25000.0, 4.7e-8), place, p.kind, 3, PK_VREF)
+    }
+    if p.kind == PC_DIST {
+        mk_amp(mut m, x, 2.2e-8, 1.0e6, 1000.0, 1.5e-7, "LM308")
+        mk_knob(mut m, x + 12, LINE - 7, 4, 150000.0, 1, place, p.kind)
+        mk(mut m, PK_C, x + 12, LINE - 11, 0, 1.0e-10, "")
+        mk_wire(mut m, x + 9, LINE - 2, x + 9, LINE - 11)
+        mk_wire(mut m, x + 9, LINE - 11, x + 10, LINE - 11)
+        mk_wire(mut m, x + 9, LINE - 7, x + 10, LINE - 7)
+        mk_wire(mut m, x + 12, LINE - 9, x + 14, LINE - 7)
+        mk_wire(mut m, x + 14, LINE - 7, x + 15, LINE - 7)
+        mk_wire(mut m, x + 14, LINE - 11, x + 15, LINE - 11)
+        mk_wire(mut m, x + 15, LINE - 11, x + 15, LINE - 1)
+        mk_wire(mut m, x + 15, LINE - 1, x + 17, LINE)
+        mk(mut m, PK_C, x + 19, LINE, 0, 4.7e-6, "")
+        mk(mut m, PK_R, x + 23, LINE, 0, 1000.0, "")
+        mk(mut m, PK_D, x + 27, LINE + 3, 1, 0.0, pc_diode(p.style))
+        mk(mut m, PK_D, x + 33, LINE + 3, 3, 0.0, pc_diode(p.style))
+        mk(mut m, PK_GND, x + 27, LINE + 5, 0, 0.0, "")
+        mk(mut m, PK_GND, x + 33, LINE + 5, 0, 0.0, "")
+        mk_wire(mut m, x + 25, LINE, x + 36, LINE)
+        mk_wire(mut m, x + 27, LINE, x + 27, LINE + 1)
+        mk_wire(mut m, x + 33, LINE, x + 33, LINE + 1)
+        mk_lows(mut m, x, place, p.kind, 1, 10000.0, 2.2e-6, true)
+        return mk_level(mut m, mk_dark(mut m, x + 36, LINE, place, p.kind, 2, 25000.0, 4.7e-8), place, p.kind, 3, PK_GND)
+    }
+    if p.kind == PC_FUZZ {
+        let sharp = p.style == 1
+        // As a pickup's own ohms do, the resistor keeps a loud note, or a Boost before it, from
+        // charging the capacitor up and shutting the first transistor off until long after.
+        mk(mut m, PK_R, x + 2, LINE, 0, 47000.0, "")
+        let x = x + 4
+        mk(mut m, PK_C, x + 2, LINE, 0, if sharp { 2.2e-8 } else { 1.0e-7 }, "")
+        mk(mut m, PK_NPN, x + 9, LINE, 0, 0.0, "BC108")
+        mk(mut m, PK_GND, x + 10, LINE + 2, 0, 0.0, "")
+        mk(mut m, PK_R, x + 10, LINE - 7, 1, 33000.0, "")
+        mk(mut m, PK_V9, x + 10, LINE - 9, 0, 0.0, "")
+        mk(mut m, PK_NPN, x + 18, LINE - 3, 0, 0.0, "BC108")
+        // Bias: the more it holds back, the less is left for the second one to work with.
+        mk_knob_n(mut m, x + 19, LINE - 7, 3, 15000.0, 0, place, p.kind, 1)
+        mk_wire(mut m, x + 21, LINE - 7, x + 21, LINE - 9)
+        // What the second one has to swing across: enough to stand beside the other pieces.
+        mk(mut m, PK_R, x + 19, LINE - 11, 1, 4700.0, "")
+        mk(mut m, PK_V9, x + 19, LINE - 13, 0, 0.0, "")
+        mk(mut m, PK_R, x + 12, LINE + 5, 0, 100000.0, "")
+        mk_knob(mut m, x + 19, LINE + 7, 3, 1000.0, 2, place, p.kind)
+        mk(mut m, PK_GND, x + 19, LINE + 9, 0, 0.0, "")
+        mk(mut m, PK_C, x + 23, LINE + 9, 1, 2.2e-5, "")
+        mk(mut m, PK_GND, x + 23, LINE + 11, 0, 0.0, "")
+        mk(mut m, PK_C, x + 24, LINE - 9, 0, if sharp { 1.0e-8 } else { 4.7e-8 }, "")
+        mk_wire(mut m, x + 4, LINE, x + 7, LINE)
+        mk_wire(mut m, x + 10, LINE - 5, x + 10, LINE - 2)
+        mk_wire(mut m, x + 10, LINE - 3, x + 16, LINE - 3)
+        mk_wire(mut m, x + 19, LINE - 9, x + 22, LINE - 9)
+        mk_wire(mut m, x + 5, LINE, x + 5, LINE + 5)
+        mk_wire(mut m, x + 5, LINE + 5, x + 10, LINE + 5)
+        mk_wire(mut m, x + 14, LINE + 5, x + 19, LINE + 5)
+        mk_wire(mut m, x + 19, LINE - 1, x + 19, LINE + 5)
+        mk_wire(mut m, x + 21, LINE + 7, x + 23, LINE + 7)
+        mk_wire(mut m, x + 26, LINE - 9, x + 28, LINE)
+        mk(mut m, PK_R, x + 28, LINE + 3, 1, 470000.0, "")
+        mk(mut m, PK_GND, x + 28, LINE + 5, 0, 0.0, "")
+        mk_wire(mut m, x + 28, LINE, x + 28, LINE + 1)
+        mk_wire(mut m, x + 28, LINE, x + 32, LINE)
+        return mk_level(mut m, mk_dark(mut m, x + 32, LINE, place, p.kind, 2, 25000.0, 4.7e-8), place, p.kind, 3, PK_GND)
+    }
+    if p.kind == PC_BASS {
+        mk_wire(mut m, x, LINE, x + 2, LINE)
+        mk(mut m, PK_C, x + 4, LINE, 0, 1.0e-8, "")
+        mk_knob(mut m, x + 4, LINE - 5, 4, 500000.0, 2, place, p.kind)
+        mk_wire(mut m, x + 2, LINE, x + 2, LINE - 5)
+        mk_wire(mut m, x + 4, LINE - 7, x + 2, LINE - 5)
+        mk_wire(mut m, x + 6, LINE - 5, x + 6, LINE)
+        mk_wire(mut m, x + 6, LINE, x + 13, LINE)
+        mk_wire(mut m, x + 8, LINE, x + 8, LINE + 1)
+        mk(mut m, PK_R, x + 8, LINE + 3, 1, 12000.0, "")
+        mk_knob_n(mut m, x + 8, LINE + 7, 3, 150000.0, 2, place, p.kind, 1)
+        mk_wire(mut m, x + 10, LINE + 7, x + 10, LINE + 9)
+        mk_wire(mut m, x + 10, LINE + 9, x + 8, LINE + 9)
+        mk(mut m, PK_GND, x + 8, LINE + 9, 0, 0.0, "")
+        return x + 13
+    }
+    if p.kind == PC_TONE {
+        mk(mut m, PK_R, x + 2, LINE, 0, 1500.0, "")
+        mk_wire(mut m, x + 4, LINE, x + 6, LINE)
+        mk_knob_n(mut m, x + 8, LINE, 2, 22000.0, 2, place, p.kind, 1)
+        mk_wire(mut m, x + 8, LINE - 2, x + 10, LINE - 2)
+        mk_wire(mut m, x + 10, LINE - 2, x + 10, LINE)
+        mk_wire(mut m, x + 10, LINE, x + 19, LINE)
+        mk_wire(mut m, x + 14, LINE, x + 14, LINE + 1)
+        mk_knob(mut m, x + 14, LINE + 3, 3, 25000.0, 1, place, p.kind)
+        mk_wire(mut m, x + 16, LINE + 3, x + 16, LINE + 1)
+        mk_wire(mut m, x + 16, LINE + 1, x + 14, LINE + 1)
+        mk(mut m, PK_C, x + 14, LINE + 7, 1, 4.7e-8, "")
+        mk(mut m, PK_GND, x + 14, LINE + 9, 0, 0.0, "")
+        return x + 19
+    }
+    if p.kind == PC_SCOOP {
+        // Above, what is left of the lows is cut; below, the highs; the knob leans between them.
+        mk_wire(mut m, x, LINE, x + 1, LINE)
+        mk_wire(mut m, x + 1, LINE, x + 1, LINE - 5)
+        mk(mut m, PK_C, x + 3, LINE - 5, 0, 3.9e-9, "")
+        mk_wire(mut m, x + 5, LINE - 5, x + 11, LINE - 2)
+        mk_wire(mut m, x + 7, LINE - 5, x + 7, LINE - 6)
+        mk(mut m, PK_R, x + 7, LINE - 8, 1, 22000.0, "")
+        mk(mut m, PK_GND, x + 7, LINE - 10, 2, 0.0, "")
+        mk_wire(mut m, x + 1, LINE, x + 1, LINE + 5)
+        mk(mut m, PK_R, x + 3, LINE + 5, 0, 39000.0, "")
+        mk_wire(mut m, x + 5, LINE + 5, x + 11, LINE + 2)
+        mk_wire(mut m, x + 7, LINE + 5, x + 7, LINE + 6)
+        mk(mut m, PK_C, x + 7, LINE + 8, 1, 1.0e-8, "")
+        mk(mut m, PK_GND, x + 7, LINE + 10, 0, 0.0, "")
+        mk_knob(mut m, x + 11, LINE, 3, 100000.0, 0, place, p.kind)
+        mk_wire(mut m, x + 13, LINE, x + 18, LINE)
+        // Depth: the less it holds back, the more of everything goes straight past.
+        mk_wire(mut m, x + 1, LINE - 5, x + 1, LINE - 14)
+        mk(mut m, PK_R, x + 4, LINE - 14, 0, 4700.0, "")
+        mk_wire(mut m, x + 1, LINE - 14, x + 2, LINE - 14)
+        mk_wire(mut m, x + 6, LINE - 14, x + 8, LINE - 14)
+        mk_knob_n(mut m, x + 10, LINE - 14, 4, 1.0e6, 1, place, p.kind, 1)
+        mk_wire(mut m, x + 10, LINE - 16, x + 12, LINE - 14)
+        mk_wire(mut m, x + 12, LINE - 14, x + 15, LINE - 14)
+        mk_wire(mut m, x + 15, LINE - 14, x + 15, LINE)
+        // Filters only take away: this gives back about what they took.
+        return mk_louder(mut m, x + 18, 5600.0)
+    }
+    if p.kind == PC_DELAY {
+        let (chip, ohms) = pc_chip(p.style)
+        let b = mk_buffer(mut m, x)
+        let y = LINE + 9
+        // Below, the way round: what comes in and some of what comes out go into the chip.
+        mk_wire(mut m, b, LINE, b, y + 1)
+        mk(mut m, PK_R, b + 2, y + 1, 0, 100000.0, "")
+        mk(mut m, PK_OPAMP, b + 7, y, 4, 0.0, "TL072")
+        mk_wire(mut m, b + 4, y - 1, b + 4, y - 3)
+        mk(mut m, PK_VREF, b + 4, y - 3, 0, 0.0, "")
+        mk(mut m, PK_R, b + 7, y + 5, 0, 100000.0, "")
+        mk_wire(mut m, b + 4, y + 1, b + 4, y + 5)
+        mk_wire(mut m, b + 4, y + 5, b + 5, y + 5)
+        mk_wire(mut m, b + 9, y + 5, b + 10, y + 5)
+        mk_wire(mut m, b + 10, y + 5, b + 10, y)
+        mk_wire(mut m, b + 10, y, b + 11, y)
+        mk(mut m, PK_DELAY, b + 14, y, 0, 0.0, chip)
+        // Time: the more it holds back, the longer the chip remembers.
+        mk_wire(mut m, b + 14, y + 3, b + 14, y + 4)
+        mk_knob_n(mut m, b + 14, y + 6, 3, ohms, 0, place, p.kind, 0)
+        mk_wire(mut m, b + 16, y + 6, b + 16, y + 4)
+        mk_wire(mut m, b + 16, y + 4, b + 14, y + 4)
+        mk(mut m, PK_GND, b + 14, y + 8, 0, 0.0, "")
+        // Tone, inside the loop: every time round takes a little more off the top.
+        let e = mk_dark(mut m, b + 17, y, place, p.kind, 2, 25000.0, 4.7e-8)
+        // Repeats: never quite all of it, so they always die away.
+        mk_wire(mut m, b + 13, y + 11, b + 21, y + 11)
+        mk_wire(mut m, b + 21, y + 11, b + 21, y)
+        mk_knob_n(mut m, b + 11, y + 11, 4, 100000.0, 0, place, p.kind, 1)
+        mk_wire(mut m, b + 7, y + 11, b + 9, y + 11)
+        mk(mut m, PK_VREF, b + 7, y + 11, 2, 0.0, "")
+        mk(mut m, PK_R, b + 7, y + 9, 0, 110000.0, "")
+        mk_wire(mut m, b + 9, y + 9, b + 11, y + 9)
+        mk_wire(mut m, b + 4, y + 5, b + 4, y + 9)
+        mk_wire(mut m, b + 4, y + 9, b + 5, y + 9)
+        return mk_mix(mut m, b, e, y, place, p.kind, 3)
+    }
+    if p.kind == PC_REVERB {
+        let b = mk_buffer(mut m, x)
+        let y = LINE + 9
+        // Below, the unit, without the lows that would turn to mud in it.
+        mk_wire(mut m, b, LINE, b, y)
+        mk(mut m, PK_C, b + 2, y, 0, 2.2e-8, "")
+        mk_wire(mut m, b + 4, y, b + 4, y + 1)
+        mk(mut m, PK_R, b + 4, y + 3, 1, 68000.0, "")
+        mk(mut m, PK_VREF, b + 4, y + 5, 2, 0.0, "")
+        mk_wire(mut m, b + 4, y, b + 8, y)
+        mk(mut m, PK_REVERB, b + 11, y, 0, 0.0, pc_unit(p.style))
+        // Decay: the more it holds back, the longer the unit rings.
+        mk_wire(mut m, b + 11, y + 3, b + 11, y + 4)
+        mk_knob_n(mut m, b + 11, y + 6, 3, PC_DECAY, 0, place, p.kind, 0)
+        mk_wire(mut m, b + 13, y + 6, b + 13, y + 4)
+        mk_wire(mut m, b + 13, y + 4, b + 11, y + 4)
+        mk(mut m, PK_GND, b + 11, y + 8, 0, 0.0, "")
+        let e = mk_dark(mut m, b + 14, y, place, p.kind, 1, 25000.0, 4.7e-8)
+        return mk_mix(mut m, b, e, y, place, p.kind, 2)
+    }
+    // Volume: the knob, then four times louder, so what the pieces before took can be made up for.
+    mk(mut m, PK_C, x + 2, LINE, 0, 1.0e-6, "")
+    mk_wire(mut m, x + 4, LINE, x + 7, LINE)
+    mk_knob(mut m, x + 7, LINE + 2, 3, 100000.0, 1, place, p.kind)
+    mk(mut m, PK_GND, x + 7, LINE + 4, 0, 0.0, "")
+    mk_wire(mut m, x + 9, LINE + 2, x + 11, LINE)
+    mk_louder(mut m, x + 11, 3300.0)
+}
+
+/// An op-amp that makes it louder and no more: the fewer ohms in `r_low`, the louder.
+priv fn mk_louder(mut m: Maker, x: i64, r_low: f64) -> i64 {
+    mk_amp(mut m, x, 1.0e-7, 1.0e6, r_low, 1.0e-5, "TL072")
+    mk(mut m, PK_R, x + 12, LINE - 6, 0, 10000.0, "")
+    mk_wire(mut m, x + 9, LINE - 2, x + 10, LINE - 6)
+    mk_wire(mut m, x + 14, LINE - 6, x + 15, LINE - 6)
+    mk_wire(mut m, x + 15, LINE - 6, x + 15, LINE - 1)
+    mk_wire(mut m, x + 15, LINE - 1, x + 17, LINE)
+    x + 17
+}
+
+/// The Mix knob, a piece's `n`th, at `x`: how much of what comes along `y` joins the guitar from
+/// `b` above, up to as loud.
+priv fn mk_mix(mut m: Maker, b: i64, x: i64, y: i64, place: u64, kind: u64, n: u64) -> i64 {
+    mk_knob_n(mut m, x, y + 2, 3, 100000.0, 0, place, kind, n)
+    mk(mut m, PK_VREF, x, y + 4, 2, 0.0, "")
+    mk_wire(mut m, x + 2, y + 2, x + 2, y)
+    mk(mut m, PK_R, x + 2, y - 2, 1, 100000.0, "")
+    mk_wire(mut m, x + 2, y - 4, x, LINE)
+    mk_wire(mut m, b, LINE, b + 6, LINE)
+    mk(mut m, PK_R, b + 8, LINE, 0, 100000.0, "")
+    mk_wire(mut m, b + 10, LINE, x, LINE)
+    mk(mut m, PK_OPAMP, x + 3, LINE - 1, 4, 0.0, "TL072")
+    mk_wire(mut m, x, LINE - 2, x, LINE - 4)
+    mk(mut m, PK_VREF, x, LINE - 4, 0, 0.0, "")
+    mk(mut m, PK_R, x + 4, LINE + 3, 0, 100000.0, "")
+    mk_wire(mut m, x, LINE + 3, x + 2, LINE + 3)
+    mk_wire(mut m, x + 6, LINE + 3, x + 6, LINE - 1)
+    mk_wire(mut m, x + 6, LINE - 1, x + 9, LINE)
+    x + 9
+}
+
+/// An op-amp that only stands between two pieces, so neither loads the other.
+priv fn mk_buffer(mut m: Maker, x: i64) -> i64 {
+    mk(mut m, PK_C, x + 2, LINE, 0, 1.0e-7, "")
+    mk(mut m, PK_R, x + 4, LINE + 3, 1, 1.0e6, "")
+    mk(mut m, PK_VREF, x + 4, LINE + 5, 2, 0.0, "")
+    mk_wire(mut m, x + 4, LINE, x + 4, LINE + 1)
+    mk_wire(mut m, x + 4, LINE, x + 6, LINE)
+    mk(mut m, PK_OPAMP, x + 9, LINE - 1, 0, 0.0, "TL072")
+    mk_wire(mut m, x + 6, LINE - 2, x + 6, LINE - 5)
+    mk_wire(mut m, x + 6, LINE - 5, x + 12, LINE - 5)
+    mk_wire(mut m, x + 12, LINE - 5, x + 12, LINE - 1)
+    mk_wire(mut m, x + 12, LINE - 1, x + 14, LINE)
+    x + 14
+}
+
+priv fn pc_transistors(kind: u64) -> bool { kind == PC_WARM || kind == PC_FUZZ }
+
+/// Whether it ends in a knob or a filter, too weak to push much: what loads it would take its
+/// level and its top end.
+priv fn pc_weak(kind: u64) -> bool { kind != PC_BOOST && kind != PC_SCOOP && kind != PC_VOLUME && kind != PC_DELAY && kind != PC_REVERB }
+
+/// Whether it loads what comes before it, and sounds like itself only after something strong.
+priv fn pc_heavy(kind: u64) -> bool { kind == PC_BASS || kind == PC_TONE || kind == PC_SCOOP || kind == PC_FUZZ }
+
+/// The circuit these pieces make, each knob where a new one starts.
+pub fn pd_build(pieces: Vec<PdPiece>) -> PdDesign {
+    let m = Maker {}
+    m.d.easy = true
+    m.d.pieces = pieces.clone()
+    mk(mut m, PK_IN, 4, LINE, 0, 0.0, "")
+    let start = pd_pin_at(m.d.parts[0], 0)
+    let x = start.x + 2
+    mk_wire(mut m, start.x, LINE, x, LINE)
+    let transistors = false
+    for i in 0..pieces.len() {
+        let k = pieces[i].kind
+        if (transistors && pc_transistors(k)) || (i > 0 && pc_weak(pieces[i - 1].kind) && pc_heavy(k)) { x = mk_buffer(mut m, x) }
+        x = mk_piece(mut m, pieces[i], x, pc_first(pieces, i))
+        // Tone, bass and scoop pass on whatever loads them.
+        if pc_transistors(k) { transistors = true } else if k != PC_BASS && k != PC_TONE { transistors = false }
+    }
+    // Nothing leaves with a battery's voltage on it.
+    if !pieces.is_empty() {
+        mk(mut m, PK_C, x + 2, LINE, 0, 1.0e-6, "")
+        mk_wire(mut m, x + 4, LINE, x + 9, LINE)
+        mk_wire(mut m, x + 6, LINE, x + 6, LINE + 1)
+        mk(mut m, PK_R, x + 6, LINE + 3, 1, 100000.0, "")
+        mk(mut m, PK_GND, x + 6, LINE + 5, 0, 0.0, "")
+        x += 9
+    }
+    // Nothing yet: the guitar goes straight through.
+    if pieces.is_empty() {
+        mk_wire(mut m, x, LINE, x + 24, LINE)
+        x += 24
+    }
+    mk(mut m, PK_OUT, 0, LINE, 0, 0.0, "")
+    let n = m.d.parts.len() - 1
+    let pin = pd_pin_at(m.d.parts[n], 0)
+    m.d.parts[n].x = x + 2 - pin.x
+    mk_wire(mut m, x, LINE, x + 2, LINE)
+    // Two of a kind are told apart by number.
+    for i in 0..m.d.parts.len() {
+        if m.d.parts[i].knob < 0 { continue }
+        let same: u64 = 1
+        let own = m.d.parts[i].label.clone()
+        for k in 0..i { if m.d.parts[k].knob >= 0 && (m.d.parts[k].label == own || m.d.parts[k].label.starts_with("${own} ")) { same += 1 } }
+        if same > 1 { m.d.parts[i].label = "${m.d.parts[i].label} ${same}" }
+    }
+    m.d
+}
+
+/// Whether the drawing is still what its pieces make: knobs may be turned and renamed, but a part
+/// moved, changed or rewired by hand makes it the player's own.
+pub fn pd_is_easy(d: PdDesign) -> bool {
+    if !d.easy || d.pieces.len() > PC_MAX || pc_faces(d.pieces) > PD_FACE { return false }
+    let b = pd_build(d.pieces)
+    if b.parts.len() != d.parts.len() || b.wires != d.wires { return false }
+    for i in 0..b.parts.len() {
+        let p = b.parts[i].clone()
+        let q = d.parts[i].clone()
+        if p.id != q.id || p.kind != q.kind || p.x != q.x || p.y != q.y || p.rot != q.rot || p.model != q.model || p.taper != q.taper || p.knob != q.knob { return false }
+        let off = p.value - q.value
+        if off > p.value * 1.0e-6 || off < p.value * -1.0e-6 { return false }
+    }
+    true
+}
+
+/// Leaves every knob of `to` where `from` has it, piece by piece.
+pub fn pd_keep_knobs(mut to: PdDesign, from: PdDesign) {
+    let plain = pd_build(from.pieces)
+    for i in 0..to.pieces.len() {
+        let .Some(k) = pc_ix(from, to.pieces[i].id) else { continue }
+        if from.pieces[k].kind != to.pieces[i].kind { continue }
+        let there = pc_first(to.pieces, i)
+        let here = pc_first(from.pieces, k)
+        for n in 0..pc_knobs(to.pieces[i].kind) {
+            if pd_at_place(to, (there + n).to_i64()) is .Some(a) && pd_at_place(from, (here + n).to_i64()) is .Some(b) {
+                to.parts[a].pos = from.parts[b].pos
+                // A name the player gave it goes along.
+                if pd_at_place(plain, (here + n).to_i64()) is .Some(c) && plain.parts[c].label != from.parts[b].label { to.parts[a].label = from.parts[b].label.clone() }
+            }
+        }
+    }
+}
+
+/// The same pedal with other pieces.
+pub fn pd_with_pieces(d: PdDesign, pieces: Vec<PdPiece>) -> PdDesign {
+    let next = pd_build(pieces)
+    next.name = d.name.clone()
+    next.color = d.color
+    pd_keep_knobs(mut next, d)
+    next
+}
+
+/// Where a new piece goes: after the picked one, else at the end, but before a Volume there. What
+/// distorts goes before the first echo, which it would tear to shreds; dragged, it goes anywhere.
+pub fn pc_place(d: PdDesign, picked: u64, kind: u64) -> u64 {
+    let at = pc_after(d, picked, kind)
+    if kind != PC_WARM && kind != PC_DRIVE && kind != PC_DIST && kind != PC_FUZZ { return at }
+    for i in 0..at { if d.pieces[i].kind == PC_DELAY || d.pieces[i].kind == PC_REVERB { return i } }
+    at
+}
+
+priv fn pc_after(d: PdDesign, picked: u64, kind: u64) -> u64 {
+    if pc_ix(d, picked) is .Some(i) && !(d.pieces[i].kind == PC_VOLUME && i + 1 == d.pieces.len()) { return i + 1 }
+    let n = d.pieces.len()
+    if n > 0 && kind != PC_VOLUME && d.pieces[n - 1].kind == PC_VOLUME { return n - 1 }
+    n
+}
+
+pub fn pc_new_id(d: PdDesign) -> u64 {
+    let id: u64 = 1
+    for p in d.pieces { if p.id >= id { id = p.id + 1 } }
+    id
+}
+
+// --- Ready-made pedals to start from
+
+pub fn pd_recipes() -> Vec<PdEntry> {
+    [
+        PdEntry { name: "Start empty", more: "Add the pieces yourself" }
+        PdEntry { name: "Clean boost", more: "Louder, nothing else", group: "Boost" }
+        PdEntry { name: "Overdrive", more: "Smooth grit for blues and rock", group: "Drive and fuzz" }
+        PdEntry { name: "Distortion", more: "Crunch and heavy rhythm", group: "Drive and fuzz" }
+        PdEntry { name: "Fuzz", more: "Thick and buzzing", group: "Drive and fuzz" }
+        PdEntry { name: "Warm preamp", more: "A little thicker and rounder", group: "Boost" }
+        PdEntry { name: "Big hollow fuzz", more: "Two drives in a row, with the middle scooped out", group: "Drive and fuzz" }
+        PdEntry { name: "Treble boost", more: "Lifts the top to push a loud amp", group: "Boost" }
+        PdEntry { name: "Echo", more: "Repeats what you play, softer each time", group: "Delay" }
+        PdEntry { name: "Singing lead", more: "Overdrive that rings on in its echoes", group: "Delay" }
+        PdEntry { name: "Spring reverb", more: "The splash of an old amp", group: "Reverb" }
+        PdEntry { name: "Far away", more: "Echoes that drift off into a large hall", group: "Reverb" }
+    ]
+}
+
+pub fn pd_recipe(ix: u64) -> PdDesign {
+    let rows: Vec<Vec<u64>> = [
+        []
+        [PC_BOOST, PC_VOLUME]
+        [PC_DRIVE, PC_VOLUME]
+        [PC_DIST, PC_VOLUME]
+        [PC_FUZZ, PC_VOLUME]
+        [PC_WARM, PC_VOLUME]
+        [PC_DRIVE, PC_DIST, PC_SCOOP, PC_VOLUME]
+        [PC_BOOST, PC_VOLUME]
+        [PC_DELAY, PC_VOLUME]
+        [PC_DRIVE, PC_DELAY, PC_VOLUME]
+        [PC_REVERB, PC_VOLUME]
+        [PC_DELAY, PC_REVERB, PC_VOLUME]
+    ]
+    let colors: Vec<u64> = [0, 2, 3, 1, 5, 4, 6, 7, 0, 4, 7, 6]
+    let i = ix % rows.len()
+    let pieces: Vec<PdPiece> = []
+    for k in rows[i] { pieces.push(PdPiece { id: pieces.len() + 1, kind: k, style: if i == 7 && k == PC_BOOST { 1 } else if i == 11 && k == PC_REVERB { 2 } else { 0 } }) }
+    let d = pd_build(pieces)
+    d.name = if i == 0 { "New pedal" } else { pd_recipes()[i].name.clone() }
+    d.color = colors[i]
+    // The hollow one loses its loud middle: its distortion and its volume make up for it.
+    if i == 6 {
+        for (place, pos) in [(7i64, 9.0f32), (10i64, 8.5f32)] { if pd_at_place(d, place) is .Some(k) { d.parts[k].pos = pos } }
+    }
+    d
+}
+
+// ---------------------------------------------------------------------------
+// The window
+
+pub const PC_LEFT: f32 = 236.0
+
+/// A few words for the list.
+priv fn pc_short(kind: u64) -> str {
+    let all: Vec<str> = ["Louder, same tone", "Thicker and rounder", "Smooth, singing grit", "Hard crunch", "Thick and buzzing", "How much low end", "Darker or brighter", "Hollows out the middle", "How loud it all is", "Repeats that fade away", "A space around it"]
+    all[kind % PC_COUNT].clone()
+}
+
+/// What a piece does, as a picture, with its knobs `at` where they are: a wave for those that
+/// change the wave, else how much of the lows (left) and highs (right) gets through. `phase` and
+/// `loud` (0..1) are the sound going through it.
+pub fn pc_points(kind: u64, at: Vec<f32>, phase: f32, loud: f32) -> Vec<f32> {
+    let a = (if at.len() > 0 { at[0] } else { 5.0 }) / 10.0
+    let b = (if at.len() > 1 { at[1] } else { 5.0 }) / 10.0
+    let out: Vec<f32> = []
+    for i in 0..41 {
+        let t = i.to_f32() / 40.0
+        let w = std.f32.sin(t * 12.566371 + phase) * loud
+        let y = if kind == PC_BOOST { std.num.clamp<f32>(w * (0.35 + t * 1.3 * a), -1.0, 1.0) }
+            else if kind == PC_WARM { let g = w * (0.7 + 0.5 * a); if g > 0.0 { g * 0.85 } else { std.num.max<f32>(g, (g * 0.12) - 0.85 + 0.5 * a) } }
+            else if kind == PC_DRIVE { std.f32.tanh(w * (1.0 + a * 3.4)) * 0.85 }
+            else if kind == PC_DIST { std.num.clamp<f32>(w * (1.0 + a * 4.0), -0.75, 0.75) }
+            else if kind == PC_FUZZ {
+                // Square, its tops sagging; the more it is starved, the less of each wave is left.
+                let c = (t * 2.0 + phase / 6.2831853) - std.f32.floor(t * 2.0 + phase / 6.2831853)
+                if loud < 0.02 { 0.0 } else if c < 0.62 - 0.4 * b { 0.85 - c * (0.4 + a) } else if c < 0.5 { -0.1 } else { -0.4 - 0.45 * a }
+            }
+            else if kind == PC_BASS { 0.5 - 1.4 * (1.0 - a) * std.f32.exp(t * (-8.0 + 5.0 * b)) }
+            else if kind == PC_TONE { 0.5 - 1.4 * (1.0 - a) * std.f32.exp((t - 1.0) * (3.0 + 5.0 * b)) }
+            else if kind == PC_SCOOP { 0.55 - (0.15 + 1.25 * b) * std.f32.exp((t - 0.5) * (t - 0.5) * -28.0) + (t - 0.5) * (a - 0.5) * 1.3 }
+            else if kind == PC_DELAY {
+                // A note, and it again and again, softer.
+                let step = 0.16 + 0.2 * a
+                let n = std.f32.floor(t / step)
+                let into = std.num.min<f32>((t / step - n) * 1.7, 1.0)
+                std.f32.sin(into * 3.1415927) * 1.7 * std.f32.exp(n * (-1.5 + 1.3 * b)) - 0.8
+            }
+            else if kind == PC_REVERB {
+                // A note's edge, and then its tail, thinning out.
+                let fade = if t < 0.06 { t / 0.06 } else { std.f32.exp((t - 0.06) * (-7.0 + 5.8 * a)) }
+                fade * (if i % 2 == 0 { 0.95 } else { -0.95 })
+            }
+            else { w * (0.12 + 0.85 * a) }
+        out.push(std.num.clamp<f32>(y, -1.0, 1.0))
+    }
+    out
+}
+
+/// Where a piece's knobs are when it is new.
+priv fn pc_fresh(kind: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for d in pc_dials(kind) { out.push(d.start) }
+    out
+}
+
+/// Where those of piece `ix` are now.
+priv fn pc_turned(d: PdDesign, ix: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for n in 0..pc_knobs(d.pieces[ix].kind) { out.push(pc_at(d, ix, n)) }
+    out
+}
+
+priv fn pc_picture(mut v: ui.View<Msg>, key: str, pts: Vec<f32>, w: f32, h: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w, h }) { mut g, _ =>
+        g.line(ui.canvas.Pt.new(0.0, h / 2.0), ui.canvas.Pt.new(w, h / 2.0), ui.canvas.StrokeStyle { width: 1.0, ink: c_line_strong() })
+        let st = ui.canvas.StrokeStyle { width: 1.75, ink, caps: ui.CAP_ROUND }
+        for i in 0..pts.len() - 1 {
+            let a = ui.canvas.Pt.new(i.to_f32() / 40.0 * (w - 2.0) + 1.0, h / 2.0 - pts[i] * (h / 2.0 - 1.5))
+            let b = ui.canvas.Pt.new((i + 1).to_f32() / 40.0 * (w - 2.0) + 1.0, h / 2.0 - pts[i + 1] * (h / 2.0 - 1.5))
+            g.line(a, b, st)
+        }
+    }
+}
+
+/// Lets piece `id` of the row, or a new one of `kind` from the list, be dragged.
+priv fn pc_grip(mut v: ui.View<Msg>, kind: u64, id: u64) {
+    let win_w = v.width()
+    let win_h = v.height()
+    v.on_drag { ev =>
+        let phase = match ev.kind { .Start => 0u8, .Move => 1u8, .End => 2u8, _ => 3u8 }
+        .Some(Msg.PcDrag { kind, id, phase, x: ev.rect.x, y: ev.rect.y, w: ev.rect.w, h: ev.rect.h, dx: ev.dx, dy: ev.dy, px: ev.start_x, py: ev.start_y, win_w, win_h })
+    }
+}
+
+/// The pieces to add: drag one into the row, or tap it.
+pub fn pc_palette(s: App, mut v: ui.View<Msg>) {
+    let none = !pc_fits(s.pd.d, PC_VOLUME)
+    v.scroll("pieces", ui.Box { w: .Fixed { pt: PC_LEFT }, h: .Fill, gap: 5.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        eyebrow(mut v, "t", if none { "The row is full" } else { "Drag in, or tap" }, c_muted())
+        for k in 0..PC_COUNT {
+            let held = s.pd.grab is .Some(g) && g.id == 0 && g.kind == k
+            let st = v.style(ui.Style {
+                bg: .Some(c_raised())
+                border_w: 1.0
+                border: .Some(c_line())
+                hover_border: .Some(if none { c_line() } else { c_soft() })
+                pressed_bg: .Some(c_line())
+                radius: 8.0
+                corners: .Rounded
+                pad: ui.Insets.xy(10.0, 0.0)
+                opacity: if held { 0.35 } else { 1.0 }
+                animate: true
+            })
+            v.row_ix(k, ui.Box { w: .Fill, h: .Fixed { pt: 42.0 }, gap: 12.0, align: .Center, style: st }) { mut v =>
+                v.on_click(Msg.PcAdd { kind: k })
+                v.describe_click_label("Add: ${pc_title(k)}")
+                pc_grip(mut v, k, 0)
+                pc_tile(mut v, k, none)
+            }
+        }
+    }
+}
+
+priv fn pc_tile(mut v: ui.View<Msg>, k: u64, full: bool) {
+    pc_picture(mut v, "p", pc_points(k, pc_fresh(k), 0.0, 1.0), 40.0, 24.0, if full { c_faint() } else { c_blood() })
+    v.col("n", ui.Box { gap: 2.0 }) { mut v =>
+        txt(mut v, "t", pc_title(k), 13.0, ui.FACE_SEMIBOLD, if full { c_muted() } else { c_text() })
+        txt(mut v, "s", pc_short(k), 11.0, ui.FACE_REGULAR, c_muted())
+    }
+}
+
+// --- The row. Its cards are all as wide, so where a dragged one would go follows from its place.
+
+priv const PC_GAP: f32 = 14.0
+priv const PC_JACK: f32 = 44.0
+priv const PC_TALL: f32 = 260.0
+/// Under the row, the picked piece.
+priv const PC_UNDER: f32 = 140.0
+
+/// How wide each of `n` cards is on a board `w` wide.
+pub fn pc_wide(n: u64, w: f32) -> f32 {
+    std.num.clamp<f32>((w - 20.0 - 2.0 * PC_JACK - PC_GAP * (n + 1).to_f32()) / std.num.max<u64>(n, 1).to_f32(), 88.0, 164.0)
+}
+
+/// Where in a row of `others` one more card goes when its middle is at (`x`, `y`) in a window
+/// `win_w` by `win_h`; none when that is not at the row.
+pub fn pc_drop(others: u64, x: f32, y: f32, win_w: f32, win_h: f32) -> Option<u64> {
+    let left = 16.0 + PC_LEFT + 2.0
+    let w = win_w - 32.0 - PC_LEFT - 3.0
+    let top = PD_TOP + PD_HEAD
+    let bottom = win_h - 16.0 - PD_FOOT - PD_STRIP - PC_UNDER
+    if x < left || x > left + w || y < top - 20.0 || y > bottom + 20.0 { return .None }
+    let n = others + 1
+    let step = pc_wide(n, w) + PC_GAP
+    let start = left + (w - 2.0 * PC_JACK - PC_GAP - step * n.to_f32()) / 2.0 + PC_JACK + PC_GAP / 2.0
+    let at = std.f32.floor((x - start) / step)
+    .Some(if at <= 0.0 { 0 } else { std.num.min<u64>(at.to_u64(), others) })
+}
+
+/// Follows a drag (phase 0 start, 1 move, 2 drop, 3 cancel), and does what it comes to.
+pub fn pc_drag(mut s: App, g: PcGrab, phase: u8, win_w: f32, win_h: f32) needs { Namb } {
+    // A press is only a press until the pointer has gone somewhere: a click moves nothing.
+    if phase == 0 {
+        s.pd.grab = .None
+        s.pd.press = .Some(g)
+        return
+    }
+    if s.pd.press is .Some(p) {
+        if phase == 1 && std.f32.abs(g.dx) + std.f32.abs(g.dy) < PC_SLACK { return }
+        s.pd.press = .None
+        // Let go where it was pressed, that was a click: what can be dragged gets no other.
+        if phase == 2 && std.f32.abs(g.dx) + std.f32.abs(g.dy) < PC_SLACK {
+            if p.id != 0 { s.pd.piece = p.id } else { pc_add(mut s, p.kind) }
+            return
+        }
+        if phase == 3 { return }
+        s.pd.grab = .Some(p)
+        s.pd.note = ""
+        if p.id != 0 { s.pd.piece = p.id }
+    }
+    let .Some(now) = s.pd.grab else { return }
+    // What was grabbed may move while it is held: it is where it began that counts.
+    now.dx = g.dx
+    now.dy = g.dy
+    let others = s.pd.d.pieces.len() - (if now.id != 0 { 1 } else { 0 })
+    let full = now.id == 0 && !pc_fits(s.pd.d, now.kind)
+    // A card goes where its middle is; a new piece, wide and flat, where the pointer is.
+    let (x, y) = if now.id != 0 { (now.x + now.w / 2.0, now.y + now.h / 2.0) } else { (now.px, now.py) }
+    let near = pc_drop(others, x + now.dx, y + now.dy, win_w, win_h)
+    now.at = if full { .None } else { near }
+    if phase == 1 {
+        s.pd.grab = .Some(now)
+        return
+    }
+    s.pd.grab = .None
+    if phase != 2 { return }
+    if now.id == 0 {
+        if now.at is .Some(at) { pc_put(mut s, now.kind, at) } else if full && near.is_some() { pc_add(mut s, now.kind) }
+        return
+    }
+    s.pd.piece = now.id
+    let .Some(at) = now.at else {
+        pc_remove(mut s)
+        return
+    }
+    let .Some(i) = pc_ix(s.pd.d, now.id) else { return }
+    let pieces: Vec<PdPiece> = []
+    for k in 0..s.pd.d.pieces.len() { if k != i { pieces.push(s.pd.d.pieces[k]) } }
+    pieces.insert(std.num.min<u64>(at, pieces.len()), s.pd.d.pieces[i]) ?? ()
+    pc_changed(mut s, pieces)
+}
+
+/// The row the guitar goes through, and what can be done to the picked piece.
+pub fn pc_board(s: App, mut v: ui.View<Msg>, w: f32) {
+    let e = s.pd
+    // The row as it would be if what is held were let go: 0 stands for a new one.
+    let row: Vec<u64> = []
+    for p in e.d.pieces { if !(e.grab is .Some(g) && g.id == p.id) { row.push(p.id) } }
+    if e.grab is .Some(g) && g.at is .Some(at) { row.insert(std.num.min<u64>(at, row.len()), g.id) ?? () }
+    let n = row.len()
+    let cw = pc_wide(n, w)
+    let bg = v.style(ui.Style { bg: .Some(c_bg()) })
+    v.col("easy", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        v.row("path", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            pc_end(mut v, "in", "Guitar", e.live.glow_in)
+            if n == 0 {
+                pc_cable(mut v, "c0", 24.0, e.live)
+                let over = e.grab.is_some()
+                let st = v.style(ui.Style { border_w: 1.0, border: .Some(c_line_strong()), radius: 12.0, corners: .Rounded, pad: ui.Insets.xy(20.0, 0.0), fade_enter: true })
+                v.col("none", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fixed { pt: 130.0 }, gap: 6.0, align: .Center, justify: .Center, style: st }) { mut v =>
+                    txt(mut v, "t", if over { "Drop it here" } else { "Drag a piece in here" }, 15.0, ui.FACE_SEMIBOLD, c_text())
+                    txt(mut v, "s", "Overdrive and Volume make a good start.", 12.0, ui.FACE_REGULAR, c_muted())
+                }
+                pc_cable(mut v, "c1", 24.0, e.live)
+            } else {
+                for k in 0..n {
+                    pc_cable(mut v, "c${k}", PC_GAP, e.live)
+                    if e.grab is .Some(g) && g.id == row[k] { pc_hole(mut v, g, cw, pd_paint(e.d.color)) }
+                    else if pc_ix(e.d, row[k]) is .Some(i) { pc_card(s, mut v, i, cw) }
+                }
+                pc_cable(mut v, "c${n}", PC_GAP, e.live)
+            }
+            pc_end(mut v, "out", "Amp", e.live.glow_out)
+            // Taken out of the row, what is held still has to be somewhere to be followed.
+            if e.grab is .Some(g) && g.id != 0 && g.at.is_none() { pc_hole(mut v, g, 0.0, pd_paint(e.d.color)) }
+        }
+        pd_rule(mut v, "r", false)
+        pc_picked(s, mut v)
+    }
+}
+
+/// The cable between two pieces; the signal runs along it.
+priv fn pc_cable(mut v: ui.View<Msg>, key: str, w: f32, l: PdLive) {
+    let lit = std.num.max<f32>(l.glow_in, l.glow_out)
+    v.canvas(key, ui.Size { w, h: 6.0 }) { mut g, _ =>
+        let a = ui.canvas.Pt.new(0.0, 3.0)
+        let b = ui.canvas.Pt.new(g.bounds.w, 3.0)
+        g.line(a, b, ui.canvas.StrokeStyle { width: 2.0, ink: c_line_strong() })
+        if lit > 0.02 { g.line(a, b, ui.canvas.StrokeStyle { width: 2.0 + 2.0 * lit, ink: c_blood().with_alpha(0.25 + 0.75 * lit) }) }
+    }
+}
+
+priv fn pc_end(mut v: ui.View<Msg>, key: str, name: str, glow: f32) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(c_raised(), c_blood(), glow * 0.35)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(c_line_strong(), c_blood(), glow)), corners: .Capsule })
+    v.row(key, ui.Box { w: .Fixed { pt: PC_JACK }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }) { mut v => txt(mut v, "t", name, 10.0, ui.FACE_SEMIBOLD, c_soft()) }
+}
+
+/// Where the held piece would go. One taken from the row leaves its grip here, so that the
+/// pointer still has hold of it.
+priv fn pc_hole(mut v: ui.View<Msg>, g: PcGrab, w: f32, paint: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(if w > 0.0 { paint.with_alpha(0.05) } else { ui.Color.clear() })
+        border_w: if w > 0.0 { 1.5 } else { 0.0 }
+        border: .Some(paint.with_alpha(0.55))
+        radius: 12.0
+        corners: .Rounded
+        animate: true
+        fade_enter: true
+    })
+    v.col_ix(g.id, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: PC_TALL }, style: st }) { mut v =>
+        if g.id != 0 { pc_grip(mut v, g.kind, g.id) }
+    }
+}
+
+priv fn pc_card(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let e = s.pd
+    let p = e.d.pieces[i]
+    let on = p.id == e.piece
+    let paint = pd_paint(e.d.color)
+    let st = v.style(ui.Style {
+        bg: .Some(c_raised())
+        border_w: if on { 2.0 } else { 1.0 }
+        border: .Some(if on { paint } else { c_line() })
+        hover_border: .Some(if on { paint } else { c_soft() })
+        radius: 12.0
+        corners: .Rounded
+        animate: true
+        fade_enter: true
+        fade_exit: true
+    })
+    v.col_ix(p.id, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: PC_TALL }, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 12.0), style: st }) { mut v =>
+        v.shared("pc${p.id}")
+        v.on_click(Msg.PcPick { id: p.id })
+        v.describe_click_label("${pc_title(p.kind)}, piece ${i + 1}")
+        pc_grip(mut v, p.kind, p.id)
+        pc_inside(s, mut v, i, w)
+    }
+}
+
+/// What a card shows: what the piece does to the sound going through it, and its knobs.
+priv fn pc_inside(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let e = s.pd
+    let p = e.d.pieces[i]
+    let paint = pd_paint(e.d.color)
+    let glow = std.num.max<f32>(e.live.glow_in, e.live.glow_out)
+    v.row("h", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        let lamp = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(c_line_strong(), paint, glow)), corners: .Capsule })
+        v.rect("lamp", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: lamp })
+        txt(mut v, "t", pc_title(p.kind), 13.0, ui.FACE_SEMIBOLD, c_text())
+    }
+    let shows = pc_shows(e.d, i)
+    v.row("pic", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
+        // While something plays, the picture is as loud as it is and moves along with it.
+        let loud = pd_loud(e.live, glow)
+        pc_picture(mut v, "p", pc_points(p.kind, pc_turned(e.d, i), e.live.phase, loud), if shows.is_empty() { std.num.min<f32>(w - 32.0, 84.0) } else { std.num.min<f32>(w - 76.0, 64.0) }, 28.0, paint)
+        if !shows.is_empty() { txt(mut v, "ms", shows, 11.0, ui.FACE_TABULAR_MONO, c_soft()) }
+    }
+    // The first knob on its own above two, or two and two, or one large one.
+    let knobs = pc_knobs(p.kind)
+    let small = std.num.clamp<f32>((w - 10.0) / 2.0 - 12.0, 26.0, 46.0)
+    let rows: Vec<Vec<u64>> = if knobs == 1 { [[0]] } else if knobs == 2 { [[0], [1]] } else if knobs == 3 { [[0], [1, 2]] } else { [[0, 1], [2, 3]] }
+    let first = pc_first(e.d.pieces, i)
+    v.col("knobs", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+        for r in 0..rows.len() {
+            v.row_ix(r, ui.Box { w: .Hug }) { mut v =>
+                for n in rows[r] {
+                    if pd_at_place(e.d, (first + n).to_i64()) is .Some(k) {
+                        let part = e.d.parts[k].clone()
+                        let size = if knobs == 1 { 64.0 } else { small }
+                        // On its own card a knob needs no number; its own name the player gave it stays.
+                        let name = if part.label.starts_with("${pc_knob(p.kind, n)} ") { pc_knob(p.kind, n) } else { part.label.clone() }
+                        knob_with(mut v, s.kedit, "k${n}", shorten(name, 8), fixed1(part.pos), part.pos / 10.0, K_PEDAL + first + n, true, paint, size)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The held piece, under the pointer, above everything else.
+pub fn pc_ghost(s: App, mut v: ui.View<Msg>, g: PcGrab) {
+    let e = s.pd
+    let paint = pd_paint(e.d.color)
+    let out = g.id != 0 && g.at.is_none()
+    let card = g.id != 0
+    let st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .Some(c_raised())
+        border_w: 2.0
+        border: .Some(if out { c_blood() } else { paint })
+        radius: if card { 12.0 } else { 8.0 }
+        corners: .Rounded
+        pad: ui.Insets.xy(if card { 0.0 } else { 10.0 }, 0.0)
+        scale: if out { 0.92 } else { 1.05 }
+        opacity: if out { 0.75 } else { 1.0 }
+        shadow_blur: 28.0
+        shadow_dy: 12.0
+        shadow_alpha: 0.55
+        // Never behind the pointer.
+        transition: .Snap
+    })
+    v.col("held", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.num.max<f32>(g.x + g.dx, 0.0), top: std.num.max<f32>(g.y + g.dy, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        if card {
+            let .Some(i) = pc_ix(e.d, g.id) else { return }
+            v.col("ghost", ui.Box { w: .Fixed { pt: g.w }, h: .Fixed { pt: g.h }, gap: 8.0, align: .Center, pad: ui.Insets.xy(0.0, 12.0), style: st }) { mut v =>
+                v.shared("pc${g.id}")
+                pc_inside(s, mut v, i, g.w)
+            }
+            if out { pc_tag(mut v, "Let go to take it out") }
+        } else {
+            v.row("ghost", ui.Box { w: .Fixed { pt: g.w }, h: .Fixed { pt: g.h }, gap: 12.0, align: .Center, style: st }) { mut v =>
+                // It becomes the card it is dropped as.
+                v.shared("pc${pc_new_id(e.d)}")
+                pc_tile(mut v, g.kind, false)
+            }
+            if !pc_fits(e.d, g.kind) { pc_tag(mut v, "The row is full") }
+        }
+    }
+}
+
+priv fn pc_tag(mut v: ui.View<Msg>, text: str) {
+    v.col("tagbox", ui.Box { w: .Hug, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+        let st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(c_blood()), corners: .Capsule, pad: ui.Insets.xy(10.0, 5.0), fade_enter: true })
+        v.row("tag", ui.Box { w: .Hug, style: st }) { mut v => txt(mut v, "t", text, 11.0, ui.FACE_SEMIBOLD, c_bg()) }
+    }
+}
+
+/// The picked piece in words, what its knobs do, its characters, and moving or taking it out.
+priv fn pc_picked(s: App, mut v: ui.View<Msg>) {
+    let e = s.pd
+    v.col("picked", ui.Box { w: .Fill, h: .Fixed { pt: PC_UNDER }, gap: 10.0, justify: .Center, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+        let .Some(i) = pc_ix(e.d, e.piece) else {
+            txt(mut v, "t", if e.d.pieces.is_empty() { "An empty pedal" } else { "Turn the knobs to hear it" }, 14.0, ui.FACE_SEMIBOLD, c_text())
+            pd_about(mut v, "The sound goes through the pieces from left to right, so their order matters. Drag them along the row to change it, or out of the row to take one out. Tap one to read what its knobs do.")
+            return
+        }
+        let p = e.d.pieces[i]
+        v.row("h", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            txt(mut v, "t", pc_title(p.kind), 14.0, ui.FACE_SEMIBOLD, c_text())
+            v.col("a", ui.Box { w: .Fill }) { mut v => pd_about(mut v, pc_about(p.kind)) }
+            pd_icon(mut v, "left", "chevron.left", "Move earlier", i > 0, Msg.PcMove { right: false })
+            pd_icon(mut v, "right", "chevron.right", "Move later", i + 1 < e.d.pieces.len(), Msg.PcMove { right: true })
+            button(mut v, "del", "Remove", .Secondary, Msg.PcRemove)
+        }
+        let dials = pc_dials(p.kind)
+        v.row("dials", ui.Box { gap: 16.0, align: .Start }) { mut v =>
+            for n in 0..dials.len() {
+                v.col_ix(n, ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                    txt(mut v, "n", dials[n].name, 11.0, ui.FACE_SEMIBOLD, c_soft())
+                    let st = v.style(text_style(11.0, ui.FACE_REGULAR, c_muted()))
+                    v.text_box("m", dials[n].more, .Fill, .Hug, st)
+                }
+            }
+        }
+        let styles = pc_styles(p.kind)
+        if !styles.is_empty() {
+            v.row("styles", ui.Box { gap: 8.0 }) { mut v =>
+                for k in 0..styles.len() { pd_choice(mut v, k, styles[k].name.clone(), styles[k].more.clone(), p.style == k, Msg.PcStyle { ix: k }) }
+            }
+        }
+    }
+}
+
+/// How the pedal is doing, in plain words, and whether that is a problem.
+pub fn pc_says(e: PedalEditor) -> (str, bool) {
+    if e.d.pieces.is_empty() { return ("Nothing in it yet: the guitar goes straight through.", false) }
+    if !e.report.playable { return ("This one can't be played. Undo the last step.", true) }
+    let drives: u64 = 0
+    for p in e.d.pieces { if p.kind == PC_DRIVE || p.kind == PC_DIST || p.kind == PC_FUZZ { drives += 1 } }
+    if pd_loudest(e.report.wave_out) < 0.001 { return ("Almost no sound gets through. Turn the Volume up.", true) }
+    if e.report.load > 60.0 { return ("It plays, but it is a lot of work for this computer and may crackle. Take a piece out.", true) }
+    if !e.report.notes.is_empty() && drives > 2 { return ("So many drives in a row make noise by themselves. Take one out.", true) }
+    if !e.report.notes.is_empty() { return (e.report.notes[0].text.clone(), true) }
+    if pd_loudest(e.report.wave_out) > 3.0 * pd_loudest(e.report.wave_in) { return ("It plays, and it is much louder than the guitar alone.", false) }
+    ("It plays.", false)
+}
+
+// ---------------------------------------------------------------------------
+// What its messages do
+
+/// Puts the pedal together again from other pieces.
+priv fn pc_changed(mut s: App, move pieces: Vec<PdPiece>) needs { Namb } {
+    commit_knob(mut s)
+    let next = pd_with_pieces(s.pd.d, pieces)
+    if next == s.pd.d { return }
+    pd_change(mut s.pd, next)
+    pd_changed(mut s)
+}
+
+pub fn pc_add(mut s: App, kind: u64) needs { Namb } {
+    if s.pd.d.pieces.len() >= PC_MAX {
+        pd_say(mut s.pd, "The row is full: it holds ${PC_MAX} pieces. Remove one first.", true)
+        return
+    }
+    pc_put(mut s, kind, pc_place(s.pd.d, s.pd.piece, kind))
+}
+
+/// Puts a new piece at place `at` in the row, and picks it.
+priv fn pc_put(mut s: App, kind: u64, at: u64) needs { Namb } {
+    let id = pc_new_id(s.pd.d)
+    let pieces = s.pd.d.pieces.clone()
+    pieces.insert(std.num.min<u64>(at, pieces.len()), PdPiece { id, kind }) ?? ()
+    pc_changed(mut s, pieces)
+    s.pd.piece = id
+}
+
+pub fn pc_remove(mut s: App) needs { Namb } {
+    let .Some(i) = pc_ix(s.pd.d, s.pd.piece) else { return }
+    let pieces: Vec<PdPiece> = []
+    for k in 0..s.pd.d.pieces.len() { if k != i { pieces.push(s.pd.d.pieces[k]) } }
+    // The one that takes its place is picked, so a second tap goes on.
+    let n = pieces.len()
+    let next = if n == 0 { 0 } else { pieces[std.num.min<u64>(i, n - 1)].id }
+    pc_changed(mut s, pieces)
+    s.pd.piece = next
+}
+
+pub fn pc_move(mut s: App, right: bool) needs { Namb } {
+    let .Some(i) = pc_ix(s.pd.d, s.pd.piece) else { return }
+    if (right && i + 1 >= s.pd.d.pieces.len()) || (!right && i == 0) { return }
+    let k = if right { i + 1 } else { i - 1 }
+    let pieces = s.pd.d.pieces.clone()
+    let p = pieces[i]
+    pieces[i] = pieces[k]
+    pieces[k] = p
+    pc_changed(mut s, pieces)
+}
+
+pub fn pc_style(mut s: App, ix: u64) needs { Namb } {
+    let .Some(i) = pc_ix(s.pd.d, s.pd.piece) else { return }
+    if ix >= pc_styles(s.pd.d.pieces[i].kind).len() { return }
+    let pieces = s.pd.d.pieces.clone()
+    pieces[i].style = ix
+    pc_changed(mut s, pieces)
+}
+
+/// Shows the pedal as pieces or as a circuit. A circuit changed by hand has no pieces to show.
+pub fn pd_on_easy(mut s: App, on: bool) needs { Namb } {
+    commit_knob(mut s)
+    pd_commit_value(mut s)
+    pd_let_go(mut s.pd)
+    if on && !pd_is_easy(s.pd.d) {
+        pd_say(mut s.pd, if s.pd.d.easy { "You changed this circuit by hand, so it isn't pieces any more. Undo to get them back." } else { "This one is wired by hand. For an Easy pedal, pick one under Open…" }, true)
+        return
+    }
+    if on == s.pd.simple { return }
+    s.pd.simple = on
+    s.pd.note = ""
+    pd_unpick(mut s.pd)
+    s.pd.piece = 0
+    s.pd.fit = true
+    s.pd.frame = s.pd.d.clone()
+}

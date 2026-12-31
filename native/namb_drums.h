@@ -99,14 +99,15 @@ inline Kit& kit()
 
 inline int kit_anchor() { return 0; }
 
-// Where the kit is: beside the binary in a bundle (Contents/Resources/drums), then
-// $NAMB_DRUMS_DIR, then the source tree's assets/drums (development builds and tests).
-inline std::string find_kit_dir()
+// Where a folder of the app's sounds is, known by a file in it: beside the binary in a bundle
+// (Contents/Resources/<name>), then in $<env>, then the source tree's assets/<name> (development
+// builds and tests). Empty when it is nowhere.
+inline std::string find_asset_dir(const std::string& name, const char* probe, const char* env_name)
 {
   namespace fs = std::filesystem;
   std::error_code ec;
   std::vector<std::string> tries;
-  // The binary (or plugin) this code is in: the kit sits in its bundle's Resources on macOS,
+  // The binary (or plugin) this code is in: the folder sits in its bundle's Resources on macOS,
   // beside it on Windows and in Linux's portable folder, or in ../share/nam-blood when installed.
   fs::path bin;
 #ifdef _WIN32
@@ -125,23 +126,25 @@ inline std::string find_kit_dir()
   {
     const fs::path dir = bin.parent_path();
 #if defined(__APPLE__)
-    tries.push_back((dir.parent_path() / "Resources" / "drums").string());
+    tries.push_back((dir.parent_path() / "Resources" / name).string());
 #else
-    tries.push_back((dir / "drums").string());
-    tries.push_back((dir.parent_path() / "share" / "nam-blood" / "drums").string());
-    tries.push_back((dir.parent_path() / "Resources" / "drums").string()); // a VST3 bundle's Contents/Resources
+    tries.push_back((dir / name).string());
+    tries.push_back((dir.parent_path() / "share" / "nam-blood" / name).string());
+    tries.push_back((dir.parent_path() / "Resources" / name).string()); // a VST3 bundle's Contents/Resources
 #endif
   }
-  if (const char* env = std::getenv("NAMB_DRUMS_DIR"))
+  if (const char* env = std::getenv(env_name))
     tries.push_back(env);
 #ifdef NAMB_ASSETS_DIR
-  tries.push_back(std::string(NAMB_ASSETS_DIR) + "/drums");
+  tries.push_back(std::string(NAMB_ASSETS_DIR) + "/" + name);
 #endif
   for (const auto& t : tries)
-    if (fs::exists(fs::path(t) / "kick_1_1.flac", ec))
+    if (fs::exists(fs::path(t) / probe, ec))
       return t;
   return "";
 }
+
+inline std::string find_kit_dir() { return find_asset_dir("drums", "kick_1_1.flac", "NAMB_DRUMS_DIR"); }
 
 inline bool decode_hit(const std::string& path, Hit& out)
 {

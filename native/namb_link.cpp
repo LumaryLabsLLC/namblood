@@ -8,10 +8,12 @@
 //                     {"t":"d","drums":{...}}           the drum pattern, after each edit
 //                     {"t":"f"}                          play a drum fill
 //                     {"t":"h","l":L,"v":V}             play one drum hit
+//                     {"t":"pw","i":I}                   watch the pedal in block I (-1: none)
 //   plugin -> editor  {"t":"hi","host":"..."}            on connect, then the rig as "state"
 //                     {"t":"state","rig":{...}}          the rig, when the DAW loads a project
 //                     {"t":"p","id":N,"v":x}            automation moved a master parameter
 //                     {"t":"m",...}                      meters, about 20 times a second
+//                     {"t":"pl","d":"..."}               the watched pedal as it plays, as often
 //                     {"t":"front"}                      bring the editor's window forward
 // The plugin applies what arrives on its main thread (namb_link_pump); the editor applies what
 // arrives in namb_link_poll, without sending it back.
@@ -28,6 +30,7 @@ uint64_t namb_link_arg(uint8_t*, size_t) { return 0; }
 int32_t namb_link_poll(void) { return 0; }
 void namb_link_note(int32_t, int32_t, int32_t, double) {}
 int32_t namb_link_remote_meter(int32_t, double*) { return 0; }
+int64_t namb_link_remote_live(uint8_t*, size_t) { return -1; }
 uint64_t namb_link_host(uint8_t*, size_t) { return 0; }
 void* namb_link_serve(void*, void (*)(void*), void*, const char*) { return nullptr; }
 void namb_link_close(void*) {}
@@ -175,6 +178,7 @@ struct Client
   std::atomic<bool> closed{false};
   std::thread reader;
   std::atomic<double> meters[16];
+  std::string live; // the watched pedal, under in_mu
   std::string host;
 };
 
@@ -276,8 +280,17 @@ struct Server
   {
     std::string pending;
     auto last_meter = std::chrono::steady_clock::now();
+    bool had_client = false;
     while (!stop.load())
     {
+      // An editor that is gone, however it went, plays no riff.
+      const bool has_client = client_fd.load() >= 0;
+      if (had_client && !has_client)
+      {
+        queue("{\"t\":\"rf\",\"i\":-1}");
+        queue("{\"t\":\"pw\",\"i\":-1}");
+      }
+      had_client = has_client;
       pollfd fds[2];
       int nfds = 0;
       fds[nfds++] = {listen_fd, POLLIN, 0};
@@ -346,6 +359,10 @@ struct Server
                   {"mb", namb_instance_meter(inst, NAMB_M_METRO_BEAT)},
                   {"mv", namb_instance_meter(inst, NAMB_M_MIDI_VERSION)}};
         send(m.dump(), true);
+        std::vector<uint8_t> live(8192);
+        const size_t n = std::min(size_t(namb_instance_pedal_live(inst, live.data(), live.size())), live.size());
+        if (n > 0)
+          send(json({{"t", "pl"}, {"d", std::string(live.begin(), live.begin() + long(n))}}).dump(), true);
       }
     }
   }
@@ -427,6 +444,17 @@ int32_t namb_link_connect(const uint8_t* path, size_t len)
           }
           catch (...)
           {
+          }
+          continue;
+        }
+        // So does the watched pedal.
+        if (l.rfind("{\"d\":\"", 0) == 0)
+        {
+          const json m = json::parse(l, nullptr, false);
+          if (m.is_object() && m.value("t", "") == "pl")
+          {
+            std::lock_guard<std::mutex> lock(c->in_mu);
+            c->live = m.value("d", "");
           }
           continue;
         }
@@ -529,6 +557,15 @@ void namb_link_note(int32_t kind, int32_t a, int32_t b, double value)
     case NAMB_LINK_DRUM_HIT: client_send(json({{"t", "h"}, {"l", a}, {"v", b}}).dump()); break;
     case NAMB_LINK_MIDI: client_send("{\"t\":\"mr\"}"); break;
     case NAMB_LINK_SOUNDS: client_send("{\"t\":\"ks\"}"); break;
+    case NAMB_LINK_PEDAL:
+    {
+      std::vector<uint8_t> d(size_t(namb_pedal_text(a, nullptr, 0)));
+      namb_pedal_text(a, d.data(), d.size());
+      client_send(json({{"t", "pd"}, {"i", a}, {"d", std::string(d.begin(), d.end())}}).dump(-1, ' ', false, json::error_handler_t::replace));
+      break;
+    }
+    case NAMB_LINK_WATCH: client_send(json({{"t", "pw"}, {"i", a}}).dump()); break;
+    case NAMB_LINK_RIFF: client_send(json({{"t", "rf"}, {"i", a}}).dump()); break;
     case NAMB_LINK_MIDI_LEARN: client_send(json({{"t", "ml"}, {"target", a}}).dump()); break;
     default: break;
   }
@@ -556,6 +593,16 @@ int32_t namb_link_remote_meter(int32_t id, double* out)
     case NAMB_M_MIDI_VERSION: *out = client->meters[id].load(); return 1;
     default: *out = 0.0; return 1;
   }
+}
+
+int64_t namb_link_remote_live(uint8_t* buf, size_t cap)
+{
+  if (client == nullptr)
+    return -1;
+  std::lock_guard<std::mutex> lock(client->in_mu);
+  if (buf != nullptr && cap > 0)
+    std::memcpy(buf, client->live.data(), std::min(cap, client->live.size()));
+  return int64_t(client->live.size());
 }
 
 uint64_t namb_link_host(uint8_t* buf, size_t cap)
@@ -659,7 +706,20 @@ int32_t namb_link_pump(void* srv)
       const json m = json::parse(line);
       const std::string t = m.value("t", "");
       if (t == "hello")
+      {
+        namb_riff(-1); // an editor before this one may have left one playing
         s->send(state_line());
+      }
+      else if (t == "pd")
+      {
+        const std::string d = m.value("d", "");
+        if (namb_pedal_set(int32_t(num(m, "i")), reinterpret_cast<const uint8_t*>(d.data()), d.size()) == 0)
+          bits |= 2;
+      }
+      else if (t == "pw")
+        namb_pedal_watch(int32_t(num(m, "i")));
+      else if (t == "rf")
+        namb_riff(int32_t(num(m, "i")));
       else if (t == "p")
       {
         namb_set_param(int32_t(num(m, "id")), num(m, "v"));

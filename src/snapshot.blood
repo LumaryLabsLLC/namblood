@@ -4,6 +4,9 @@ namespace namblood.snapshot
 
 priv const W: f32 = 1280.0
 priv const H: f32 = 900.0
+/// The smallest window, with a third argument `small`.
+priv const SMALL_W: f32 = 1180.0
+priv const SMALL_H: f32 = 720.0
 
 /// A state that shows every panel filled in.
 pub fn demo_state() -> namblood.App {
@@ -53,6 +56,9 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let out = args.get_cloned(0) ?? "snapshot.png"
         let mode = args.get_cloned(1) ?? ""
+        let small = (args.get_cloned(2) ?? "") == "small"
+        let wide = if small { SMALL_W } else { W }
+        let high = if small { SMALL_H } else { H }
         // `live` builds the real first-run state: engine, devices and the TONE3000 Trending list.
         let s = if mode == "live" { namblood.initial_state() } else if mode.is_empty() { namblood.App { inputs: ["Built-in Microphone"], outputs: ["Speakers"] } } else { demo_state() }
         // `space`, `pedal` and `cab` select that block of the demo; `drag` shows block 1 dragged to row 3, slot 4.
@@ -106,6 +112,93 @@ pub fn main() -> u8 {
             s.eq_preset = "Mix ready"
             if mode == "eqpresets" { s.dd = .Some(namblood.Dropdown { which: namblood.DD_EQ_PRESET, x: 830.0, y: 118.0, w: 190.0 }) }
         }
+        // The pedal designer, on a real engine: `build` the list to start from
+        // (`buildcircuit` the circuits, `buildmine` with some of the player's own), `board` a drive with
+        // its diode picked, `boardN` starter N, `boardempty`, `boardwire` a wire on its way,
+        // `pedalblock` the finished pedal in the chain.
+        if mode.starts_with("build") || mode.starts_with("easy") || mode.starts_with("board") || mode == "pedalblock" || mode == "blockfull" {
+            s = namblood.App { running: true }
+            s.slot = .Some(namblood.Slot { row: 0, col: 1 })
+            namblood.pd_new(mut s)
+            s.pd.easy_list = mode == "build" || mode == "buildmine" || mode.starts_with("easy")
+            if mode == "buildmine" {
+                for i in [2u64, 9, 6] {
+                    s.pd.mine.push(namblood.PdEntry { name: "My ${namblood.pd_recipes()[i].name.lower()}", more: "" })
+                    s.pd.made_of.push(namblood.pd_made_of(namblood.pd_text(namblood.pd_recipe(i))))
+                }
+                s.pd.mine.push(namblood.PdEntry { name: "Garage fuzz", more: "" })
+                s.pd.made_of.push("Circuit, 21 parts")
+            }
+            if !mode.starts_with("build") {
+                let ix: u64 = if mode == "boardempty" { 0 } else if mode == "boardecho" { 7 } else if mode == "boardreverb" { 8 } else if mode.starts_with("easy") { if mode.starts_with("easy1") && mode.len() > 5 && mode[5..6] < "a" { std.num.parse_u64(mode[4..6]) ?? 0 } else { std.num.parse_u64(mode[4..5]) ?? 0 } } else if mode.len() == 6 { std.num.parse_u64(mode[5..6]) ?? 2 } else { 2 }
+                namblood.pd_start(mut s, ix, false)
+            }
+            if mode == "board" || mode == "boardecho" { s.pd.part = 10 }
+            if mode == "boardreverb" { s.pd.part = 9 }
+            // `easyN` Easy pedal N, its first piece picked; `easyNfull` with the row full;
+            // `easyNcircuit` the circuit behind it.
+            if mode.starts_with("easy") {
+                if mode.ends_with("dist") { for k in 0..6u64 { namblood.pc_add(mut s, 3) } }
+                if mode.ends_with("full") { for k in [1u64, 4, 7, 4, 0] { namblood.pc_add(mut s, k) } }
+                if !s.pd.d.pieces.is_empty() { s.pd.piece = s.pd.d.pieces[0].id }
+                // `easyNdrag` the second piece held over the first; `easyNnew` a Fuzz from the list on
+                // its way in; `easyNaway` the first one out of the row. A fourth argument `live`: playing.
+                if mode.ends_with("drag") { s.pd.grab = .Some(namblood.PcGrab { kind: 1, id: s.pd.d.pieces[1].id, x: 760.0, y: 240.0, w: 164.0, h: 260.0, dx: -210.0, dy: 26.0, at: .Some(0) }) }
+                if mode.ends_with("new") { s.pd.grab = .Some(namblood.PcGrab { kind: 4, id: 0, x: 29.0, y: 300.0, w: 212.0, h: 42.0, dx: 440.0, dy: 60.0, at: .Some(1) }) }
+                if mode.ends_with("away") { s.pd.grab = .Some(namblood.PcGrab { kind: 1, id: s.pd.d.pieces[0].id, x: 420.0, y: 240.0, w: 164.0, h: 260.0, dx: 60.0, dy: 290.0 }) }
+                if mode.ends_with("circuit") || mode.ends_with("dist") { namblood.pd_on_easy(mut s, false) }
+            }
+            if args.get_cloned(3) is .Some(k) {
+                if k == "quiet" { s.running = false } else { s.pd.riff = .Some(std.num.parse_u64(k) ?? 0) }
+                // `easyNfull small panel`: the full row done, its knobs in the main window.
+                if k == "panel" {
+                    s.pd.note = ""
+                    namblood.pd_done(mut s)
+                }
+                // `live` a note through it, `rest` the moment after one.
+                if k == "live" || k == "rest" {
+                    // What a low note through it looks like.
+                    s.pd.riff = .Some(1)
+                    let text = "level\t0.28\t0.41"
+                    for name in ["in", "out"] {
+                        text = "${text}\n${name}"
+                        for i in 0..120u64 {
+                            let w = std.f32.sin(i.to_f32() / 119.0 * 12.566371) + 0.5 * std.f32.sin(i.to_f32() / 119.0 * 25.13274 + 0.6)
+                            text = "${text}\t${if name == "in" { 0.18 * w } else { 0.4 * std.f32.tanh(w * 2.5) }}"
+                        }
+                    }
+                    text = "${text}\nspec"
+                    for i in 0..60u64 { text = "${text}\t${-20.0 - (i.to_f32() - 14.0) * (i.to_f32() - 14.0) * 0.012 - 22.0 * std.f32.abs(std.f32.sin(i.to_f32() * 0.9))}" }
+                    for i in 0..12u64 { s.pd.live = namblood.pd_live(s.pd.live, text) }
+                    if k == "rest" { for i in 0..10u64 { s.pd.live = namblood.pd_live(s.pd.live, "level\t0\t0") } }
+                }
+                if k == "note" { namblood.pd_say(mut s.pd, "You already have a pedal called My Very Loud Overdrive. Save again to replace it, or change the name.", true) }
+            }
+            if mode == "boardpot" { s.pd.part = 13 }
+            if mode == "boardpnp" {
+                s.pd.tool = namblood.PK_PNP
+                s.pd.over = true
+                s.pd.to = namblood.PdAt { x: 38, y: 8 }
+            }
+            if mode == "boardwire" {
+                s.pd.wiring = true
+                s.pd.over = true
+                s.pd.from = namblood.PdAt { x: 26, y: 8 }
+                s.pd.to = namblood.PdAt { x: 38, y: 5 }
+                s.pd.d.wires.truncate(12)
+                namblood.pd_touch(mut s.pd)
+                namblood.pd_examine(mut s)
+            }
+            // A face with every place taken, two of them switches.
+            if mode == "boardfull" || mode == "blockfull" {
+                for n in 3..8u64 {
+                    s.pd.d = namblood.pd_parse("${namblood.pd_text(s.pd.d)}part ${40 + n} ${if n > 5 { "sw" } else { "pot" }} ${6 + 5 * (n - 3)} 32 0 ${if n > 5 { "0" } else { "100000" }} - 0 ${n} 5 Control ${n}\n")
+                }
+                namblood.pd_on_switch(mut s, 7)
+                if mode == "blockfull" { namblood.pd_done(mut s) }
+            }
+            if mode == "pedalblock" { namblood.pd_done(mut s) }
+        }
         if mode == "settings" || mode == "rates" {
             s.settings = true
             s.inputs = ["Scarlett 2i2 USB", "Studio Display Microphone", "MacBook Pro Microphone", "Cam Link 4K"]
@@ -154,11 +247,11 @@ pub fn main() -> u8 {
         // "zoom": an empty one-row chain at 125%, where pixel rounding shows.
         let k: f32 = if mode == "zoom" || mode == "drumzoom" { 1.25 } else { 1.0 }
         if mode == "zoom" { s.chain = []; s.rows = 1; s.sel = .None }
-        let sh = ui.Window.open(W * k, H * k, "NAM Blood", .Dark, ui.SurfaceMode.Standard { start_hidden: true })
+        let sh = ui.Window.open(wide * k, high * k, "NAM Blood", .Dark, ui.SurfaceMode.Standard { start_hidden: true })
         if !sh.is_open() { return 2u8 }
         defer sh.close()
         if mode == "zoom" { let _ = sh.set_ui_scale(1250) }
-        let w = ui.Scene.open<namblood.Msg>(64, W, H)
+        let w = ui.Scene.open<namblood.Msg>(64, wide, high)
         let text = w.slab.laid.begin_host(sh)
         let kind = w.step_host_text_with(s, mut sh, text, namblood.draw)
         w.slab.laid.end_host()

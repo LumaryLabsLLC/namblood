@@ -7,7 +7,7 @@ namespace namblood
 /// One block of the signal chain, as the engine describes it.
 @derive(Eq, Show)
 pub struct BlockView {
-    /// `nam` for a capture, `ir` for an impulse response.
+    /// `nam` for a capture, `ir` for an impulse response, `pedal` for one wired up here.
     pub kind: str = "nam"
     pub name: str = ""
     /// The TONE3000 tone title, when the block came from there.
@@ -49,6 +49,12 @@ pub struct BlockView {
     pub row: u64 = 0
     pub col: u64 = 0
     pub live: bool = true
+    /// Of a pedal wired up here (`kind` "pedal"): its paint, and by place on its face each
+    /// control's name ("" for none), whether it is a switch, and where it stands (0..10).
+    pub color: u64 = 0
+    pub knobs: Vec<str> = []
+    pub switches: Vec<bool> = []
+    pub turned: Vec<f32> = []
 }
 
 /// A tone photo uploaded to the window, or one that could not be loaded (`id` none).
@@ -202,6 +208,7 @@ pub const MENU_REPLACE: u64 = 1
 pub const MENU_LEFT: u64 = 2
 pub const MENU_RIGHT: u64 = 3
 pub const MENU_REMOVE: u64 = 4
+pub const MENU_EDIT: u64 = 5
 
 pub struct Library {
     pub tab: u64 = LIB_TRENDING
@@ -299,6 +306,8 @@ pub struct App {
     /// Scrolling over the tempo: what is left over below one BPM.
     pub wheel_acc: f32 = 0.0
     pub midi: Midi = Midi {}
+    /// The pedal designer (pedal.blood).
+    pub pd: PedalEditor = PedalEditor {}
     /// Changed since the preset was loaded or saved; and whether undo / redo have a step.
     pub dirty: bool = false
     pub can_undo: bool = false
@@ -512,6 +521,54 @@ pub enum Msg {
     DrumNameDraft { text: str }
     DrumSave
     DrumDelete
+    // The pedal designer: choosing where to start, then the board.
+    PdNew
+    PdChoose
+    PdStart { ix: u64, mine: bool }
+    PdEdit { ix: u64 }
+    PdDone
+    PdCancel
+    PdEscape
+    /// The pointer on the board: phase 0 down, 1 moved, 2 up, 3 given up, 4 left.
+    PdPointer { phase: u64, sx: f32, sy: f32, w: f32, h: f32 }
+    PdWheel { dx: f32, dy: f32, zoom: bool, sx: f32, sy: f32, w: f32, h: f32 }
+    /// 1 closer, -1 further, 0 the whole drawing.
+    PdZoom { by: i64, w: f32, h: f32 }
+    PdTool { kind: u64 }
+    PdDo { what: u64 }
+    PdUndo { forward: bool }
+    PdPick { id: u64 }
+    PdValueField { change: FieldEdit }
+    /// Shows the pedal as pieces, or as a circuit; and the same for the list to start from.
+    PdEasy { on: bool }
+    /// A sample of guitar or bass to hear the pedal with: starts it, or stops the one playing.
+    PdRiff { ix: u64 }
+    PdListEasy { on: bool }
+    PcAdd { kind: u64 }
+    PcPick { id: u64 }
+    /// A piece dragged from the list (`id` 0) or along the row: phase 0 start, 1 move, 2 drop,
+    /// 3 cancel. `x`, `y`, `w`, `h` are where what was grabbed stood in the window; `win_w` and
+    /// `win_h` the window; `px`, `py` where the pointer took hold.
+    PcDrag { kind: u64, id: u64, phase: u8, x: f32, y: f32, w: f32, h: f32, dx: f32, dy: f32, px: f32, py: f32, win_w: f32, win_h: f32 }
+    /// Looks at what the pedal does while a knob of it is still being turned.
+    PdLook
+    PcMove { right: bool }
+    PcRemove
+    PcStyle { ix: u64 }
+    PdValueCommit
+    PdValueStep { up: bool }
+    PdModel { ix: u64 }
+    PdTaper { ix: u64 }
+    PdShown
+    PdReorder { right: bool }
+    PdLabel { text: str }
+    PdName { text: str }
+    PdColor { ix: u64 }
+    PdSwitch { n: u64 }
+    PdSave
+    /// Writes the drawing to a file to pass on; adds files others passed on to My pedals.
+    PdExport
+    PdImport
     // Settings
     ShowSettings { open: bool }
     SettingsTab { tab: u64 }
@@ -602,7 +659,18 @@ pub fn parse_block_info(text: str) -> BlockView {
             "row" => b.row = std.num.parse_u64(value) ?? 0
             "col" => b.col = std.num.parse_u64(value) ?? 0
             "live" => b.live = value != "0"
-            _ => {}
+            "color" => b.color = std.num.parse_u64(value) ?? 0
+            _ => {
+                // knob0=kGain is a knob at place 0, knob1=sFat a switch at place 1.
+                if key.starts_with("knob") && !value.is_empty() {
+                    let n = std.num.parse_u64(key[4..key.len()]) ?? PD_FACE
+                    while n < PD_FACE && b.knobs.len() <= n { b.knobs.push(""); b.switches.push(false); b.turned.push(5.0) }
+                    if n < PD_FACE {
+                        b.knobs[n] = value[1..value.len()].clone()
+                        b.switches[n] = value.starts_with("s")
+                    }
+                }
+            }
         }
     }
     b
@@ -667,6 +735,9 @@ pub fn role_controls(role: str) -> Vec<Control> {
     [Control { id: K_BLOCK_IN, label: "Input" }, Control { id: K_BLOCK_LOW_CUT, label: "Low cut" }, Control { id: K_BLOCK_HIGH_CUT, label: "High cut" }, Control { id: K_BLOCK_MIX, label: "Mix" }, Control { id: K_BLOCK_OUT, label: "Output" }]
 }
 
+/// One of the knobs on a pedal wired up here (`K_PEDAL` + its place on the face).
+pub fn is_pedal_knob(id: u64) -> bool { id >= K_PEDAL && id < K_PEDAL + PD_FACE }
+
 /// The engine parameter behind a block knob.
 pub fn block_param(id: u64) -> i32 {
     if id == K_BLOCK_IN { return B_INPUT_DB }
@@ -679,6 +750,7 @@ pub fn block_param(id: u64) -> i32 {
     if id == K_BLOCK_TONE { return B_TONE }
     if id == K_BLOCK_LOW_CUT { return B_LOW_CUT_HZ }
     if id == K_BLOCK_HIGH_CUT { return B_HIGH_CUT_HZ }
+    if is_pedal_knob(id) { return B_KNOB + (id - K_PEDAL).to_i32() }
     B_PREDELAY_MS
 }
 
@@ -878,6 +950,7 @@ pub fn block_creator(b: BlockView) -> str { if !b.creator.is_empty() { b.creator
 /// and who captured it. (The model's architecture and file name are left to the block's info.)
 pub fn block_detail(b: BlockView) -> str {
     if b.kind == "ir" { return "Impulse response" }
+    if b.kind == "pedal" { return "Built here" }
     let parts: Vec<str> = []
     // The model often repeats the make ("Marshall" + "Marshall JCM800").
     let make = b.gear_make.trim()
@@ -1093,6 +1166,7 @@ pub fn block_value(b: BlockView, id: u64) -> f32 {
     if id == K_BLOCK_LOW_CUT { return b.low_cut }
     if id == K_BLOCK_HIGH_CUT { return b.high_cut }
     if id == K_BLOCK_PREDELAY { return b.predelay }
+    if is_pedal_knob(id) && id - K_PEDAL < b.turned.len() { return b.turned[id - K_PEDAL] }
     0.0
 }
 
@@ -1437,7 +1511,11 @@ priv fn drag_handlers(mut v: ui.View<Msg>, ix: u64) {
 
 priv fn card_face(s: App, mut v: ui.View<Msg>, b: BlockView, gear: str) {
     v.row("top", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
-        photo_tile(s, mut v, "tile", gear, b.image, 18.0)
+        if b.kind == "pedal" {
+            let shown: u64 = 0
+            for k in b.knobs { if !k.is_empty() { shown += 1 } }
+            pedal_tile(mut v, "tile", b.color, shown, 18.0)
+        } else { photo_tile(s, mut v, "tile", gear, b.image, 18.0) }
         v.space()
         if !b.enabled { txt(mut v, "k", "Off", 9.0, ui.FACE_MEDIUM, c_muted()) }
         let dot = v.style(ui.Style { bg: .Some(if b.enabled { c_ok() } else { c_muted().with_alpha(0.5) }), corners: .Capsule })
@@ -1842,10 +1920,11 @@ priv fn draw_block_editor(s: App, ix: u64, b: BlockView, mut v: ui.View<Msg>) {
                 v.row("title", ui.Box { w: .Hug, style: hit }) { mut v =>
                     txt(mut v, "t", shorten(block_label(b), 40), 17.0, ui.FACE_BOLD, c_cream())
                 }
-                v.describe_click_label("${block_label(b)}: double-click to open it in the browser")
+                let own = b.kind == "pedal"
+                v.describe_click_label("${block_label(b)}: double-click to ${if own { "edit its circuit" } else { "open it in the browser" }}")
                 v.on_input { move ev =>
                     match ev.kind {
-                        .Down { button, clicks } => if clicks == 2u32 { .Send(Msg.BlockTone { ix }) } else { .Pass }
+                        .Down { button, clicks } => if clicks == 2u32 { .Send(if own { Msg.PdEdit { ix } } else { Msg.BlockTone { ix } }) } else { .Pass }
                         _ => .Pass
                     }
                 }
@@ -1869,13 +1948,48 @@ priv fn draw_block_editor(s: App, ix: u64, b: BlockView, mut v: ui.View<Msg>) {
                 v.space()
                 link(mut v, "remove", "Remove", c_soft(), Msg.RemoveBlock)
                 button(mut v, "replace", "Replace…", .Secondary, Msg.OpenPicker { replace: true })
+                if b.kind == "pedal" { button(mut v, "edit", "Edit pedal…", .Secondary, Msg.PdEdit { ix }) }
             }
         }
         let rule = v.style(ui.Style { bg: .Some(c_plate_edge()) })
         v.rect("sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: KNOB + 24.0 }, style: rule })
+        if b.kind == "pedal" {
+            pedal_controls(s, b, mut v)
+            return
+        }
         v.row("controls", ui.Box { w: .Fill, gap: 4.0, align: .Center, justify: .SpaceEvenly }) { mut v =>
             for c in role_controls(role) {
                 knob_with(mut v, s.kedit, "k${c.id}", c.label, block_text(b, c.id), block_ratio(b, c.id), c.id, b.enabled, gear_color(gear), KNOB)
+            }
+        }
+    }
+}
+
+/// In how many rows `n` controls stand in the panel, and how large.
+pub fn pedal_rows(n: u64) -> (u64, f32) {
+    if n <= 9 { (1, KNOB) } else if n <= 18 { (2, 46.0) } else { (3, 38.0) }
+}
+
+/// The controls on its own face, in its own paint, and what every pedal built here has besides.
+priv fn pedal_controls(s: App, b: BlockView, mut v: ui.View<Msg>) {
+    let ids: Vec<u64> = []
+    for n in 0..b.knobs.len() { if !b.knobs[n].is_empty() { ids.push(K_PEDAL + n) } }
+    ids.push(K_BLOCK_OUT)
+    ids.push(K_BLOCK_MIX)
+    let (rows, size) = pedal_rows(ids.len())
+    let across = (ids.len() + rows - 1) / rows
+    v.col("controls", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        for r in 0..rows {
+            v.row_ix(r, ui.Box { w: .Fill, gap: 2.0, align: .Start, justify: .SpaceEvenly }) { mut v =>
+                for k in r * across..std.num.min<u64>((r + 1) * across, ids.len()) {
+                    let id = ids[k]
+                    let own = id >= K_PEDAL && id < K_PEDAL + PD_FACE
+                    if own && b.switches[id - K_PEDAL] { pedal_switch(mut v, id - K_PEDAL, b.knobs[id - K_PEDAL], b.turned[id - K_PEDAL] < 5.0, pd_paint(b.color)) }
+                    else {
+                        let name = if own { shorten(b.knobs[id - K_PEDAL], if rows > 1 { 9 } else { 10 }) } else if id == K_BLOCK_OUT { "Output" } else { "Blend" }
+                        knob_with(mut v, s.kedit, "k${id}", name, block_text(b, id), block_ratio(b, id), id, b.enabled, if own { pd_paint(b.color) } else { gear_color(block_gear(b)) }, size)
+                    }
+                }
             }
         }
     }
@@ -2823,7 +2937,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
         v.on_key(.Char { ch: 116u32 }, ui.Mods { cmd: true }, Msg.TunerWindow { open: !s.tuner.open })
         if s.settings { v.on_key(.Escape, ui.Mods {}, Msg.ShowSettings { open: false }) }
         // Cmd+Z undoes, Shift+Cmd+Z redoes; Cmd+K searches for a block to add.
-        if !s.settings && !s.drums.open {
+        if !s.settings && !s.drums.open && !s.pd.open {
             v.on_key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.OpenPicker { replace: false })
         }
         // Cmd + and Cmd - zoom the interface; Cmd 0 puts it back to 100%.
@@ -2832,12 +2946,12 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
         v.on_key(.Char { ch: 43u32 }, ui.Mods { cmd: true, shift: true }, Msg.ZoomStep { by: 1 })
         v.on_key(.Char { ch: 45u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: -1 })
         v.on_key(.Char { ch: 48u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: 0 })
-        if !s.settings {
+        if !s.settings && !s.pd.open {
             v.on_key(.Char { ch: 122u32 }, ui.Mods { cmd: true }, Msg.Undo)
             v.on_key(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, Msg.Redo)
         }
         // With a block selected: Backspace removes it and B bypasses it (as in Cortex Control).
-        if !s.settings && !s.picker && !s.drums.open && s.menu.is_none() && s.kedit.id == NO_KNOB && s.sel is .Some(i) && i < s.chain.len() {
+        if !s.settings && !s.picker && !s.drums.open && !s.pd.open && s.menu.is_none() && s.kedit.id == NO_KNOB && s.sel is .Some(i) && i < s.chain.len() {
             v.key(.Backspace, ui.Mods {}, Msg.RemoveBlock)
             v.key(.Delete, ui.Mods {}, Msg.RemoveBlock)
             v.key(.Char { ch: 98u32 }, ui.Mods {}, Msg.ToggleBlock { ix: i })
@@ -2862,6 +2976,7 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
         if s.eq_open && !s.settings { draw_eq_window(s, mut v) }
         if s.dd is .Some(d) && (s.settings || s.eq_open) { draw_dropdown(s, d, mut v) }
         if s.midi.open && !s.settings { draw_midi(s, mut v) }
+        if (s.pd.open || s.pd.chooser) && !s.settings { draw_pedal_window(s, mut v) }
         if s.menu is .Some(m) && m.ix < s.chain.len() && !s.settings { draw_block_menu(s, m.clone(), mut v) }
     }
 }
@@ -3055,6 +3170,8 @@ priv fn picker_tone(s: App, t: Tone, mut v: ui.View<Msg>) {
 
 priv fn picker_footer(s: App, mut v: ui.View<Msg>) {
     v.row("foot", ui.Box { align: .Center, gap: 14.0, pad: ui.Insets.xy(18.0, 10.0) }) { mut v =>
+        // Swapping a block keeps to captures: a new pedal goes into a slot of its own.
+        if !s.pick_replace { button(mut v, "build", "Build a pedal…", .Secondary, Msg.PdNew) }
         v.space()
         if s.lib.job == Job.Browse {
             ui.kit.spinner(mut v, "spin", 12.0, c_muted())
@@ -3148,6 +3265,12 @@ priv fn ensure_tick(mut s: App, mut cmds: ui.Cmds<Msg>) {
 }
 
 priv fn start_audio(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
+    open_audio(mut s)
+    if s.running { ensure_tick(mut s, mut cmds) }
+}
+
+/// Opens the devices. Whoever calls it keeps the meters going (`ensure_tick`).
+pub fn open_audio(mut s: App) needs { Namb } {
     // As a plugin's editor, the audio is the DAW's.
     if s.linked { return }
     if Namb.audio_start(device_index(s.in_sel), device_index(s.out_sel)) != 0i32 {
@@ -3156,12 +3279,19 @@ priv fn start_audio(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
     }
     s.running = true
     s.output_only = Namb.audio_output_only() != 0i32
-    if s.output_only && s.rig.source == 0 {
+    // A sample needs no input, so the source stays as it is.
+    if s.output_only && s.rig.source == 0 && s.pd.riff.is_none() {
         s.rig.source = 1
         set_param(P_SOURCE, 1.0)
     }
     say(mut s, if s.output_only { "Audio running, output only." } else { "Audio running. Play!" })
-    ensure_tick(mut s, mut cmds)
+}
+
+pub fn stop_audio(mut s: App) needs { Namb } {
+    Namb.audio_stop()
+    s.running = false
+    s.output_only = false
+    s.meters = Meters {}
 }
 
 /// As a plugin's editor: takes what the plugin sent (a rig the DAW loaded, automation), and
@@ -3234,6 +3364,7 @@ priv fn read_block(ix: u64) -> BlockView needs { Namb } {
     b.low_cut = Namb.block_get(i, B_LOW_CUT_HZ).to_f32()
     b.high_cut = Namb.block_get(i, B_HIGH_CUT_HZ).to_f32()
     b.predelay = Namb.block_get(i, B_PREDELAY_MS).to_f32()
+    for n in 0..b.knobs.len() { b.turned[n] = Namb.block_get(i, B_KNOB + n.to_i32()).to_f32() }
     b
 }
 
@@ -3440,6 +3571,43 @@ priv fn records_step(m: Msg) -> bool {
         Msg.Knob { id, dy, phase } => phase == 2u8
         Msg.BlockDrag { ix, phase, dx, dy, w, h } => phase == 2u8
         Msg.MarkDrag { pair, join, phase, dx, stride } => false
+        // Building a pedal has its own undo; what it comes to is one step, when it is done.
+        Msg.PdNew => false
+        Msg.PdChoose => false
+        Msg.PdStart { ix, mine } => false
+        Msg.PdEdit { ix } => false
+        Msg.PdCancel => false
+        Msg.PdEscape => false
+        Msg.PdPointer { phase, sx, sy, w, h } => false
+        Msg.PdWheel { dx, dy, zoom, sx, sy, w, h } => false
+        Msg.PdZoom { by, w, h } => false
+        Msg.PdTool { kind } => false
+        Msg.PdDo { what } => false
+        Msg.PdUndo { forward } => false
+        Msg.PdPick { id } => false
+        Msg.PdValueField { change } => false
+        Msg.PdEasy { on } => false
+        Msg.PdRiff { ix } => false
+        Msg.PdListEasy { on } => false
+        Msg.PcAdd { kind } => false
+        Msg.PcPick { id } => false
+        Msg.PcDrag { kind, id, phase, x, y, w, h, dx, dy, px, py, win_w, win_h } => false
+        Msg.PdLook => false
+        Msg.PcMove { right } => false
+        Msg.PcRemove => false
+        Msg.PcStyle { ix } => false
+        Msg.PdValueCommit => false
+        Msg.PdValueStep { up } => false
+        Msg.PdModel { ix } => false
+        Msg.PdTaper { ix } => false
+        Msg.PdShown => false
+        Msg.PdReorder { right } => false
+        Msg.PdLabel { text } => false
+        Msg.PdName { text } => false
+        Msg.PdColor { ix } => false
+        Msg.PdSave => false
+        Msg.PdExport => false
+        Msg.PdImport => false
         _ => true
     }
 }
@@ -3737,6 +3905,7 @@ priv fn knob_value(s: App, id: u64) -> f32 {
     if id == K_BALANCE || id == K_BALANCE + 1 { return s.route.balance[id - K_BALANCE] }
     if id == K_XOVER || id == K_XOVER + 1 { return s.route.xover_hz[id - K_XOVER] }
     if is_eq_knob(id) { return eq_get(s.eq.clone(), (id - K_EQ) / EQ_FIELDS, (id - K_EQ) % EQ_FIELDS) }
+    if id == K_PD_TRIM { return if pd_part_ix(s.pd.d, s.pd.part) is .Some(i) { s.pd.d.parts[i].pos } else { 0.0 } }
     if id >= K_BLOCK_IN {
         if s.sel is .Some(i) && i < s.chain.len() { return block_value(s.chain[i].clone(), id) }
         return 0.0
@@ -3771,9 +3940,14 @@ priv fn knob_set(mut s: App, id: u64, value: f32) needs { Namb } {
         eq_set(mut s, (id - K_EQ) / EQ_FIELDS, (id - K_EQ) % EQ_FIELDS, value)
         return
     }
+    if id == K_PD_TRIM {
+        pd_set_trim(mut s, value)
+        return
+    }
     if id >= K_BLOCK_IN {
         let .Some(ix) = s.sel else { return }
         set_block(mut s, ix, block_param(id), value)
+        if s.pd.open && is_pedal_knob(id) { pd_note_knob(mut s.pd, (id - K_PEDAL).to_i64(), value) }
         return
     }
     if is_drum_knob(id) {
@@ -3802,8 +3976,16 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T
     handle(mut s, move msg, mut cmds)
     // Each finished change becomes one undo step (the engine skips it when nothing changed).
     if step {
-        Namb.history_commit()
-        read_history(mut s)
+        // While a pedal is on the board, a turned knob changes the drawing, not the history.
+        if s.pd.open { pd_examine(mut s) } else {
+            Namb.history_commit()
+            read_history(mut s)
+        }
+    }
+    // While a knob turns, the pictures follow it: as often as looking is cheap.
+    if s.pd.open && s.pd.stale && !s.pd.looking {
+        s.pd.looking = true
+        cmds.after(std.time.millis(std.num.max<i64>(33, s.pd.look_ms * 3)), Msg.PdLook)
     }
     // A request started before the window opened has no tick yet: the first message starts one.
     if s.lib.job != Job.Idle || s.linked { ensure_tick(mut s, mut cmds) }
@@ -3812,6 +3994,64 @@ pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T
 priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T3k, ui.desktop.Host } {
     match move msg {
         Msg.Noop => {}
+        Msg.PdNew => pd_new(mut s)
+        Msg.PdChoose => pd_choose(mut s)
+        Msg.PdStart { ix, mine } => pd_start(mut s, ix, mine)
+        Msg.PdEdit { ix } => pd_edit(mut s, ix)
+        Msg.PdDone => pd_done(mut s)
+        Msg.PdCancel => pd_cancel(mut s)
+        Msg.PdEscape => pd_escape(mut s)
+        Msg.PdPointer { phase, sx, sy, w, h } => pd_on_pointer(mut s, phase, sx, sy, w, h)
+        Msg.PdWheel { dx, dy, zoom, sx, sy, w, h } => pd_on_wheel(mut s.pd, dx, dy, zoom, sx, sy, w, h)
+        Msg.PdZoom { by, w, h } => pd_on_zoom(mut s.pd, by, w, h)
+        Msg.PdTool { kind } => pd_take_tool(mut s, kind)
+        Msg.PdDo { what } => pd_on_do(mut s, what)
+        Msg.PdUndo { forward } => pd_on_undo(mut s, forward)
+        Msg.PdPick { id } => {
+            pd_commit_value(mut s)
+            pd_unpick(mut s.pd)
+            s.pd.part = id
+        }
+        Msg.PdValueField { change } => pd_on_field(mut s.pd, change)
+        Msg.PdEasy { on } => pd_on_easy(mut s, on)
+        Msg.PdRiff { ix } => {
+            pd_on_riff(mut s, ix)
+            if s.running { ensure_tick(mut s, mut cmds) }
+        }
+        Msg.PdListEasy { on } => { s.pd.easy_list = on }
+        Msg.PcAdd { kind } => pc_add(mut s, kind)
+        Msg.PcPick { id } => { s.pd.piece = id }
+        Msg.PcDrag { kind, id, phase, x, y, w, h, dx, dy, px, py, win_w, win_h } => {
+            pc_drag(mut s, PcGrab { kind, id, x, y, w, h, dx, dy, px, py }, phase, win_w, win_h)
+        }
+        Msg.PdLook => {
+            s.pd.looking = false
+            if s.pd.open && s.pd.stale { pd_examine(mut s) }
+        }
+        Msg.PcMove { right } => pc_move(mut s, right)
+        Msg.PcRemove => pc_remove(mut s)
+        Msg.PcStyle { ix } => pc_style(mut s, ix)
+        Msg.PdValueCommit => pd_commit_value(mut s)
+        Msg.PdValueStep { up } => pd_on_step(mut s, up)
+        Msg.PdModel { ix } => pd_on_model(mut s, ix)
+        Msg.PdTaper { ix } => pd_on_taper(mut s, ix)
+        Msg.PdShown => pd_on_shown(mut s)
+        Msg.PdReorder { right } => pd_on_reorder(mut s, right)
+        Msg.PdLabel { text } => { if pd_part_ix(s.pd.d, s.pd.part) is .Some(i) { s.pd.d.parts[i].label = text } }
+        Msg.PdName { text } => {
+            s.pd.d.name = text
+            s.pd.ask = ""
+        }
+        Msg.PdColor { ix } => { s.pd.d.color = ix }
+        Msg.PdSwitch { n } => pd_on_switch(mut s, n)
+        Msg.PdSave => pd_save(mut s)
+        Msg.PdExport => {
+            if pick_save("Export the pedal", pd_file_name(s.pd.d), "", ["nbpedal"]) is .Some(path) { pd_export_to(mut s, path) }
+        }
+        Msg.PdImport => {
+            let opts = ui.desktop.OpenFileOptions { title: .Some("Import pedals"), allowed_extensions: ["nbpedal"], allows_multiple: true }
+            if open_dialog(move opts) is .Some(paths) { pd_import_files(mut s, paths) }
+        }
         Msg.AddFile => {
             if s.chain.len() >= MAX_BLOCKS {
                 complain(mut s, "The chain is full: remove a block first.")
@@ -3823,13 +4063,13 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
                 handle(mut s, Msg.ReplaceFile, mut cmds)
                 return
             }
-            if pick_file("Add a NAM capture or an impulse response", ["nam", "wav"]) is .Some(path) {
+            if pick_file("Add a NAM capture, an impulse response or a pedal", ["nam", "wav", "nbpedal"]) is .Some(path) {
                 let _ = add_block(mut s, path, "", "", "", 0, "")
             }
         }
         Msg.ReplaceFile => {
             let .Some(ix) = s.sel else { return }
-            if pick_file("Replace with a NAM capture or an impulse response", ["nam", "wav"]) is .Some(path) {
+            if pick_file("Replace with a NAM capture, an impulse response or a pedal", ["nam", "wav", "nbpedal"]) is .Some(path) {
                 let _ = replace_block(mut s, ix, path, "", "", "", 0, "")
             }
         }
@@ -4014,10 +4254,8 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             if s.linked {
                 {}
             } else if s.running {
-                Namb.audio_stop()
-                s.running = false
-                s.output_only = false
-                s.meters = Meters {}
+                pd_riff_stop(mut s)
+                stop_audio(mut s)
                 say(mut s, "Audio stopped.")
             } else {
                 start_audio(mut s, mut cmds)
@@ -4029,6 +4267,7 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
                 s.meters = read_meters()
                 read_drum_meters(mut s.drums)
             }
+            pd_watch(mut s)
             midi_poll(mut s, mut cmds)
             s.metro_beat = if s.metro && (s.running || s.linked) { Namb.meter(M_METRO_BEAT).to_i64() } else { -1 }
             if s.tuner.open && (s.running || s.linked) { tuner_read(mut s.tuner, Namb.meter(M_TUNER_HZ).to_f32()) }
@@ -4644,7 +4883,8 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             s.menu = .None
             if m.ix >= s.chain.len() { return }
             s.sel = .Some(m.ix)
-            if id == MENU_TOGGLE { handle(mut s, Msg.ToggleBlock { ix: m.ix }, mut cmds) }
+            if id == MENU_EDIT { handle(mut s, Msg.PdEdit { ix: m.ix }, mut cmds) }
+            else if id == MENU_TOGGLE { handle(mut s, Msg.ToggleBlock { ix: m.ix }, mut cmds) }
             else if id == MENU_REPLACE { handle(mut s, Msg.OpenPicker { replace: true }, mut cmds) }
             else if id == MENU_LEFT { handle(mut s, Msg.MoveBlock { right: false }, mut cmds) }
             else if id == MENU_RIGHT { handle(mut s, Msg.MoveBlock { right: true }, mut cmds) }
@@ -5042,8 +5282,10 @@ pub fn main() -> u8 {
                         edit_focus = now
                     } else if now != edit_focus {
                         commit_knob(mut s)
-                        Namb.history_commit()
-                        read_history(mut s)
+                        if s.pd.open { pd_examine(mut s) } else {
+                            Namb.history_commit()
+                            read_history(mut s)
+                        }
                         r.invalidate(ui.app.MAIN)
                     }
                 }
@@ -5090,6 +5332,7 @@ priv fn draw_block_menu(s: App, m: BlockMenu, mut v: ui.View<Msg>) {
             v.col("menu", ui.Box { w: .Fixed { pt: MENU_W }, gap: 1.0, style: st }) { mut v =>
                 v.describe_dialog()
                 menu_item(mut v, MENU_TOGGLE, if b.enabled { "Turn off" } else { "Turn on" }, "B", true, false)
+                if b.kind == "pedal" { menu_item(mut v, MENU_EDIT, "Edit pedal…", "", true, false) }
                 menu_item(mut v, MENU_REPLACE, "Replace…", "", true, false)
                 menu_rule(mut v, "r1")
                 menu_item(mut v, MENU_LEFT, "Move left", "", b.col > 0, false)

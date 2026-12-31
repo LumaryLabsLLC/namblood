@@ -1,0 +1,2883 @@
+/// The pedal designer: a schematic you wire up yourself, part by part, which plays as a block of
+/// the chain while you work on it. The engine reads the drawing as text (native/namb_circuit.h)
+/// and works the circuit out; here is the drawing itself, what can be done to it, and its window.
+///
+/// Everything sits on a grid. A part has pins on grid points; a wire runs from one grid point to
+/// another in one bend. Pins and wire ends that touch are joined, and so is anything that ends on
+/// the middle of a wire. Wires that only cross are not.
+namespace namblood
+
+// ---------------------------------------------------------------------------
+// The drawing
+
+// Kinds of part, in the engine's order.
+pub const PK_IN: u64 = 0
+pub const PK_OUT: u64 = 1
+pub const PK_GND: u64 = 2
+pub const PK_V9: u64 = 3
+pub const PK_VREF: u64 = 4
+pub const PK_R: u64 = 5
+pub const PK_C: u64 = 6
+pub const PK_L: u64 = 7
+pub const PK_POT: u64 = 8
+pub const PK_SW: u64 = 9
+pub const PK_D: u64 = 10
+pub const PK_NPN: u64 = 11
+pub const PK_PNP: u64 = 12
+pub const PK_JFET: u64 = 13
+pub const PK_OPAMP: u64 = 14
+pub const PK_DELAY: u64 = 15
+pub const PK_REVERB: u64 = 16
+pub const PK_COUNT: u64 = 17
+
+pub const PD_MAX_PARTS: u64 = 240
+pub const PD_MAX_WIRES: u64 = 600
+/// How many knobs and switches fit on a pedal's face.
+pub const PD_FACE: u64 = 24
+/// Knob ids: the picked block's own knobs, then the trimmer picked in the editor.
+pub const K_PEDAL: u64 = 140
+pub const K_PD_TRIM: u64 = 130
+
+@derive(Eq, Show)
+pub struct PdPart {
+    pub id: u64 = 0
+    pub kind: u64 = PK_R
+    pub x: i64 = 0
+    pub y: i64 = 0
+    /// Quarter turns, clockwise; + 4 mirrored first.
+    pub rot: u64 = 0
+    /// Ohms, farads or henries.
+    pub value: f64 = 0.0
+    pub model: str = ""
+    /// A pot's: 0 linear, 1 audio, 2 reverse audio.
+    pub taper: u64 = 0
+    /// Its place on the pedal's face; -1 for a trimmer inside.
+    pub knob: i64 = -1
+    pub pos: f32 = 5.0
+    pub label: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct PdWire {
+    pub x1: i64 = 0
+    pub y1: i64 = 0
+    pub x2: i64 = 0
+    pub y2: i64 = 0
+    /// 0 runs along x first, 1 along y.
+    pub bend: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct PdDesign {
+    pub name: str = "New pedal"
+    pub color: u64 = 0
+    /// Made in Easy from these pieces. Only true to the drawing while `pd_is_easy` says so.
+    pub easy: bool = false
+    pub pieces: Vec<PdPiece> = []
+    pub parts: Vec<PdPart> = []
+    pub wires: Vec<PdWire> = []
+    /// Which of the pedals opened in this window it is; not in its file. Undo goes from one to
+    /// another whole, name and all, and not as it does between the steps of one.
+    pub sheet: u64 = 0
+}
+
+/// A grid point.
+@derive(Copy, Eq, Show)
+pub struct PdAt { pub x: i64 = 0, pub y: i64 = 0 }
+
+/// A grid point where something ends, and how many ways lead away from it: 1 is loose, 3 or more
+/// is a junction.
+@derive(Copy, Eq, Show)
+pub struct PdPoint { pub x: i64, pub y: i64, pub ways: u64, pub pin: bool }
+
+pub fn pd_kind_id(kind: u64) -> str {
+    let ids: Vec<str> = ["in", "out", "gnd", "v9", "vref", "r", "c", "l", "pot", "sw", "d", "npn", "pnp", "jfet", "opamp", "delay", "reverb"]
+    if kind < ids.len() { ids[kind].clone() } else { "r" }
+}
+
+pub fn pd_kind_of(id: str) -> Option<u64> {
+    for k in 0..PK_COUNT { if pd_kind_id(k) == id { return .Some(k) } }
+    .None
+}
+
+pub fn pd_kind_title(kind: u64) -> str {
+    let names: Vec<str> = ["Input", "Output", "Ground", "9 volts", "4.5 volts", "Resistor", "Capacitor", "Coil", "Knob", "Switch", "Diode", "NPN transistor", "PNP transistor", "FET", "Op-amp", "Delay chip", "Reverb unit"]
+    if kind < names.len() { names[kind].clone() } else { "" }
+}
+
+/// What a part does, in a line for its panel.
+pub fn pd_kind_about(kind: u64) -> str {
+    if kind == PK_IN { return "Where the guitar comes in." }
+    if kind == PK_OUT { return "Where the sound leaves the pedal." }
+    if kind == PK_GND { return "Zero volts. Every ground is the same point." }
+    if kind == PK_V9 { return "The battery's plus side." }
+    if kind == PK_VREF { return "Half the battery. It holds an op-amp in the middle of its range." }
+    if kind == PK_R { return "Holds current back. Bigger lets less through." }
+    if kind == PK_C { return "Passes treble more easily than bass, and stops steady voltages." }
+    if kind == PK_L { return "Passes bass more easily than treble." }
+    if kind == PK_POT { return "A resistor with a slider: what the player turns." }
+    if kind == PK_SW { return "Connects its single end to one of the other two." }
+    if kind == PK_D { return "Lets current through one way. It rounds off a loud signal." }
+    if kind == PK_NPN || kind == PK_PNP { return "A small current into the base steers a large one." }
+    if kind == PK_JFET { return "The gate's voltage steers the current, and takes none itself." }
+    if kind == PK_OPAMP { return "Makes the difference between + and − many times bigger." }
+    if kind == PK_DELAY { return "Plays its input back later. A resistor from Time to ground sets how much: the bigger, the longer and the darker." }
+    if kind == PK_REVERB { return "Lets its input ring on, as in a space. A resistor from Decay to ground sets how long: the bigger, the longer." }
+    ""
+}
+
+/// Pins as x, y pairs around the part's middle, unturned.
+pub fn pd_pins(kind: u64) -> Vec<i64> {
+    if kind == PK_IN { return [2, 0] }
+    if kind == PK_OUT { return [-2, 0] }
+    if kind == PK_GND || kind == PK_V9 || kind == PK_VREF { return [0, 0] }
+    if kind == PK_POT { return [-2, 0, 0, 2, 2, 0] }
+    if kind == PK_SW { return [-2, 0, 2, -1, 2, 1] }
+    if kind == PK_NPN || kind == PK_JFET { return [-2, 0, 1, -2, 1, 2] }
+    if kind == PK_PNP { return [-2, 0, 1, 2, 1, -2] }
+    if kind == PK_OPAMP { return [-3, 1, -3, -1, 3, 0] }
+    if kind == PK_DELAY || kind == PK_REVERB { return [-3, 0, 0, 3, 3, 0] }
+    [-2, 0, 2, 0]
+}
+
+pub fn pd_pin_name(kind: u64, pin: u64) -> str {
+    let names: Vec<str> = if kind == PK_POT { ["Low end", "Slider", "High end"] }
+        else if kind == PK_SW { ["Single end", "Up", "Down"] }
+        else if kind == PK_D { ["Plus end", "Minus end"] }
+        else if kind == PK_NPN || kind == PK_PNP { ["Base", "Collector", "Emitter"] }
+        else if kind == PK_JFET { ["Gate", "Drain", "Source"] }
+        else if kind == PK_OPAMP { ["+ input", "− input", "Output"] }
+        else if kind == PK_DELAY { ["Input", "Time", "Output"] }
+        else if kind == PK_REVERB { ["Input", "Decay", "Output"] }
+        else { ["One end", "Other end"] }
+    if pin < names.len() { names[pin].clone() } else { "" }
+}
+
+/// What a part can be: diode, transistor and op-amp types, with a word on each.
+pub fn pd_models(kind: u64) -> Vec<str> {
+    if kind == PK_D { return ["1N4148", "1N34A", "LED", "BAT41"] }
+    if kind == PK_NPN { return ["2N3904", "2N5088", "BC108", "AC127"] }
+    if kind == PK_PNP { return ["2N3906", "2N5087", "AC128"] }
+    if kind == PK_JFET { return ["2N5457", "J201"] }
+    if kind == PK_OPAMP { return ["TL072", "JRC4558", "LM308"] }
+    if kind == PK_DELAY { return ["PT2399", "MN3205", "MN3207"] }
+    if kind == PK_REVERB { return ["Spring", "Plate", "Hall"] }
+    []
+}
+
+pub fn pd_model_about(model: str) -> str {
+    match model {
+        "1N4148" => "Silicon, 0.6 V"
+        "1N34A" => "Germanium, 0.3 V"
+        "LED" => "Light, 1.7 V"
+        "BAT41" => "Schottky, 0.4 V"
+        "2N3904" => "Silicon"
+        "2N5088" => "Silicon, high gain"
+        "BC108" => "Silicon, for fuzz"
+        "AC127" => "Germanium"
+        "2N3906" => "Silicon"
+        "2N5087" => "Silicon, high gain"
+        "AC128" => "Germanium"
+        "2N5457" => "Medium"
+        "J201" => "High gain"
+        "TL072" => "Clean and fast"
+        "JRC4558" => "Warm"
+        "LM308" => "Slow, softens treble"
+        "PT2399" => "Echo, 30 ms to 1 s"
+        "MN3205" => "Dark, 20 to 205 ms"
+        "MN3207" => "Doubling, 3 to 51 ms"
+        "Spring" => "Splashy, 0.2 to 4 s"
+        "Plate" => "Bright, 0.2 to 4 s"
+        "Hall" => "Large, 0.3 to 8 s"
+        _ => ""
+    }
+}
+
+/// Turns a point around a part's middle as the part is turned.
+pub fn pd_turn(x: f32, y: f32, rot: u64) -> (f32, f32) {
+    let a = x
+    let b = if rot >= 4 { 0.0 - y } else { y }
+    for _ in 0..(rot % 4) {
+        let t = a
+        a = 0.0 - b
+        b = t
+    }
+    (a, b)
+}
+
+/// The other way round: from the board into a part's own drawing.
+pub fn pd_unturn(x: f32, y: f32, rot: u64) -> (f32, f32) {
+    let a = x
+    let b = y
+    for _ in 0..(rot % 4) {
+        let t = a
+        a = b
+        b = 0.0 - t
+    }
+    (a, if rot >= 4 { 0.0 - b } else { b })
+}
+
+pub fn pd_pin_count(kind: u64) -> u64 { pd_pins(kind).len() / 2 }
+
+/// Where pin `pin` of a part is on the board.
+pub fn pd_pin_at(p: PdPart, pin: u64) -> PdAt {
+    let at = pd_pins(p.kind)
+    let (dx, dy) = pd_turn(at[pin * 2].to_f32(), at[pin * 2 + 1].to_f32(), p.rot)
+    PdAt { x: p.x + std.f32.round(dx).to_i64(), y: p.y + std.f32.round(dy).to_i64() }
+}
+
+/// What the engine calls a part in its messages.
+pub fn pd_part_name(p: PdPart) -> str {
+    if !p.label.is_empty() && (p.kind == PK_POT || p.kind == PK_SW) { return p.label.clone() }
+    let letters: Vec<str> = ["IN", "OUT", "GND", "9V", "4.5V", "R", "C", "L", "P", "S", "D", "Q", "Q", "J", "U", "U", "U"]
+    if p.kind < PK_R { return letters[p.kind].clone() }
+    "${letters[p.kind]}${p.id}"
+}
+
+pub fn pd_part_ix(d: PdDesign, id: u64) -> Option<u64> {
+    for i in 0..d.parts.len() { if d.parts[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn pd_next_id(d: PdDesign) -> u64 {
+    let top: u64 = 0
+    for p in d.parts { if p.id > top { top = p.id } }
+    top + 1
+}
+
+/// Where a wire bends.
+pub fn pd_corner(w: PdWire) -> PdAt { if w.bend == 0 { PdAt { x: w.x2, y: w.y1 } } else { PdAt { x: w.x1, y: w.y2 } } }
+
+priv fn iabs(x: i64) -> i64 { if x < 0 { 0 - x } else { x } }
+
+priv fn between(a: i64, b: i64, x: i64) -> bool { (x >= a && x <= b) || (x >= b && x <= a) }
+
+pub fn pd_on_leg(ax: i64, ay: i64, bx: i64, by: i64, x: i64, y: i64) -> bool { between(ax, bx, x) && between(ay, by, y) }
+
+pub fn pd_on_wire(w: PdWire, x: i64, y: i64) -> bool {
+    let c = pd_corner(w)
+    pd_on_leg(w.x1, w.y1, c.x, c.y, x, y) || pd_on_leg(c.x, c.y, w.x2, w.y2, x, y)
+}
+
+/// Every point where a pin or a wire end is, once, with how many ways lead away from it.
+pub fn pd_points(d: PdDesign) -> Vec<PdPoint> {
+    let out: Vec<PdPoint> = []
+    for p in d.parts {
+        for k in 0..pd_pin_count(p.kind) {
+            let at = pd_pin_at(p, k)
+            pd_add_point(mut out, at.x, at.y, 1, true)
+        }
+    }
+    for w in d.wires {
+        pd_add_point(mut out, w.x1, w.y1, 1, false)
+        pd_add_point(mut out, w.x2, w.y2, 1, false)
+    }
+    // A wire that runs on past a point leads away from it twice.
+    for i in 0..out.len() {
+        let p = out[i]
+        for w in d.wires {
+            if (w.x1 == p.x && w.y1 == p.y) || (w.x2 == p.x && w.y2 == p.y) { continue }
+            if pd_on_wire(w, p.x, p.y) { out[i].ways += 2 }
+        }
+    }
+    out
+}
+
+priv fn pd_add_point(mut out: Vec<PdPoint>, x: i64, y: i64, ways: u64, pin: bool) {
+    for i in 0..out.len() {
+        if out[i].x == x && out[i].y == y {
+            out[i].ways += ways
+            if pin { out[i].pin = true }
+            return
+        }
+    }
+    out.push(PdPoint { x, y, ways, pin })
+}
+
+// ---------------------------------------------------------------------------
+// Text
+
+priv fn one_line(text: str, max: u64) -> str {
+    let flat = std.text.join(text.replace("\t", " ").replace("\r", " ").split("\n"), " ")
+    shorten(flat, max)
+}
+
+pub fn pd_text(d: PdDesign) -> str {
+    let name = trimmed(one_line(d.name, 40))
+    let out = "nbpedal 1\nname ${if name.is_empty() { "My pedal" } else { name }}\ncolor ${d.color}\n"
+    if pd_is_easy(d) {
+        out.push("easy")
+        for p in d.pieces { out.push(" ${p.id}:${pc_id(p.kind)}:${p.style}") }
+        out.push("\n")
+    }
+    for p in d.parts {
+        let model = if p.model.is_empty() { "-" } else { p.model.clone() }
+        let label = trimmed(one_line(p.label, 16))
+        let tail = if label.is_empty() { "" } else { " ${label}" }
+        out.push("part ${p.id} ${pd_kind_id(p.kind)} ${p.x} ${p.y} ${p.rot} ${p.value} ${model} ${p.taper} ${p.knob} ${p.pos}${tail}\n")
+    }
+    for w in d.wires { out.push("wire ${w.x1} ${w.y1} ${w.x2} ${w.y2} ${w.bend}\n") }
+    out
+}
+
+pub fn pd_parse(text: str) -> PdDesign {
+    let d = PdDesign {}
+    for line in text.lines() {
+        if line.starts_with("name ") {
+            d.name = line[5..line.len()].clone()
+        } else if line.starts_with("color ") {
+            d.color = std.num.parse_u64(line[6..line.len()]) ?? 0
+        } else if line == "easy" || line.starts_with("easy ") {
+            d.easy = true
+            for word in line.split(" ") {
+                let f = word.split(":")
+                if f.len() == 3 && pc_of(f[1]) is .Some(kind) { d.pieces.push(PdPiece { id: std.num.parse_u64(f[0]) ?? 0, kind, style: std.num.parse_u64(f[2]) ?? 0 }) }
+            }
+        } else if line.starts_with("part ") {
+            let f = line.split(" ")
+            if f.len() < 11 { continue }
+            let .Some(kind) = pd_kind_of(f[2]) else { continue }
+            let label = ""
+            for i in 11..f.len() { label = if label.is_empty() { f[i].clone() } else { "${label} ${f[i]}" } }
+            d.parts.push(PdPart {
+                id: std.num.parse_u64(f[1]) ?? 0
+                kind
+                x: std.num.parse_i64(f[3]) ?? 0
+                y: std.num.parse_i64(f[4]) ?? 0
+                rot: std.num.parse_u64(f[5]) ?? 0
+                value: std.num.parse_f64(f[6]) ?? 0.0
+                model: if f[7] == "-" { "" } else { f[7].clone() }
+                taper: std.num.parse_u64(f[8]) ?? 0
+                knob: std.num.parse_i64(f[9]) ?? -1
+                pos: (std.num.parse_f64(f[10]) ?? 5.0).to_f32()
+                label
+            })
+        } else if line.starts_with("wire ") {
+            let f = line.split(" ")
+            if f.len() < 6 { continue }
+            d.wires.push(PdWire { x1: std.num.parse_i64(f[1]) ?? 0, y1: std.num.parse_i64(f[2]) ?? 0, x2: std.num.parse_i64(f[3]) ?? 0, y2: std.num.parse_i64(f[4]) ?? 0, bend: std.num.parse_u64(f[5]) ?? 0 })
+        }
+    }
+    d
+}
+
+/// Three figures and no more zeros than needed: 4.7, 220, 1.
+priv fn figures(x: f64) -> str {
+    let places: f64 = if x >= 99.95 { 1.0 } else if x >= 9.995 { 10.0 } else { 100.0 }
+    let n = std.f64.round(x * places).to_i64()
+    let whole = n / places.to_i64()
+    let part = n % places.to_i64()
+    if part == 0 { return "${whole}" }
+    if places == 10.0 { return "${whole}.${part}" }
+    if part % 10 == 0 { return "${whole}.${part / 10}" }
+    if part < 10 { "${whole}.0${part}" } else { "${whole}.${part}" }
+}
+
+pub fn pd_has_value(kind: u64) -> bool { kind == PK_R || kind == PK_C || kind == PK_L || kind == PK_POT }
+
+/// A value the way it is written on a schematic: 4.7k, 100n, 2.2µ.
+pub fn pd_value_text(kind: u64, x: f64) -> str {
+    if kind == PK_C {
+        if x < 0.9995e-9 { return "${figures(x * 1.0e12)}p" }
+        if x < 0.9995e-6 { return "${figures(x * 1.0e9)}n" }
+        return "${figures(x * 1.0e6)}µ"
+    }
+    if kind == PK_L {
+        if x < 0.9995e-3 { return "${figures(x * 1.0e6)}µ" }
+        if x < 0.9995 { return "${figures(x * 1.0e3)}m" }
+        return "${figures(x)}"
+    }
+    if x >= 0.9995e6 { return "${figures(x / 1.0e6)}M" }
+    if x >= 999.5 { return "${figures(x / 1.0e3)}k" }
+    figures(x)
+}
+
+/// How late a delay chip is with `ohms` from its Time pin to ground, in milliseconds: the engine's
+/// sums (`delay_seconds`), for a knob that is being turned.
+pub fn pd_delay_ms(model: str, ohms: f64) -> f32 {
+    let (least, most): (f64, f64) = if model == "MN3205" { (20.48, 204.8) } else if model == "MN3207" { (2.56, 51.2) } else { (29.7, 1000.0) }
+    std.num.min<f64>(least * (1.0 + ohms / 2590.0), most).to_f32()
+}
+
+/// How long a reverb unit rings on with `ohms` from its Decay pin to ground, in seconds: the
+/// engine's sums (`reverb_seconds`).
+pub fn pd_reverb_s(model: str, ohms: f64) -> f32 {
+    let (least, most): (f64, f64) = if model == "Hall" { (0.3, 8.0) } else { (0.2, 4.0) }
+    std.num.min<f64>(least * (1.0 + ohms / 2590.0), most).to_f32()
+}
+
+pub fn pd_s_text(s: f32) -> str { "${fixed1(s)} s" }
+
+pub fn pd_ms_text(ms: f32) -> str { if ms < 9.95 { "${fixed1(ms)} ms" } else { "${std.f32.round(ms).to_i64()} ms" } }
+
+pub fn pd_unit(kind: u64) -> str { if kind == PK_C { "F" } else if kind == PK_L { "H" } else { "Ω" } }
+
+pub fn pd_limits(kind: u64) -> (f64, f64) {
+    if kind == PK_C { return (1.0e-12, 1.0e-3) }
+    if kind == PK_L { return (1.0e-6, 100.0) }
+    if kind == PK_POT { return (100.0, 1.0e7) }
+    (1.0, 2.2e7)
+}
+
+/// A typed value: "4.7k", "4k7", "100n", "0.1uF", "470". A bare number of a capacitor is in nF
+/// when it is 1 or more (nobody means farads), of a coil in henries.
+pub fn pd_value_read(kind: u64, text: str) -> Option<f64> {
+    let digits = ""
+    let after = ""
+    let scale: f64 = 0.0
+    let seen = false
+    for b in std.bytes.of_str(text.replace("µ", "u").replace("μ", "u")) {
+        if b >= 48u8 && b <= 57u8 {
+            if scale != 0.0 { after.push_byte(b) } else { digits.push_byte(b) }
+            seen = true
+        } else if b == 46u8 || b == 44u8 {
+            if scale == 0.0 { digits.push(".") }
+        } else if scale == 0.0 && seen {
+            // p, n, u, m, k, M.
+            scale = if b == 112u8 || b == 80u8 { 1.0e-12 }
+                else if b == 110u8 || b == 78u8 { 1.0e-9 }
+                else if b == 117u8 || b == 85u8 { 1.0e-6 }
+                else if b == 107u8 || b == 75u8 { 1.0e3 }
+                else if b == 77u8 || b == 109u8 { if kind == PK_R || kind == PK_POT { 1.0e6 } else { 1.0e-3 } }
+                else { 0.0 }
+        }
+    }
+    if !seen { return .None }
+    let whole = if !after.is_empty() && !digits.contains(".") { "${digits}.${after}" } else { digits }
+    let r = try std.num.parse_f64(whole)
+    let .Ok(x) = r else { return .None }
+    let by = if scale != 0.0 { scale } else if kind == PK_C && x >= 1.0 { 1.0e-9 } else { 1.0 }
+    let (lo, hi) = pd_limits(kind)
+    if x <= 0.0 { return .None }
+    .Some(std.num.clamp<f64>(x * by, lo, hi))
+}
+
+/// The next value parts are made in, up or down.
+pub fn pd_value_step(kind: u64, x: f64, up: bool) -> f64 {
+    let series: Vec<f64> = if kind == PK_POT { [1.0, 2.5, 5.0] } else if kind == PK_C { [1.0, 1.5, 2.2, 3.3, 4.7, 6.8] } else { [1.0, 1.2, 1.5, 1.8, 2.2, 2.7, 3.3, 3.9, 4.7, 5.6, 6.8, 8.2] }
+    let (lo, hi) = pd_limits(kind)
+    let best = x
+    let decade: f64 = 1.0e-12
+    while decade < 1.0e9 {
+        for m in series {
+            let v = m * decade
+            if up && v > x * 1.01 { return std.num.clamp<f64>(v, lo, hi) }
+            if !up && v < x * 0.99 { best = v }
+        }
+        decade = decade * 10.0
+    }
+    if up { hi } else { std.num.clamp<f64>(best, lo, hi) }
+}
+
+// ---------------------------------------------------------------------------
+// What can be done to it
+
+pub fn pd_new_part(d: PdDesign, kind: u64, x: i64, y: i64, rot: u64) -> PdPart {
+    let p = PdPart { id: pd_next_id(d), kind, x, y, rot }
+    if kind == PK_R { p.value = 10000.0 }
+    if kind == PK_C { p.value = 1.0e-7 }
+    if kind == PK_L { p.value = 0.5 }
+    if kind == PK_POT { p.value = 100000.0 }
+    let models = pd_models(kind)
+    if !models.is_empty() { p.model = models[0].clone() }
+    if kind == PK_POT || kind == PK_SW {
+        p.knob = pd_free_place(d)
+        p.label = if kind == PK_SW { "Switch" } else if p.knob >= 0 { "Knob ${p.knob + 1}" } else { "" }
+        if kind == PK_SW { p.pos = 0.0 }
+    }
+    p
+}
+
+/// The first free place on the face, -1 when it is full.
+pub fn pd_free_place(d: PdDesign) -> i64 {
+    for n in 0..PD_FACE { if pd_at_place(d, n.to_i64()) is .None { return n.to_i64() } }
+    -1
+}
+
+/// The part whose knob is at place `n` of the face.
+pub fn pd_at_place(d: PdDesign, n: i64) -> Option<u64> {
+    if n < 0 { return .None }
+    for i in 0..d.parts.len() { if d.parts[i].knob == n { return .Some(i) } }
+    .None
+}
+
+/// Part `id` moved, with the wire ends on its pins coming along.
+pub fn pd_moved(d: PdDesign, id: u64, dx: i64, dy: i64) -> PdDesign {
+    let out = d.clone()
+    let .Some(i) = pd_part_ix(d, id) else { return out }
+    out.parts[i].x += dx
+    out.parts[i].y += dy
+    pd_follow(mut out, d.parts[i].clone(), out.parts[i].clone())
+    out
+}
+
+/// Moves the wire ends that were on `old`'s pins to where `now` has them.
+priv fn pd_follow(mut d: PdDesign, old: PdPart, now: PdPart) {
+    for w in 0..d.wires.len() {
+        let was = d.wires[w]
+        for k in 0..pd_pin_count(old.kind) {
+            let a = pd_pin_at(old, k)
+            let b = pd_pin_at(now, k)
+            if was.x1 == a.x && was.y1 == a.y { d.wires[w].x1 = b.x; d.wires[w].y1 = b.y }
+            if was.x2 == a.x && was.y2 == a.y { d.wires[w].x2 = b.x; d.wires[w].y2 = b.y }
+        }
+    }
+}
+
+/// Part `id` turned a quarter clockwise, or mirrored. The wires stay on the pins they were on.
+pub fn pd_turned(d: PdDesign, id: u64, mirror: bool) -> PdDesign {
+    let out = d.clone()
+    let .Some(i) = pd_part_ix(d, id) else { return out }
+    let r = d.parts[i].rot
+    // Mirrored about its own long axis: flipping comes before turning, so only the flag changes.
+    out.parts[i].rot = if mirror { (r + 4) % 8 } else { (r / 4) * 4 + (r + 1) % 4 }
+    pd_follow(mut out, d.parts[i].clone(), out.parts[i].clone())
+    pd_drop_empty(mut out)
+    out
+}
+
+/// Drops wires that go nowhere, and all but one of any that are the same.
+pub fn pd_drop_empty(mut d: PdDesign) {
+    let keep: Vec<PdWire> = []
+    for w in d.wires {
+        if w.x1 == w.x2 && w.y1 == w.y2 { continue }
+        let twin = false
+        for k in keep { if k == w { twin = true } }
+        if !twin { keep.push(w) }
+    }
+    d.wires = keep
+}
+
+/// A part with two ends dropped onto a wire goes into the wire, which is cut between its ends.
+pub fn pd_cut_in(mut d: PdDesign, id: u64) {
+    let .Some(i) = pd_part_ix(d, id) else { return }
+    if pd_pin_count(d.parts[i].kind) != 2 { return }
+    let a = pd_pin_at(d.parts[i], 0)
+    let b = pd_pin_at(d.parts[i], 1)
+    let out: Vec<PdWire> = []
+    for w in d.wires {
+        let c = pd_corner(w)
+        let first = pd_on_leg(w.x1, w.y1, c.x, c.y, a.x, a.y) && pd_on_leg(w.x1, w.y1, c.x, c.y, b.x, b.y)
+        let second = pd_on_leg(c.x, c.y, w.x2, w.y2, a.x, a.y) && pd_on_leg(c.x, c.y, w.x2, w.y2, b.x, b.y)
+        if !first && !second {
+            out.push(w)
+            continue
+        }
+        // The pin nearer the wire's start takes that side.
+        let from = if first { PdAt { x: w.x1, y: w.y1 } } else { c }
+        let da = iabs(a.x - from.x) + iabs(a.y - from.y)
+        let db = iabs(b.x - from.x) + iabs(b.y - from.y)
+        let near = if da <= db { a } else { b }
+        let far = if da <= db { b } else { a }
+        if first {
+            out.push(PdWire { x1: w.x1, y1: w.y1, x2: near.x, y2: near.y })
+            out.push(PdWire { x1: far.x, y1: far.y, x2: w.x2, y2: w.y2, bend: w.bend })
+        } else {
+            out.push(PdWire { x1: w.x1, y1: w.y1, x2: near.x, y2: near.y, bend: w.bend })
+            out.push(PdWire { x1: far.x, y1: far.y, x2: w.x2, y2: w.y2 })
+        }
+    }
+    d.wires = out
+    pd_drop_empty(mut d)
+}
+
+/// A wire between two points, bent the way that runs over fewer pins on its way.
+pub fn pd_wire_between(d: PdDesign, a: PdAt, b: PdAt) -> PdWire {
+    let one = PdWire { x1: a.x, y1: a.y, x2: b.x, y2: b.y, bend: 0 }
+    let two = PdWire { x1: a.x, y1: a.y, x2: b.x, y2: b.y, bend: 1 }
+    let n1 = pd_runs_over(d, one)
+    let n2 = pd_runs_over(d, two)
+    if n1 != n2 { return if n1 < n2 { one } else { two } }
+    if iabs(b.x - a.x) >= iabs(b.y - a.y) { one } else { two }
+}
+
+priv fn pd_runs_over(d: PdDesign, w: PdWire) -> u64 {
+    let n: u64 = 0
+    for p in d.parts {
+        for k in 0..pd_pin_count(p.kind) {
+            let at = pd_pin_at(p, k)
+            if (at.x == w.x1 && at.y == w.y1) || (at.x == w.x2 && at.y == w.y2) { continue }
+            if pd_on_wire(w, at.x, at.y) { n += 1 }
+        }
+    }
+    n
+}
+
+// --- What is under the pointer (x and y in grid steps)
+
+/// The pin or wire end nearest to a point, within `reach`.
+pub fn pd_pin_near(d: PdDesign, x: f32, y: f32, reach: f32) -> Option<PdAt> {
+    let best: Option<PdAt> = .None
+    let dist = reach * reach
+    for p in pd_points(d) {
+        let dx = p.x.to_f32() - x
+        let dy = p.y.to_f32() - y
+        if dx * dx + dy * dy <= dist {
+            dist = dx * dx + dy * dy
+            best = .Some(PdAt { x: p.x, y: p.y })
+        }
+    }
+    best
+}
+
+/// A part's body around its middle, unturned: left, top, right, bottom.
+priv fn pd_body(kind: u64) -> (f32, f32, f32, f32) {
+    if kind == PK_GND { return (-1.0, -0.3, 1.0, 1.5) }
+    if kind == PK_V9 || kind == PK_VREF { return (-1.0, -1.8, 1.0, 0.3) }
+    if kind == PK_IN || kind == PK_OUT { return (-1.2, -1.0, 1.4, 1.0) }
+    if kind == PK_SW { return (-1.5, -1.4, 1.5, 1.4) }
+    if kind == PK_NPN || kind == PK_PNP || kind == PK_JFET { return (-1.4, -1.6, 1.7, 1.6) }
+    if kind == PK_OPAMP { return (-2.2, -2.1, 2.2, 2.1) }
+    if kind == PK_DELAY || kind == PK_REVERB { return (-2.3, -2.0, 2.3, 2.0) }
+    (-1.6, -0.9, 1.6, 0.9)
+}
+
+pub fn pd_part_near(d: PdDesign, x: f32, y: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let dist: f32 = 1.0e9
+    for p in d.parts {
+        let (lx, ly) = pd_unturn(x - p.x.to_f32(), y - p.y.to_f32(), p.rot)
+        let (l, t, r, b) = pd_body(p.kind)
+        if lx < l || lx > r || ly < t || ly > b { continue }
+        let q = lx * lx + ly * ly
+        if q < dist { dist = q; best = .Some(p.id) }
+    }
+    best
+}
+
+pub fn pd_wire_near(d: PdDesign, x: f32, y: f32, reach: f32) -> Option<u64> {
+    for i in 0..d.wires.len() {
+        let w = d.wires[i]
+        let c = pd_corner(w)
+        if near_leg(w.x1, w.y1, c.x, c.y, x, y, reach) || near_leg(c.x, c.y, w.x2, w.y2, x, y, reach) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn near_leg(ax: i64, ay: i64, bx: i64, by: i64, x: f32, y: f32, reach: f32) -> bool {
+    let l = std.num.min<i64>(ax, bx).to_f32() - reach
+    let r = std.num.max<i64>(ax, bx).to_f32() + reach
+    let t = std.num.min<i64>(ay, by).to_f32() - reach
+    let b = std.num.max<i64>(ay, by).to_f32() + reach
+    x >= l && x <= r && y >= t && y <= b
+}
+
+pub fn pd_snap(x: f32, y: f32) -> PdAt { PdAt { x: std.f32.round(x).to_i64(), y: std.f32.round(y).to_i64() } }
+
+// ---------------------------------------------------------------------------
+// What the engine says about it
+
+@derive(Eq, Show)
+pub struct PdNote { pub bad: bool, pub part: u64, pub text: str }
+
+@derive(Copy, Eq, Show)
+pub struct PdVolt { pub part: u64, pub pin: u64, pub volts: f32 }
+
+@derive(Eq, Show)
+pub struct PdReport {
+    pub playable: bool = false
+    /// Percent of one core.
+    pub load: f32 = 0.0
+    pub notes: Vec<PdNote> = []
+    /// Its response in dB, 30 Hz to 15 kHz.
+    pub curve: Vec<f32> = []
+    pub wave_in: Vec<f32> = []
+    pub wave_out: Vec<f32> = []
+    pub volts: Vec<PdVolt> = []
+    /// How late each delay chip's echo is, in milliseconds.
+    pub echoes: Vec<PdEcho> = []
+    /// How long each reverb unit rings on, in seconds.
+    pub tails: Vec<PdTail> = []
+}
+
+@derive(Copy, Eq, Show)
+pub struct PdEcho { pub part: u64, pub ms: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct PdTail { pub part: u64, pub s: f32 }
+
+pub fn pd_report(text: str) -> PdReport {
+    let r = PdReport {}
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 2 { continue }
+        match f[0].clone() {
+            "playable" => { r.playable = f[1] == "1" }
+            "load" => { r.load = (std.num.parse_f64(f[1]) ?? 0.0).to_f32() }
+            "error" => { if f.len() > 2 { r.notes.push(PdNote { bad: true, part: std.num.parse_u64(f[1]) ?? 0, text: f[2].clone() }) } }
+            "note" => { if f.len() > 2 { r.notes.push(PdNote { bad: false, part: std.num.parse_u64(f[1]) ?? 0, text: f[2].clone() }) } }
+            "curve" => { r.curve = numbers(f) }
+            "in" => { r.wave_in = numbers(f) }
+            "out" => { r.wave_out = numbers(f) }
+            "echo" => { if f.len() > 2 { r.echoes.push(PdEcho { part: std.num.parse_u64(f[1]) ?? 0, ms: (std.num.parse_f64(f[2]) ?? 0.0).to_f32() }) } }
+            "tail" => { if f.len() > 2 { r.tails.push(PdTail { part: std.num.parse_u64(f[1]) ?? 0, s: (std.num.parse_f64(f[2]) ?? 0.0).to_f32() }) } }
+            "volt" => { if f.len() > 3 { r.volts.push(PdVolt { part: std.num.parse_u64(f[1]) ?? 0, pin: std.num.parse_u64(f[2]) ?? 0, volts: (std.num.parse_f64(f[3]) ?? 0.0).to_f32() }) } }
+            _ => {}
+        }
+    }
+    r
+}
+
+priv fn numbers(f: Vec<str>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 1..f.len() { out.push((std.num.parse_f64(f[i]) ?? 0.0).to_f32()) }
+    out
+}
+
+/// The pedal as it plays, eased from one look to the next.
+@derive(Eq, Show)
+pub struct PdLive {
+    pub on: bool = false
+    /// 1 while something plays, 0 a second and a half later: gaps between notes are part of playing.
+    pub hold: f32 = 0.0
+    /// Two periods of the note, in volts, and the height each is drawn against: it follows a
+    /// louder note at once and a softer one slowly, so a note can be seen dying away.
+    pub wave_in: Vec<f32> = []
+    pub wave_out: Vec<f32> = []
+    pub top_in: f32 = 0.0
+    pub top_out: f32 = 0.0
+    /// How strong each band of what comes out is, 0..1.
+    pub bands: Vec<f32> = []
+    /// How much of a glow the guitar and the pedal give, 0..1.
+    pub glow_in: f32 = 0.0
+    pub glow_out: f32 = 0.0
+    pub volts: f32 = 0.0
+    /// Moves on while something plays.
+    pub phase: f32 = 0.0
+}
+
+/// 0 at a whisper (-50 dB under a volt), 1 at a volt.
+priv fn pd_glow(volts: f32) -> f32 {
+    if volts <= 0.0 { return 0.0 }
+    std.num.clamp<f32>(1.0 + 20.0 * std.f32.ln(volts) / 2.302585 / 50.0, 0.0, 1.0)
+}
+
+/// `was`, one look later.
+pub fn pd_live(was: PdLive, text: str) -> PdLive {
+    let l = PdLive { phase: was.phase }
+    let volts_in: f32 = 0.0
+    let spec: Vec<f32> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        let list = numbers(f)
+        match f[0] {
+            "level" => if list.len() == 2 { volts_in = list[0]; l.volts = list[1] }
+            "in" => { l.wave_in = list }
+            "out" => { l.wave_out = list }
+            "spec" => { spec = list }
+            _ => {}
+        }
+    }
+    l.on = l.wave_in.len() > 1 && l.wave_out.len() == l.wave_in.len()
+    if !l.on {
+        // Silence: what was there last settles to a flat line.
+        for y in was.wave_in { l.wave_in.push(y * 0.8) }
+        for y in was.wave_out { l.wave_out.push(y * 0.8) }
+    } else { l.phase = was.phase + 0.45 }
+    l.hold = if l.on { 1.0 } else { std.num.max<f32>(was.hold - 1.0 / 45.0, 0.0) }
+    l.top_in = std.num.max<f32>(pd_loudest(l.wave_in), was.top_in * 0.985)
+    l.top_out = std.num.max<f32>(pd_loudest(l.wave_out), was.top_out * 0.985)
+    l.glow_in = std.num.max<f32>(pd_glow(volts_in), was.glow_in - 0.05)
+    l.glow_out = std.num.max<f32>(pd_glow(l.volts), was.glow_out - 0.05)
+    let n = std.num.max<u64>(spec.len(), was.bands.len())
+    for i in 0..n {
+        let old = if i < was.bands.len() { was.bands[i] } else { 0.0 }
+        // The top end of any note is far softer than its low end: 3 dB more for each octave up.
+        let now = if i < spec.len() { std.num.clamp<f32>((spec[i] + i.to_f32() / 59.0 * 27.0 + 66.0) / 66.0, 0.0, 1.0) } else { 0.0 }
+        l.bands.push(if now > old { old + (now - old) * 0.6 } else { std.num.max<f32>(now, old - 0.045) })
+    }
+    l
+}
+
+/// How tall a card's picture stands, 0.25 to 1, for a sound this strong (`glow`): full size when
+/// nothing plays, and it gets there gently once the last note is over.
+pub fn pd_loud(l: PdLive, glow: f32) -> f32 {
+    1.0 - 0.75 * std.num.clamp<f32>(l.hold * 3.0, 0.0, 1.0) * (1.0 - glow)
+}
+
+/// Reads what the pedal on the board is doing.
+pub fn pd_watch(mut s: App) needs { Namb } {
+    if !s.pd.open || !(s.running || s.linked) {
+        if s.pd.live.phase != 0.0 { s.pd.live = PdLive {} }
+        return
+    }
+    // Asked again now and then: a preset loaded in the DAW makes new blocks.
+    if s.pd.looks % 30 == 0 && pd_block(s) is .Some(ix) { Namb.pedal_watch(ix.to_i32()) }
+    s.pd.looks += 1
+    s.pd.live = pd_live(s.pd.live, pedal_live_text())
+}
+
+// ---------------------------------------------------------------------------
+// The editor's state
+
+// What the pointer is doing on the board.
+pub const PD_IDLE: u64 = 0
+pub const PD_MOVE: u64 = 1
+pub const PD_WIRE: u64 = 2
+pub const PD_ON_WIRE: u64 = 3
+pub const PD_PAN: u64 = 4
+pub const PD_PLACE: u64 = 5
+
+/// No part is being placed.
+pub const PD_NO_TOOL: u64 = 99
+
+@derive(Copy, Eq, Show)
+pub struct PdView { pub cell: f32 = 16.0, pub ox: f32 = 0.0, pub oy: f32 = 0.0 }
+
+/// A named list entry: a starter with a line about it, or a saved pedal with its path.
+@derive(Eq, Show)
+pub struct PdEntry {
+    pub name: str
+    pub more: str
+    /// The heading it is listed under; "" for the empty one, which comes first.
+    pub group: str = ""
+}
+
+/// Entries of one kind: their heading and their places in the list.
+pub struct PdGroup { pub title: str, pub picks: Vec<u64> }
+
+pub struct PedalEditor {
+    pub open: bool = false
+    /// The block being edited, by the engine's id for it, and whether it was made for this.
+    pub uid: u64 = 0
+    pub made: bool = false
+    /// What Cancel goes back to.
+    pub was: str = ""
+    pub d: PdDesign = PdDesign {}
+    /// Its pins and wire ends, kept up with `d`.
+    pub points: Vec<PdPoint> = []
+    pub report: PdReport = PdReport {}
+    /// A knob was turned since `report`; a look at it is on its way; how long one takes, about.
+    pub stale: bool = false
+    pub looking: bool = false
+    pub look_ms: i64 = 0
+    /// What it is doing right now, and how many times that was read.
+    pub live: PdLive = PdLive {}
+    pub looks: u64 = 0
+    pub undo: Vec<PdDesign> = []
+    pub redo: Vec<PdDesign> = []
+    /// The picked part's id (0 for none) or the picked wire.
+    pub part: u64 = 0
+    pub wire: Option<u64> = .None
+    /// Shown in Easy, as a row of pieces, and the picked piece's id (0 for none).
+    pub simple: bool = false
+    pub piece: u64 = 0
+    /// The piece being dragged.
+    pub grab: Option<PcGrab> = .None
+    /// What the pointer is down on, before it has moved far enough to be dragged.
+    pub press: Option<PcGrab> = .None
+    /// The sample playing in place of the input, and whether the audio was started for it.
+    pub riff: Option<u64> = .None
+    pub riff_audio: bool = false
+    /// The part waiting to be put down, and how it is turned.
+    pub tool: u64 = PD_NO_TOOL
+    pub tool_rot: u64 = 0
+    /// Where the wire being drawn starts and ends; `wiring` stays on between clicks.
+    pub wiring: bool = false
+    pub from: PdAt = PdAt {}
+    pub to: PdAt = PdAt {}
+    pub doing: u64 = PD_IDLE
+    pub moved: bool = false
+    /// The pointer is over the board, at `to`.
+    pub over: bool = false
+    /// Where a drag began: on the grid, and on the board in points with the view it had.
+    pub grab_x: f32 = 0.0
+    pub grab_y: f32 = 0.0
+    pub grab_view: PdView = PdView {}
+    pub base: PdDesign = PdDesign {}
+    /// The view follows the drawing (`frame`) until it is moved by hand.
+    pub fit: bool = true
+    pub frame: PdDesign = PdDesign {}
+    pub view: PdView = PdView {}
+    /// A value being typed, not yet applied.
+    pub typing: bool = false
+    pub draft: str = ""
+    pub field: ui.TextField = ui.TextField {}
+    /// The list of pedals to start from.
+    pub chooser: bool = false
+    /// It offers Easy pedals rather than circuits.
+    pub easy_list: bool = true
+    pub starters: Vec<PdEntry> = []
+    pub mine: Vec<PdEntry> = []
+    /// What each of `mine` is made of.
+    pub made_of: Vec<str> = []
+    /// The name it was last saved or opened under, and a name taken already that Save asked about.
+    pub saved_as: str = ""
+    /// How many pedals were opened over the first one.
+    pub sheets: u64 = 0
+    pub ask: str = ""
+    pub note: str = ""
+    pub note_bad: bool = false
+}
+
+pub fn pd_entries(text: str) -> Vec<PdEntry> {
+    let out: Vec<PdEntry> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() > 1 { out.push(PdEntry { name: f[0].clone(), more: f[1].clone(), group: if f.len() > 2 { f[2].clone() } else { "" } }) }
+    }
+    out
+}
+
+/// The view that shows the whole of `d` in a board `w` by `h` points.
+/// The smallest a grid step gets: six of the longest Easy pieces still fit the smallest window.
+priv const PD_FAR: f32 = 1.8
+
+pub fn pd_fit(d: PdDesign, w: f32, h: f32) -> PdView {
+    let x0: i64 = 1000000
+    let y0: i64 = 1000000
+    let x1: i64 = -1000000
+    let y1: i64 = -1000000
+    for p in d.parts {
+        x0 = std.num.min<i64>(x0, p.x - 3)
+        y0 = std.num.min<i64>(y0, p.y - 3)
+        x1 = std.num.max<i64>(x1, p.x + 3)
+        y1 = std.num.max<i64>(y1, p.y + 3)
+    }
+    if x0 > x1 { x0 = 0; y0 = 0; x1 = 50; y1 = 30 }
+    let bw = (x1 - x0).to_f32()
+    let bh = (y1 - y0).to_f32()
+    let cell = std.num.clamp<f32>(std.num.min<f32>(w / bw, h / bh), PD_FAR, 20.0)
+    PdView { cell, ox: (x0 + x1).to_f32() / 2.0 - w / cell / 2.0, oy: (y0 + y1).to_f32() / 2.0 - h / cell / 2.0 }
+}
+
+pub fn pd_view(e: PedalEditor, w: f32, h: f32) -> PdView { if e.fit { pd_fit(e.frame, w, h) } else { e.view } }
+
+/// Zoomed by `by` about a place on the board, given in points.
+pub fn pd_zoomed(v: PdView, by: f32, sx: f32, sy: f32) -> PdView {
+    let cell = std.num.clamp<f32>(v.cell * by, PD_FAR, 40.0)
+    PdView { cell, ox: v.ox + sx / v.cell - sx / cell, oy: v.oy + sy / v.cell - sy / cell }
+}
+
+/// What the pointer did to the drawing.
+@derive(Copy, Eq, Show)
+pub enum PdDid { Nothing, Changed }
+
+/// Remembers the drawing before a change, for undo.
+pub fn pd_remember(mut e: PedalEditor, move before: PdDesign) {
+    e.d.sheet = before.sheet
+    e.undo.push(move before)
+    if e.undo.len() > 100 { e.undo.drop_front(1) }
+    e.redo.clear()
+}
+
+pub fn pd_touch(mut e: PedalEditor) { e.points = pd_points(e.d) }
+
+/// Changes the drawing, as one step to undo.
+pub fn pd_change(mut e: PedalEditor, move next: PdDesign) {
+    let before = e.d.clone()
+    e.d = move next
+    pd_remember(mut e, before)
+    pd_touch(mut e)
+}
+
+/// Puts another pedal in the drawing's place, as one step to undo.
+pub fn pd_swap(mut e: PedalEditor, move next: PdDesign) {
+    pd_change(mut e, move next)
+    e.sheets += 1
+    e.d.sheet = e.sheets
+    pd_show_whole(mut e)
+}
+
+/// Shows a drawing that has just come in, in the way it was made.
+priv fn pd_show_whole(mut e: PedalEditor) {
+    e.simple = pd_is_easy(e.d)
+    e.piece = 0
+    e.fit = true
+    e.frame = e.d.clone()
+}
+
+pub fn pd_unpick(mut e: PedalEditor) {
+    e.part = 0
+    e.wire = .None
+}
+
+/// Puts down whatever the pointer was in the middle of.
+pub fn pd_let_go(mut e: PedalEditor) {
+    if e.doing == PD_MOVE { e.d = e.base.clone(); pd_touch(mut e) }
+    e.doing = PD_IDLE
+    e.wiring = false
+    e.tool = PD_NO_TOOL
+    e.moved = false
+}
+
+/// Whether something ends or runs at a grid point, so a wire can stop there.
+pub fn pd_joins(d: PdDesign, at: PdAt) -> bool {
+    for p in pd_points(d) { if p.x == at.x && p.y == at.y { return true } }
+    for w in d.wires { if pd_on_wire(w, at.x, at.y) { return true } }
+    false
+}
+
+/// Where a wire's end goes when the pointer is at (x, y): onto a pin close by, else the grid.
+priv fn pd_wire_to(d: PdDesign, x: f32, y: f32) -> PdAt { pd_pin_near(d, x, y, 0.9) ?? pd_snap(x, y) }
+
+/// Adds the wire being drawn, from `from` to `at`. False when it goes nowhere.
+priv fn pd_add_wire(mut e: PedalEditor, at: PdAt) -> bool {
+    if at == e.from || e.d.wires.len() >= PD_MAX_WIRES { return false }
+    let next = e.d.clone()
+    next.wires.push(pd_wire_between(e.d, e.from, at))
+    pd_drop_empty(mut next)
+    pd_change(mut e, next)
+    true
+}
+
+/// The pointer on the board: phase 0 down, 1 moved, 2 up, 3 given up, 4 left. (sx, sy) is in
+/// points on a board `w` by `h`.
+pub fn pd_pointer(mut e: PedalEditor, phase: u64, sx: f32, sy: f32, w: f32, h: f32) -> PdDid {
+    let v = pd_view(e, w, h)
+    let x = v.ox + sx / v.cell
+    let y = v.oy + sy / v.cell
+    if phase == 4 { e.over = false; return .Nothing }
+    if phase == 3 {
+        // Another window took the pointer. A part in the hand stays there for the next press.
+        if e.doing == PD_PLACE { e.doing = PD_IDLE } else if e.doing != PD_IDLE { pd_let_go(mut e) }
+        return .Nothing
+    }
+    e.over = true
+    if phase == 0 {
+        e.moved = false
+        e.grab_x = x
+        e.grab_y = y
+        if e.tool != PD_NO_TOOL {
+            e.doing = PD_PLACE
+            e.to = pd_snap(x, y)
+            return .Nothing
+        }
+        if e.wiring {
+            // The next corner, or the end when it lands on something.
+            let at = pd_wire_to(e.d, x, y)
+            let done = pd_joins(e.d, at)
+            let added = pd_add_wire(mut e, at)
+            e.from = at
+            e.to = at
+            if done || !added { e.wiring = false }
+            return if added { .Changed } else { .Nothing }
+        }
+        if pd_pin_near(e.d, x, y, 0.8) is .Some(at) {
+            e.doing = PD_WIRE
+            e.from = at
+            e.to = at
+            pd_unpick(mut e)
+            return .Nothing
+        }
+        if pd_part_near(e.d, x, y) is .Some(id) {
+            pd_unpick(mut e)
+            e.part = id
+            e.doing = PD_MOVE
+            e.base = e.d.clone()
+            return .Nothing
+        }
+        if pd_wire_near(e.d, x, y, 0.45) is .Some(i) {
+            pd_unpick(mut e)
+            e.wire = .Some(i)
+            e.doing = PD_ON_WIRE
+            return .Nothing
+        }
+        e.doing = PD_PAN
+        e.grab_x = sx
+        e.grab_y = sy
+        e.grab_view = v
+        return .Nothing
+    }
+    if phase == 1 {
+        if e.doing == PD_IDLE {
+            if e.wiring { e.to = pd_wire_to(e.d, x, y) } else { e.to = pd_snap(x, y) }
+        } else if e.doing == PD_PLACE {
+            e.to = pd_snap(x, y)
+        } else if e.doing == PD_WIRE {
+            e.to = pd_wire_to(e.d, x, y)
+            if e.to != e.from { e.moved = true }
+        } else if e.doing == PD_ON_WIRE {
+            // Pulling on a wire draws a new one out of it.
+            if std.f32.abs(x - e.grab_x) + std.f32.abs(y - e.grab_y) > 0.9 {
+                e.from = pd_snap(e.grab_x, e.grab_y)
+                e.to = pd_wire_to(e.d, x, y)
+                e.doing = PD_WIRE
+                e.moved = e.to != e.from
+                pd_unpick(mut e)
+            }
+        } else if e.doing == PD_MOVE {
+            let dx = std.f32.round(x - e.grab_x).to_i64()
+            let dy = std.f32.round(y - e.grab_y).to_i64()
+            if dx != 0 || dy != 0 { e.moved = true }
+            if e.moved {
+                e.d = pd_moved(e.base, e.part, dx, dy)
+                pd_touch(mut e)
+            }
+        } else if e.doing == PD_PAN {
+            if std.f32.abs(sx - e.grab_x) + std.f32.abs(sy - e.grab_y) > 4.0 { e.moved = true }
+            if e.moved {
+                e.fit = false
+                e.view = PdView { cell: v.cell, ox: e.grab_view.ox - (sx - e.grab_x) / v.cell, oy: e.grab_view.oy - (sy - e.grab_y) / v.cell }
+            }
+        }
+        return .Nothing
+    }
+    // Up.
+    let was = e.doing
+    e.doing = PD_IDLE
+    if was == PD_PLACE {
+        let kind = e.tool
+        let at = pd_snap(x, y)
+        e.tool = PD_NO_TOOL
+        if x < v.ox || y < v.oy || sx > w || sy > h { return .Nothing }
+        if e.d.parts.len() >= PD_MAX_PARTS { return .Nothing }
+        let next = e.d.clone()
+        let p = pd_new_part(next, kind, at.x, at.y, e.tool_rot)
+        let id = p.id
+        next.parts.push(p)
+        pd_cut_in(mut next, id)
+        pd_change(mut e, next)
+        pd_unpick(mut e)
+        e.part = id
+        return .Changed
+    }
+    if was == PD_WIRE {
+        if !e.moved {
+            // A click on a pin: the wire follows the pointer to the next click.
+            e.wiring = true
+            return .Nothing
+        }
+        return if pd_add_wire(mut e, pd_wire_to(e.d, x, y)) { .Changed } else { .Nothing }
+    }
+    if was == PD_MOVE && e.moved {
+        if e.d == e.base { return .Nothing }
+        let next = e.d.clone()
+        pd_drop_empty(mut next)
+        pd_cut_in(mut next, e.part)
+        e.d = next
+        pd_touch(mut e)
+        let before = e.base.clone()
+        pd_remember(mut e, before)
+        return .Changed
+    }
+    if was == PD_PAN && !e.moved { pd_unpick(mut e) }
+    .Nothing
+}
+
+// Things done with a key or a button.
+pub const PD_DO_TURN: u64 = 0
+pub const PD_DO_MIRROR: u64 = 1
+pub const PD_DO_DELETE: u64 = 2
+pub const PD_DO_COPY: u64 = 3
+pub const PD_DO_LEFT: u64 = 4
+pub const PD_DO_RIGHT: u64 = 5
+pub const PD_DO_UP: u64 = 6
+pub const PD_DO_DOWN: u64 = 7
+pub const PD_DO_BEND: u64 = 8
+
+pub fn pd_do(mut e: PedalEditor, what: u64) -> PdDid {
+    if e.doing != PD_IDLE { return .Nothing }
+    // A part on its way in turns in the hand.
+    if e.tool != PD_NO_TOOL {
+        let r = e.tool_rot
+        if what == PD_DO_TURN { e.tool_rot = (r / 4) * 4 + (r + 1) % 4 }
+        if what == PD_DO_MIRROR { e.tool_rot = (r + 4) % 8 }
+        return .Nothing
+    }
+    if e.wire is .Some(i) && i < e.d.wires.len() {
+        let next = e.d.clone()
+        if what == PD_DO_DELETE {
+            let keep: Vec<PdWire> = []
+            for k in 0..next.wires.len() { if k != i { keep.push(next.wires[k]) } }
+            next.wires = keep
+            pd_unpick(mut e)
+        } else if what == PD_DO_BEND || what == PD_DO_TURN {
+            next.wires[i].bend = 1 - std.num.min<u64>(next.wires[i].bend, 1)
+        } else {
+            return .Nothing
+        }
+        pd_change(mut e, next)
+        return .Changed
+    }
+    let .Some(i) = pd_part_ix(e.d, e.part) else { return .Nothing }
+    if what == PD_DO_DELETE {
+        let next = e.d.clone()
+        let keep: Vec<PdPart> = []
+        for k in 0..next.parts.len() { if k != i { keep.push(next.parts[k].clone()) } }
+        next.parts = keep
+        pd_change(mut e, next)
+        pd_unpick(mut e)
+        return .Changed
+    }
+    if what == PD_DO_COPY {
+        if e.d.parts.len() >= PD_MAX_PARTS { return .Nothing }
+        let next = e.d.clone()
+        let p = e.d.parts[i].clone()
+        p.id = pd_next_id(next)
+        p.x += 2
+        p.y += 3
+        p.knob = if p.knob >= 0 { pd_free_place(next) } else { -1 }
+        e.part = p.id
+        next.parts.push(p)
+        pd_change(mut e, next)
+        return .Changed
+    }
+    if what == PD_DO_TURN || what == PD_DO_MIRROR {
+        let next = pd_turned(e.d, e.part, what == PD_DO_MIRROR)
+        pd_change(mut e, next)
+        return .Changed
+    }
+    let dx: i64 = if what == PD_DO_LEFT { -1 } else if what == PD_DO_RIGHT { 1 } else { 0 }
+    let dy: i64 = if what == PD_DO_UP { -1 } else if what == PD_DO_DOWN { 1 } else { 0 }
+    if dx == 0 && dy == 0 { return .Nothing }
+    let next = pd_moved(e.d, e.part, dx, dy)
+    pd_drop_empty(mut next)
+    pd_change(mut e, next)
+    .Changed
+}
+
+/// One step back or forward. The knobs stay where they are now, and so does the name, unless the
+/// step is to another pedal.
+pub fn pd_step_back(mut e: PedalEditor, forward: bool) -> bool {
+    pd_let_go(mut e)
+    let n = if forward { e.redo.len() } else { e.undo.len() }
+    if n == 0 { return false }
+    let to = if forward { e.redo[n - 1].clone() } else { e.undo[n - 1].clone() }
+    if forward { e.redo.truncate(n - 1) } else { e.undo.truncate(n - 1) }
+    let now = e.d.clone()
+    if to.sheet != now.sheet {
+        if forward { e.undo.push(now) } else { e.redo.push(now) }
+        e.d = to
+        // Its file may have another's name by now, so saving asks.
+        e.saved_as = ""
+        e.ask = ""
+        pd_touch(mut e)
+        pd_unpick(mut e)
+        pd_show_whole(mut e)
+        return true
+    }
+    if pd_is_easy(to) && pd_is_easy(now) { pd_keep_knobs(mut to, now) }
+    else { for i in 0..to.parts.len() {
+        if pd_part_ix(now, to.parts[i].id) is .Some(k) && now.parts[k].kind == to.parts[i].kind { to.parts[i].pos = now.parts[k].pos }
+    } }
+    to.name = now.name.clone()
+    if forward { e.undo.push(now) } else { e.redo.push(now) }
+    e.d = to
+    pd_touch(mut e)
+    if pd_part_ix(e.d, e.part) is .None { e.part = 0 }
+    if pc_ix(e.d, e.piece) is .None { e.piece = 0 }
+    if e.simple && !pd_is_easy(e.d) { e.simple = false }
+    e.wire = .None
+    true
+}
+
+/// Swaps the picked knob with its neighbour on the face.
+pub fn pd_reorder(d: PdDesign, id: u64, right: bool) -> PdDesign {
+    let out = d.clone()
+    let .Some(i) = pd_part_ix(d, id) else { return out }
+    let at = d.parts[i].knob
+    if at < 0 { return out }
+    let to: i64 = -1
+    for p in d.parts {
+        if p.knob < 0 { continue }
+        if right && p.knob > at && (to < 0 || p.knob < to) { to = p.knob }
+        if !right && p.knob < at && p.knob > to { to = p.knob }
+    }
+    if to < 0 { return out }
+    if pd_at_place(d, to) is .Some(k) {
+        out.parts[k].knob = at
+        out.parts[i].knob = to
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Symbols
+
+/// Where a part's drawing goes: its middle on the canvas, its turn, and points to a grid step.
+@derive(Copy)
+priv struct Pen { x: f32, y: f32, rot: u64, cell: f32, ink: ui.Color, w: f32 }
+
+priv fn pen_pt(p: Pen, x: f32, y: f32) -> ui.canvas.Pt {
+    let (a, b) = pd_turn(x, y, p.rot)
+    ui.canvas.Pt.new(p.x + a * p.cell, p.y + b * p.cell)
+}
+
+/// Lines from point to point: x, y pairs.
+priv fn pen_line(mut g: ui.canvas.Ctx, p: Pen, pts: Vec<f32>) {
+    let st = ui.canvas.StrokeStyle { width: p.w, ink: p.ink, caps: ui.CAP_ROUND }
+    for i in 1..(pts.len() / 2) { g.line(pen_pt(p, pts[2 * i - 2], pts[2 * i - 1]), pen_pt(p, pts[2 * i], pts[2 * i + 1]), st) }
+}
+
+priv fn pen_circle(mut g: ui.canvas.Ctx, p: Pen, x: f32, y: f32, r: f32) {
+    g.arc(pen_pt(p, x, y), r * p.cell, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: p.w, ink: p.ink })
+}
+
+priv fn pen_tri(mut g: ui.canvas.Ctx, p: Pen, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) {
+    g.tri_solid(pen_pt(p, ax, ay), pen_pt(p, bx, by), pen_pt(p, cx, cy), p.ink, 0u32)
+}
+
+/// A part's symbol. `up` is a switch's position. At most 24 strokes and 4 triangles.
+priv fn paint_symbol(mut g: ui.canvas.Ctx, p: Pen, kind: u64, up: bool) {
+    if kind == PK_R || kind == PK_POT {
+        pen_line(mut g, p, [-2.0, 0.0, -1.2, 0.0, -1.0, -0.45, -0.6, 0.45, -0.2, -0.45, 0.2, 0.45, 0.6, -0.45, 1.0, 0.45, 1.2, 0.0, 2.0, 0.0])
+        if kind == PK_POT {
+            pen_line(mut g, p, [0.0, 2.0, 0.0, 0.9])
+            pen_tri(mut g, p, -0.35, 1.15, 0.35, 1.15, 0.0, 0.5)
+        }
+    } else if kind == PK_C {
+        pen_line(mut g, p, [-2.0, 0.0, -0.25, 0.0])
+        pen_line(mut g, p, [0.25, 0.0, 2.0, 0.0])
+        pen_line(mut g, Pen { x: p.x, y: p.y, rot: p.rot, cell: p.cell, ink: p.ink, w: p.w * 1.4 }, [-0.25, -0.8, -0.25, 0.8])
+        pen_line(mut g, Pen { x: p.x, y: p.y, rot: p.rot, cell: p.cell, ink: p.ink, w: p.w * 1.4 }, [0.25, -0.8, 0.25, 0.8])
+    } else if kind == PK_L {
+        pen_line(mut g, p, [-2.0, 0.0, -1.2, 0.0])
+        pen_line(mut g, p, [1.2, 0.0, 2.0, 0.0])
+        let st = ui.canvas.StrokeStyle { width: p.w, ink: p.ink, caps: ui.CAP_ROUND }
+        for i in 0..4 {
+            let x = i.to_f32() * 0.6 - 1.2
+            g.cubic_bezier(pen_pt(p, x, 0.0), pen_pt(p, x, -0.75), pen_pt(p, x + 0.6, -0.75), pen_pt(p, x + 0.6, 0.0), st)
+        }
+    } else if kind == PK_SW {
+        pen_line(mut g, p, [-2.0, 0.0, -1.2, 0.0])
+        pen_line(mut g, p, [1.2, -1.0, 2.0, -1.0])
+        pen_line(mut g, p, [1.2, 1.0, 2.0, 1.0])
+        pen_circle(mut g, p, -1.0, 0.0, 0.2)
+        pen_circle(mut g, p, 1.0, -1.0, 0.2)
+        pen_circle(mut g, p, 1.0, 1.0, 0.2)
+        pen_line(mut g, p, if up { [-0.82, -0.1, 0.82, -0.9] } else { [-0.82, 0.1, 0.82, 0.9] })
+    } else if kind == PK_D {
+        pen_line(mut g, p, [-2.0, 0.0, -0.6, 0.0])
+        pen_line(mut g, p, [0.6, 0.0, 2.0, 0.0])
+        pen_tri(mut g, p, -0.6, -0.7, -0.6, 0.7, 0.6, 0.0)
+        pen_line(mut g, p, [0.6, -0.7, 0.6, 0.7])
+    } else if kind == PK_NPN || kind == PK_PNP {
+        pen_circle(mut g, p, 0.2, 0.0, 1.5)
+        pen_line(mut g, p, [-2.0, 0.0, -0.5, 0.0])
+        pen_line(mut g, Pen { x: p.x, y: p.y, rot: p.rot, cell: p.cell, ink: p.ink, w: p.w * 1.6 }, [-0.5, -0.85, -0.5, 0.85])
+        // The slanted legs; the arrow is on the emitter, out of an NPN and into a PNP.
+        pen_line(mut g, p, [-0.5, -0.4, 1.0, -1.2, 1.0, -2.0])
+        pen_line(mut g, p, [-0.5, 0.4, 1.0, 1.2, 1.0, 2.0])
+        if kind == PK_NPN { pen_tri(mut g, p, 0.85, 1.12, 0.2, 1.1, 0.48, 0.58) } else { pen_tri(mut g, p, -0.4, -0.45, 0.0, -0.98, 0.28, -0.46) }
+    } else if kind == PK_JFET {
+        pen_circle(mut g, p, 0.2, 0.0, 1.5)
+        pen_line(mut g, p, [-2.0, 0.0, -0.5, 0.0])
+        pen_tri(mut g, p, -1.05, -0.32, -1.05, 0.32, -0.5, 0.0)
+        pen_line(mut g, Pen { x: p.x, y: p.y, rot: p.rot, cell: p.cell, ink: p.ink, w: p.w * 1.6 }, [-0.45, -0.95, -0.45, 0.95])
+        pen_line(mut g, p, [-0.45, -0.65, 1.0, -0.65, 1.0, -2.0])
+        pen_line(mut g, p, [-0.45, 0.65, 1.0, 0.65, 1.0, 2.0])
+    } else if kind == PK_OPAMP {
+        pen_line(mut g, p, [-3.0, 1.0, -2.0, 1.0])
+        pen_line(mut g, p, [-3.0, -1.0, -2.0, -1.0])
+        pen_line(mut g, p, [2.0, 0.0, 3.0, 0.0])
+        pen_line(mut g, p, [-2.0, -2.0, 2.0, 0.0, -2.0, 2.0, -2.0, -2.0])
+        pen_line(mut g, p, [-1.65, -1.0, -1.05, -1.0])
+        pen_line(mut g, p, [-1.65, 1.0, -1.05, 1.0])
+        pen_line(mut g, p, [-1.35, 0.7, -1.35, 1.3])
+    } else if kind == PK_DELAY || kind == PK_REVERB {
+        pen_line(mut g, p, [-3.0, 0.0, -2.2, 0.0])
+        pen_line(mut g, p, [2.2, 0.0, 3.0, 0.0])
+        pen_line(mut g, p, [0.0, 2.0, 0.0, 3.0])
+        pen_line(mut g, p, [-2.2, -2.0, 2.2, -2.0, 2.2, 2.0, -2.2, 2.0, -2.2, -2.0])
+        // A note and its echoes; or its tail, close together and fading.
+        if kind == PK_REVERB {
+            for i in 0..8 {
+                let x = i.to_f32() * 0.46 - 1.6
+                let up = 1.35 * std.f32.exp(i.to_f32() * -0.3)
+                pen_line(mut g, p, [x, 0.0 - up, x, up])
+            }
+            return
+        }
+        for i in 0..4 {
+            let x = i.to_f32() * 0.8 - 1.2
+            let up = 1.3 - i.to_f32() * 0.33
+            pen_line(mut g, p, [x, 0.0 - up, x, up])
+        }
+    } else if kind == PK_GND {
+        pen_line(mut g, p, [0.0, 0.0, 0.0, 0.6])
+        pen_line(mut g, p, [-0.8, 0.6, 0.8, 0.6])
+        pen_line(mut g, p, [-0.5, 0.95, 0.5, 0.95])
+        pen_line(mut g, p, [-0.2, 1.3, 0.2, 1.3])
+    } else if kind == PK_V9 || kind == PK_VREF {
+        pen_line(mut g, p, [0.0, 0.0, 0.0, -0.7])
+        pen_line(mut g, p, [-0.7, -0.7, 0.7, -0.7])
+    } else {
+        // A socket: a ring, and the lead out of it. The output's arrow points away.
+        let k: f32 = if kind == PK_IN { 1.0 } else { -1.0 }
+        pen_circle(mut g, p, 0.0, 0.0, 0.75)
+        pen_line(mut g, p, [0.75 * k, 0.0, 2.0 * k, 0.0])
+        pen_tri(mut g, p, -0.28, -0.38, -0.28, 0.38, 0.42, 0.0)
+    }
+}
+
+/// A pedal's paint.
+pub fn pd_paint(color: u64) -> ui.Color {
+    let all: Vec<u32> = [0x5b8dffu32, 0xf5813du32, 0xd9d6cfu32, 0x46b06au32, 0xe0b52eu32, 0xd8484fu32, 0xa07cf5u32, 0x3fb8c4u32]
+    ui.Color.from_rgb(all[color % all.len()], 1.0)
+}
+
+pub const PD_COLORS: u64 = 8
+
+/// A little picture of a pedal in its colour, for cards and lists.
+pub fn pedal_tile(mut v: ui.View<Msg>, key: str, color: u64, knobs: u64, size: f32) {
+    let paint = pd_paint(color)
+    let st = v.style(ui.Style { bg: .Some(paint.with_alpha(0.9)), radius: size * 0.18, corners: .Rounded })
+    v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: st }) { mut v =>
+        v.canvas("face", ui.Size { w: size, h: size }) { mut g, _ =>
+            let ink = ui.Color.from_rgb(0x101114u32, 0.85)
+            let n = std.num.clamp<u64>(knobs, 1, 3)
+            for i in 0..n {
+                let x = size * (i.to_f32() + 1.0) / (n.to_f32() + 1.0)
+                g.arc(ui.canvas.Pt.new(x, size * 0.32), size * 0.045, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: size * 0.09, ink })
+            }
+            g.arc(ui.canvas.Pt.new(size * 0.5, size * 0.72), size * 0.09, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: size * 0.06, ink })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The window
+
+priv const PD_LEFT: f32 = 148.0
+priv const PD_RIGHT: f32 = 256.0
+pub const PD_TOP: f32 = 40.0
+pub const PD_HEAD: f32 = 56.0
+pub const PD_FOOT: f32 = 48.0
+pub const PD_STRIP: f32 = 128.0
+
+pub fn pd_rule(mut v: ui.View<Msg>, key: str, down: bool) {
+    let st = v.style(ui.Style { bg: .Some(c_line()) })
+    v.rect(key, if down { ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st } } else { ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st } })
+}
+
+pub fn draw_pedal_window(s: App, mut v: ui.View<Msg>) {
+    let e = s.pd
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000u32, 0.6)) })
+    // Clear of the window's own buttons at the top left.
+    let pw = v.width() - 32.0
+    let ph = v.height() - 56.0
+    v.stack("pdwin", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        let back = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: back })
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 16.0, top: PD_TOP, right: 16.0, bottom: 16.0 } }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(c_panel())
+                border_w: 1.0
+                border: .Some(c_line_strong())
+                radius: 14.0
+                corners: .Rounded
+                clip_children: true
+                shadow_blur: 40.0
+                shadow_dy: 18.0
+                shadow_alpha: 0.5
+                fade_enter: true
+                enter_dy: -10.0
+            })
+            if e.chooser {
+                v.col("choose", ui.Box { w: .Fixed { pt: 760.0 }, h: .Hug, style: panel_st }) { mut v => pd_chooser(s, mut v) }
+                return
+            }
+            v.col("panel", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, style: panel_st }) { mut v =>
+                v.describe_dialog()
+                pd_keys(s, mut v)
+                pd_head(s, mut v)
+                pd_rule(mut v, "r1", false)
+                v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    if e.simple {
+                        pc_palette(s, mut v)
+                        pd_rule(mut v, "r2", true)
+                        v.col("mid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            pc_board(s, mut v, pw - PC_LEFT - 3.0)
+                            pd_rule(mut v, "r4", false)
+                            pd_strip(s, mut v, pw - PC_LEFT - 3.0)
+                        }
+                        return
+                    }
+                    pd_palette(s, mut v)
+                    pd_rule(mut v, "r2", true)
+                    v.col("mid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        pd_board(s, mut v, pw - PD_LEFT - PD_RIGHT - 4.0, ph - PD_HEAD - PD_FOOT - PD_STRIP - 5.0)
+                        pd_rule(mut v, "r4", false)
+                        pd_strip(s, mut v, pw - PD_LEFT - PD_RIGHT - 4.0)
+                    }
+                    pd_rule(mut v, "r3", true)
+                    pd_side(s, mut v)
+                }
+                pd_rule(mut v, "r5", false)
+                pd_foot(s, mut v)
+            }
+        }
+        // In front of everything, under the pointer.
+        if e.simple && !e.chooser && e.grab is .Some(g) { pc_ghost(s, mut v, g) }
+    }
+}
+
+priv fn pd_keys(s: App, mut v: ui.View<Msg>) {
+    let e = s.pd
+    let busy = e.wiring || e.tool != PD_NO_TOOL || e.doing != PD_IDLE
+    // Escape steps out of the innermost thing. It never throws the drawing away.
+    v.key(.Escape, ui.Mods {}, Msg.PdEscape)
+    v.key(.Enter, ui.Mods { cmd: true }, Msg.PdDone)
+    v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true }, Msg.PdUndo { forward: false })
+    v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, Msg.PdUndo { forward: true })
+    if s.kedit.id != NO_KNOB || e.typing { return }
+    if e.simple {
+        if e.piece != 0 {
+            v.key(.Backspace, ui.Mods {}, Msg.PcRemove)
+            v.key(.Delete, ui.Mods {}, Msg.PcRemove)
+            v.key(.Left, ui.Mods {}, Msg.PcMove { right: false })
+            v.key(.Right, ui.Mods {}, Msg.PcMove { right: true })
+        }
+        return
+    }
+    if e.part != 0 || e.wire.is_some() || busy {
+        v.key(.Char { ch: 114u32 }, ui.Mods {}, Msg.PdDo { what: PD_DO_TURN })
+        v.key(.Char { ch: 102u32 }, ui.Mods {}, Msg.PdDo { what: PD_DO_MIRROR })
+    }
+    if (e.part != 0 || e.wire.is_some()) && !busy {
+        v.key(.Backspace, ui.Mods {}, Msg.PdDo { what: PD_DO_DELETE })
+        v.key(.Delete, ui.Mods {}, Msg.PdDo { what: PD_DO_DELETE })
+    }
+    if e.part != 0 && !busy {
+        v.key(.Char { ch: 100u32 }, ui.Mods { cmd: true }, Msg.PdDo { what: PD_DO_COPY })
+        v.key(.Left, ui.Mods {}, Msg.PdDo { what: PD_DO_LEFT })
+        v.key(.Right, ui.Mods {}, Msg.PdDo { what: PD_DO_RIGHT })
+        v.key(.Up, ui.Mods {}, Msg.PdDo { what: PD_DO_UP })
+        v.key(.Down, ui.Mods {}, Msg.PdDo { what: PD_DO_DOWN })
+    }
+}
+
+priv fn pd_head(s: App, mut v: ui.View<Msg>) {
+    let e = s.pd
+    v.row("head", ui.Box { align: .Center, gap: 12.0, h: .Fixed { pt: PD_HEAD }, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        pedal_tile(mut v, "tile", e.d.color, 2, 28.0)
+        let bare = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(c_raised())
+            border_w: 1.0
+            border: .Some(c_line())
+            radius: 7.0
+            corners: .Rounded
+            color: .Some(c_text())
+            font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+            pad: ui.Insets.xy(8.0, 0.0)
+        })
+        v.row("name", ui.Box { w: .Fixed { pt: 220.0 } }) { mut v =>
+            v.field("pedal_name", "Pedal name", e.d.name.clone(), ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: bare }) { move text => Msg.PdName { text: move text } }
+        }
+        v.row("paint", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            for i in 0..PD_COLORS {
+                let on = e.d.color % PD_COLORS == i
+                let hit = v.style(ui.Style { corners: .Capsule, border_w: 2.0, border: .Some(if on { c_text() } else { ui.Color.clear() }), hover_border: .Some(if on { c_text() } else { c_line_strong() }) })
+                v.row_ix(i, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: hit }) { mut v =>
+                    v.on_click(Msg.PdColor { ix: i })
+                    v.describe_click_label("Paint ${i + 1}")
+                    let dot = v.style(ui.Style { bg: .Some(pd_paint(i)), corners: .Capsule })
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: dot })
+                }
+            }
+        }
+        v.space()
+        ui.kit.segments(mut v, "how", ["Easy", "Circuit"], if e.simple { 0 } else { 1 }, 150.0, .Dark) { ix => Msg.PdEasy { on: ix == 0 } }
+        v.rect("gap0", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 1.0 } })
+        pd_icon(mut v, "undo", "arrow.uturn.backward", "Undo", !e.undo.is_empty(), Msg.PdUndo { forward: false })
+        pd_icon(mut v, "redo", "arrow.uturn.forward", "Redo", !e.redo.is_empty(), Msg.PdUndo { forward: true })
+        v.rect("gap", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 1.0 } })
+        button(mut v, "open", "Open…", .Secondary, Msg.PdChoose)
+        button(mut v, "export", "Export…", .Secondary, Msg.PdExport)
+        button(mut v, "save", "Save to my pedals", .Secondary, Msg.PdSave)
+    }
+}
+
+/// A square button with a picture on it, big enough for a finger.
+pub fn pd_icon(mut v: ui.View<Msg>, key: str, icon: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 7.0
+        corners: .Rounded
+        hover_bg: .Some(if on { c_raised() } else { ui.Color.clear() })
+        pressed_bg: .Some(if on { c_line() } else { ui.Color.clear() })
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        if on { v.on_click(move msg) } else { v.on_click(Msg.Noop) }
+        v.describe_click_label(label)
+        sf_icon(mut v, "i", icon, 18.0, 14.0, 5u8, .Color { color: if on { c_soft() } else { c_faint() } })
+    }
+}
+
+/// The parts, two in a row: tap one, then tap the board.
+priv fn pd_palette(s: App, mut v: ui.View<Msg>) {
+    let e = s.pd
+    v.scroll("parts", ui.Box { w: .Fixed { pt: PD_LEFT }, h: .Fill, gap: 6.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        let groups: Vec<u64> = [PK_IN, PK_OUT, PK_GND, PK_V9, PK_VREF, PK_COUNT, PK_R, PK_C, PK_POT, PK_SW, PK_L, PK_COUNT, PK_D, PK_OPAMP, PK_NPN, PK_PNP, PK_JFET, PK_DELAY, PK_REVERB, PK_COUNT]
+        let titles: Vec<str> = ["Board", "Parts", "Active"]
+        let at: u64 = 0
+        for g in 0..3 {
+            let kinds: Vec<u64> = []
+            while at < groups.len() && groups[at] != PK_COUNT { kinds.push(groups[at]); at += 1 }
+            at += 1
+            v.col_ix(100 + g, ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: if g == 0 { 0.0 } else { 6.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
+                eyebrow(mut v, "t", titles[g], c_muted())
+                for r in 0..((kinds.len() + 1) / 2) {
+                    v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
+                        for c in 0..2 {
+                            if r * 2 + c < kinds.len() { pd_part_tile(mut v, kinds[r * 2 + c], e.tool == kinds[r * 2 + c]) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn pd_part_tile(mut v: ui.View<Msg>, kind: u64, held: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(if held { c_blood_dim() } else { c_raised() })
+        border_w: 1.0
+        border: .Some(if held { c_blood() } else { c_line() })
+        hover_border: .Some(if held { c_blood() } else { c_line_strong() })
+        pressed_bg: .Some(c_line())
+        radius: 8.0
+        corners: .Rounded
+    })
+    v.col_ix(kind, ui.Box { w: .Fixed { pt: 60.0 }, h: .Fixed { pt: 50.0 }, align: .Center, justify: .Center, gap: 1.0, style: st }) { mut v =>
+        v.on_click(Msg.PdTool { kind })
+        v.describe_click_label("Add: ${pd_kind_title(kind)}")
+        let ink = if held { c_text() } else { c_soft() }
+        v.canvas_static("sym", ui.Size { w: 50.0, h: 30.0 }) { mut g =>
+            let small = kind == PK_NPN || kind == PK_PNP || kind == PK_JFET || kind == PK_OPAMP
+            // Hung by its middle, not by its pin.
+            let dy: f32 = if kind == PK_GND { -5.0 } else if kind == PK_V9 || kind == PK_VREF { 4.0 } else if kind == PK_POT { -5.0 } else if kind == PK_DELAY || kind == PK_REVERB { -2.0 } else { 0.0 }
+            paint_symbol(mut g, Pen { x: 25.0, y: 15.0 + dy, rot: 0, cell: if kind == PK_DELAY || kind == PK_REVERB { 5.6 } else if small { 7.0 } else { 9.0 }, ink, w: 1.4 }, kind, true)
+        }
+        let short: Vec<str> = ["Input", "Output", "Ground", "9 V", "4.5 V", "Resistor", "Capacitor", "Coil", "Knob", "Switch", "Diode", "NPN", "PNP", "FET", "Op-amp", "Delay", "Reverb"]
+        txt(mut v, "t", short[kind].clone(), 9.5, ui.FACE_MEDIUM, if held { c_text() } else { c_muted() })
+    }
+}
+
+// --- The board
+
+priv fn pd_board(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let e = s.pd
+    let view = pd_view(e, w, h)
+    let busy = e.doing != PD_IDLE
+    let follows = busy || e.wiring || e.tool != PD_NO_TOOL
+    let bg = v.style(ui.Style { bg: .Some(c_bg()), clip_children: true })
+    v.stack("board", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: bg }) { mut v =>
+        v.canvas_static("grid", ui.Size { w, h }) { mut g => paint_board_grid(mut g, view) }
+        pd_paint_wires(e, mut v, view, w, h)
+        pd_paint_parts(e, mut v, view, w, h)
+        pd_paint_points(e, mut v, view, w, h)
+        pd_labels(e, mut v, view, w, h)
+        pd_hints(e, mut v, w, h)
+    }
+    v.on_input { move ev =>
+        let sx = ev.x
+        let sy = ev.y
+        match ev.kind {
+            .Down { button, clicks } => match button {
+                .Left => .Send(Msg.PdPointer { phase: 0, sx, sy, w, h })
+                .Right => .Send(Msg.PdEscape)
+                _ => .Pass
+            }
+            .Move => if follows { .Send(Msg.PdPointer { phase: 1, sx, sy, w, h }) } else { .Pass }
+            .Up { button } => if busy { .Send(Msg.PdPointer { phase: 2, sx, sy, w, h }) } else { .Pass }
+            .Cancel => .Send(Msg.PdPointer { phase: 3, sx, sy, w, h })
+            .Leave => if follows && !busy { .Send(Msg.PdPointer { phase: 4, sx, sy, w, h }) } else { .Pass }
+            .Wheel { dx, dy, precise } => .Send(Msg.PdWheel { dx, dy, zoom: !precise || ev.mods.cmd || ev.mods.ctrl, sx, sy, w, h })
+            _ => .Pass
+        }
+    }
+}
+
+/// Faint lines on every step, a little stronger every five.
+priv fn paint_board_grid(mut g: ui.canvas.Ctx, view: PdView) {
+    let thin = ui.canvas.StrokeStyle { width: 1.0, ink: c_line().with_alpha(0.45) }
+    let bold = ui.canvas.StrokeStyle { width: 1.0, ink: c_line().with_alpha(0.95) }
+    let every: i64 = if view.cell < 11.0 { 5 } else { 1 }
+    let w = g.bounds.w
+    let h = g.bounds.h
+    let n = std.f32.floor(view.ox).to_i64()
+    while (n.to_f32() - view.ox) * view.cell <= w {
+        if n % every == 0 {
+            let x = (n.to_f32() - view.ox) * view.cell
+            g.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), if n % 5 == 0 { bold } else { thin })
+        }
+        n += 1
+    }
+    n = std.f32.floor(view.oy).to_i64()
+    while (n.to_f32() - view.oy) * view.cell <= h {
+        if n % every == 0 {
+            let y = (n.to_f32() - view.oy) * view.cell
+            g.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), if n % 5 == 0 { bold } else { thin })
+        }
+        n += 1
+    }
+}
+
+priv fn board_pt(view: PdView, x: i64, y: i64) -> ui.canvas.Pt { ui.canvas.Pt.new((x.to_f32() - view.ox) * view.cell, (y.to_f32() - view.oy) * view.cell) }
+
+priv fn paint_wire(mut g: ui.canvas.Ctx, view: PdView, w: PdWire, ink: ui.Color, width: f32) {
+    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    let c = pd_corner(w)
+    if c.x != w.x1 || c.y != w.y1 { g.line(board_pt(view, w.x1, w.y1), board_pt(view, c.x, c.y), st) }
+    if c.x != w.x2 || c.y != w.y2 { g.line(board_pt(view, c.x, c.y), board_pt(view, w.x2, w.y2), st) }
+}
+
+priv fn wire_ink() -> ui.Color { ui.Color.from_rgb(0x9a97a3u32, 1.0) }
+
+/// Wires, a hundred to a canvas (a canvas holds 256 strokes).
+priv fn pd_paint_wires(e: PedalEditor, mut v: ui.View<Msg>, view: PdView, w: f32, h: f32) {
+    let sheets = e.d.wires.len() / 100 + 1
+    let width = std.num.clamp<f32>(view.cell * 0.11, 1.2, 2.4)
+    for n in 0..sheets {
+        v.canvas("wires${n}", ui.Size { w, h }) { mut g, _ =>
+            for i in (n * 100)..std.num.min<u64>(n * 100 + 100, e.d.wires.len()) {
+                let on = e.wire is .Some(k) && k == i
+                paint_wire(mut g, view, e.d.wires[i], if on { c_blood() } else { wire_ink() }, if on { width * 1.5 } else { width })
+            }
+            if n == 0 && ((e.doing == PD_WIRE && e.moved) || (e.wiring && e.over)) {
+                paint_wire(mut g, view, pd_wire_between(e.d, e.from, e.to), c_blood(), width * 1.2)
+            }
+        }
+    }
+}
+
+/// Whether the engine has something to say about a part.
+priv fn pd_noted(e: PedalEditor, id: u64) -> bool {
+    for n in e.report.notes { if n.part == id { return true } }
+    false
+}
+
+/// Parts, ten to a canvas.
+priv fn pd_paint_parts(e: PedalEditor, mut v: ui.View<Msg>, view: PdView, w: f32, h: f32) {
+    let width = std.num.clamp<f32>(view.cell * 0.12, 1.2, 2.6)
+    let sheets = e.d.parts.len() / 10 + 1
+    for n in 0..sheets {
+        v.canvas("parts${n}", ui.Size { w, h }) { mut g, _ =>
+            for i in (n * 10)..std.num.min<u64>(n * 10 + 10, e.d.parts.len()) {
+                let p = e.d.parts[i].clone()
+                let at = board_pt(view, p.x, p.y)
+                let m = view.cell * 4.0
+                if at.x < 0.0 - m || at.y < 0.0 - m || at.x > w + m || at.y > h + m { continue }
+                let ink = if p.id == e.part { c_blood() } else if pd_noted(e, p.id) { c_warn() } else { c_text() }
+                paint_symbol(mut g, Pen { x: at.x, y: at.y, rot: p.rot, cell: view.cell, ink, w: width }, p.kind, p.pos < 5.0)
+            }
+        }
+    }
+    if e.tool != PD_NO_TOOL && e.over {
+        v.canvas("held", ui.Size { w, h }) { mut g, _ =>
+            let at = board_pt(view, e.to.x, e.to.y)
+            paint_symbol(mut g, Pen { x: at.x, y: at.y, rot: e.tool_rot, cell: view.cell, ink: c_blood(), w: width }, e.tool, true)
+        }
+    }
+}
+
+/// A dot where wires join, a ring where something is loose.
+priv fn pd_paint_points(e: PedalEditor, mut v: ui.View<Msg>, view: PdView, w: f32, h: f32) {
+    let r = std.num.clamp<f32>(view.cell * 0.2, 2.0, 4.5)
+    let sheets = e.points.len() / 200 + 1
+    for n in 0..sheets {
+        v.canvas("points${n}", ui.Size { w, h }) { mut g, _ =>
+            for i in (n * 200)..std.num.min<u64>(n * 200 + 200, e.points.len()) {
+                let p = e.points[i]
+                let at = board_pt(view, p.x, p.y)
+                if at.x < -8.0 || at.y < -8.0 || at.x > w + 8.0 || at.y > h + 8.0 { continue }
+                if p.ways >= 3 {
+                    g.arc(at, r * 0.5, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: r, ink: wire_ink() })
+                } else if p.ways == 1 {
+                    g.arc(at, r + 0.5, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 1.4, ink: c_warn() })
+                }
+            }
+            if n == 0 && ((e.doing == PD_WIRE) || (e.wiring && e.over)) {
+                let ring = ui.canvas.StrokeStyle { width: 2.0, ink: c_blood() }
+                g.arc(board_pt(view, e.from.x, e.from.y), r + 2.0, 0.0, 6.2831853, ring)
+                g.arc(board_pt(view, e.to.x, e.to.y), r + 2.0, 0.0, 6.2831853, ring)
+            }
+        }
+    }
+}
+
+/// What is written beside a part: its name and its value.
+pub fn pd_label(p: PdPart) -> str {
+    if p.kind == PK_IN { return "Guitar" }
+    if p.kind == PK_OUT { return "Out" }
+    if p.kind == PK_GND { return "" }
+    if p.kind == PK_V9 { return "9 V" }
+    if p.kind == PK_VREF { return "4.5 V" }
+    if p.kind == PK_SW { return pd_part_name(p) }
+    if pd_has_value(p.kind) { return "${pd_part_name(p)} ${pd_value_text(p.kind, p.value)}" }
+    "${pd_part_name(p)} ${p.model}"
+}
+
+priv fn pd_labels(e: PedalEditor, mut v: ui.View<Msg>, view: PdView, w: f32, h: f32) {
+    if view.cell < 10.0 { return }
+    let size = std.num.clamp<f32>(view.cell * 0.62, 8.5, 13.0)
+    for p in e.d.parts {
+        let label = pd_label(p)
+        if label.is_empty() { continue }
+        // Beside the part, on the side its symbol leaves free.
+        let (lx, ly): (f32, f32) = if p.kind == PK_NPN || p.kind == PK_PNP || p.kind == PK_JFET { (2.0, 0.0) }
+            else if p.kind == PK_OPAMP { (1.7, 2.15) }
+            else if p.kind == PK_DELAY || p.kind == PK_REVERB { (0.0, -2.45) }
+            else if p.kind == PK_SW { (0.0, -1.75) }
+            else if p.kind == PK_V9 || p.kind == PK_VREF { (0.0, -1.3) }
+            else if p.kind == PK_IN || p.kind == PK_OUT { (0.0, -1.35) }
+            else { (0.0, if p.kind == PK_C || p.kind == PK_D { -1.4 } else { -1.1 }) }
+        let (dx, dy) = pd_turn(lx, ly, p.rot)
+        // Parts that look the same upside down keep theirs above, or to the right.
+        if (p.kind == PK_R || p.kind == PK_C || p.kind == PK_L || p.kind == PK_D || p.kind == PK_IN || p.kind == PK_OUT) && (dy > 0.1 || dx < -0.1) { dx = 0.0 - dx; dy = 0.0 - dy }
+        let x = (p.x.to_f32() + dx - view.ox) * view.cell
+        let y = (p.y.to_f32() + dy - view.oy) * view.cell - size * 0.66
+        let wide: f32 = 130.0
+        let side = std.f32.abs(dx) > std.f32.abs(dy)
+        let left = if !side { x - wide / 2.0 } else if dx > 0.0 { x - view.cell * 0.15 } else { x - wide + view.cell * 0.15 }
+        if left + wide < 0.0 || left > w || y < 0.0 || y > h - size { continue }
+        let align: ui.Align = if !side { .Center } else if dx > 0.0 { .Start } else { .End }
+        // A box can't start off the board: near its left edge it is narrower, around the same place.
+        let room = if left >= 0.0 { wide } else if side { left + wide } else { x * 2.0 }
+        if room < 48.0 { continue }
+        v.col_ix(p.id, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: std.num.max<f32>(left, 0.0), top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("c", ui.Box { w: .Fixed { pt: room }, align }) { mut v =>
+                txt(mut v, "t", label, size, ui.FACE_MEDIUM, if p.id == e.part { c_text() } else { c_soft() })
+            }
+        }
+    }
+}
+
+/// What to do next, over the board, and the zoom in its corner.
+priv fn pd_hints(e: PedalEditor, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let hint = if e.tool != PD_NO_TOOL { "Click the board to put it down  ·  R turns it  ·  Esc stops" }
+        else if e.wiring { "Click where the wire goes next  ·  Esc stops" }
+        else if e.d.parts.len() < 3 { "Pick a part on the left, then drag from pin to pin to wire it up" }
+        else { "" }
+    if !hint.is_empty() {
+        v.col("hint", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(c_raised().with_alpha(0.95)), border_w: 1.0, border: .Some(c_line_strong()), corners: .Capsule, pad: ui.Insets.xy(12.0, 5.0) })
+            v.row("pill", ui.Box { w: .Hug, style: st }) { mut v => txt(mut v, "t", hint, 12.0, ui.FACE_MEDIUM, c_soft()) }
+        }
+    }
+    v.col("zoom", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets.all(8.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(c_panel().with_alpha(0.92)), border_w: 1.0, border: .Some(c_line()), radius: 8.0, corners: .Rounded })
+        v.row("z", ui.Box { w: .Hug, align: .Center, style: st }) { mut v =>
+            pd_icon(mut v, "out", "minus", "Zoom out", true, Msg.PdZoom { by: -1, w, h })
+            link(mut v, "fit", "Fit", c_soft(), Msg.PdZoom { by: 0, w, h })
+            pd_icon(mut v, "in", "plus", "Zoom in", true, Msg.PdZoom { by: 1, w, h })
+        }
+    }
+}
+
+// --- Under the board: what it does to the sound
+
+priv fn pd_strip(s: App, mut v: ui.View<Msg>, w: f32) {
+    let r = s.pd.report
+    let gw = std.f32.floor((w - 16.0 * 2.0 - 20.0 * 2.0) / 3.0)
+    v.row("strip", ui.Box { w: .Fill, h: .Fixed { pt: PD_STRIP }, gap: 20.0, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+        v.col("tone", ui.Box { w: .Fixed { pt: gw }, gap: 6.0 }) { mut v =>
+            v.row("h", ui.Box { align: .Center }) { mut v =>
+                eyebrow(mut v, "t", "Tone", c_muted())
+                v.space()
+                if r.curve.len() > 1 {
+                    let top = pd_top(r.curve)
+                    txt(mut v, "n", if top <= -100.0 { "Silent" } else { "Peak ${db_label(top)}" }, 10.0, ui.FACE_TABULAR_MONO, c_muted())
+                }
+            }
+            // The curve bends to where a knob takes it; behind it, what is coming out right now.
+            let curve = pd_eased(mut v, r.curve)
+            let bands = s.pd.live.bands.clone()
+            v.stack("gs", ui.Box { w: .Fixed { pt: gw }, h: .Fixed { pt: 72.0 } }) { mut v =>
+                v.canvas("l", ui.Size { w: gw, h: 72.0 }) { mut g, _ => paint_bands(mut g, bands) }
+                v.canvas("g", ui.Size { w: gw, h: 72.0 }) { mut g, _ => paint_tone(mut g, curve) }
+            }
+            v.row("x", ui.Box {}) { mut v =>
+                txt(mut v, "a", "30 Hz", 9.0, ui.FACE_TABULAR_MONO, c_faint())
+                v.space()
+                txt(mut v, "b", "15 kHz", 9.0, ui.FACE_TABULAR_MONO, c_faint())
+            }
+        }
+        v.col("wave", ui.Box { w: .Fixed { pt: gw }, gap: 6.0 }) { mut v =>
+            v.row("h", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                eyebrow(mut v, "t", if s.pd.live.hold > 0.0 { "What you hear" } else { "A note" }, c_muted())
+                v.space()
+                txt(mut v, "in", "in", 10.0, ui.FACE_SEMIBOLD, c_muted())
+                txt(mut v, "out", "out", 10.0, ui.FACE_SEMIBOLD, c_blood())
+            }
+            // The trial note, and over it what is played, each fading as the other comes.
+            let l = s.pd.live
+            let play = v.spring("play", if l.hold > 0.0 { 1.0 } else { 0.0 }, motion.SETTLE)
+            v.stack("gs", ui.Box { w: .Fixed { pt: gw }, h: .Fixed { pt: 72.0 } }) { mut v =>
+                if play < 0.99 { v.canvas("g", ui.Size { w: gw, h: 72.0 }) { mut g, _ => paint_note(mut g, r.wave_in, r.wave_out, pd_loudest(r.wave_in), pd_loudest(r.wave_out), 1.0 - play) } }
+                if play > 0.01 { v.canvas("l", ui.Size { w: gw, h: 72.0 }) { mut g, _ => paint_note(mut g, l.wave_in, l.wave_out, l.top_in, l.top_out, play) } }
+            }
+            v.row("x", ui.Box {}) { mut v =>
+                txt(mut v, "a", if l.hold > 0.0 { "2 waves of it, as it plays" } else { "2 waves at 220 Hz" }, 9.0, ui.FACE_TABULAR_MONO, c_faint())
+                v.space()
+                if l.hold > 0.0 { txt(mut v, "b", "out ${pd_volts_text(l.volts)}", 9.0, ui.FACE_TABULAR_MONO, c_faint()) }
+                else if !r.wave_out.is_empty() { txt(mut v, "b", "out ${pd_volts_text(pd_loudest(r.wave_out))}", 9.0, ui.FACE_TABULAR_MONO, c_faint()) }
+            }
+        }
+        v.col("says", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            v.row("h", ui.Box { align: .Center }) { mut v =>
+                eyebrow(mut v, "t", "Check", c_muted())
+                v.space()
+                if r.playable && !s.pd.simple { txt(mut v, "n", "${fixed1(r.load)}% of a core", 10.0, ui.FACE_TABULAR_MONO, c_muted()) }
+            }
+            if s.pd.simple {
+                let (says, bad): (str, bool) = pc_says(s.pd)
+                v.row("ok", ui.Box { w: .Fill, gap: 8.0, align: .Start }) { mut v =>
+                    v.col("dd", ui.Box { w: .Fixed { pt: 6.0 }, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        let dot = v.style(ui.Style { bg: .Some(if bad { c_warn() } else { c_ok() }), corners: .Capsule })
+                        v.rect("d", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+                    }
+                    let words = v.style(text_style(12.0, ui.FACE_REGULAR, c_soft()))
+                    v.text_box("t", says, .Fill, .Hug, words)
+                }
+            } else if r.notes.is_empty() {
+                v.row("ok", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    let dot = v.style(ui.Style { bg: .Some(c_ok()), corners: .Capsule })
+                    v.rect("d", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+                    txt(mut v, "t", "It plays.", 12.0, ui.FACE_REGULAR, c_soft())
+                }
+            } else {
+                v.scroll("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                    for i in 0..r.notes.len() { pd_note_row(mut v, i, r.notes[i].clone()) }
+                }
+            }
+        }
+    }
+}
+
+priv fn pd_note_row(mut v: ui.View<Msg>, ix: u64, n: PdNote) {
+    let st = v.style(ui.Style { radius: 5.0, corners: .Rounded, pad: ui.Insets.xy(4.0, 3.0), hover_bg: .Some(if n.part != 0 { c_raised() } else { ui.Color.clear() }) })
+    v.row_ix(ix, ui.Box { gap: 6.0, align: .Start, style: st }) { mut v =>
+        if n.part != 0 { v.on_click(Msg.PdPick { id: n.part }) }
+        v.col("m", ui.Box { w: .Fixed { pt: 6.0 }, pad: ui.Insets { left: 0.0, top: 5.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let dot = v.style(ui.Style { bg: .Some(if n.bad { c_blood() } else { c_warn() }), corners: .Capsule })
+            v.rect("d", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+        }
+        let tst = v.style(text_style(12.0, ui.FACE_REGULAR, if n.bad { c_text() } else { c_soft() }))
+        v.text_box("t", n.text, .Fill, .Hug, tst)
+    }
+}
+
+pub fn pd_top(curve: Vec<f32>) -> f32 {
+    let top: f32 = -999.0
+    for x in curve { if x > top { top = x } }
+    top
+}
+
+pub fn pd_loudest(wave: Vec<f32>) -> f32 {
+    let top: f32 = 0.0
+    for x in wave { if std.f32.abs(x) > top { top = std.f32.abs(x) } }
+    top
+}
+
+pub fn pd_volts_text(x: f32) -> str {
+    let a = std.f32.abs(x)
+    if a >= 9.995 { return "${fixed1(x)} V" }
+    let n = std.f32.round(a * 100.0).to_i64()
+    if a >= 0.0995 { return "${if x < 0.0 { "−" } else { "" }}${n / 100}.${if n % 100 < 10 { "0" } else { "" }}${n % 100} V" }
+    "${if x < -0.0005 { "−" } else { "" }}${std.f32.round(a * 1000.0).to_i64()} mV"
+}
+
+/// The response, over a 48 dB window that moves to hold its loudest part.
+priv fn paint_tone(mut g: ui.canvas.Ctx, curve: Vec<f32>) {
+    let w = g.bounds.w
+    let h = g.bounds.h
+    let line = ui.canvas.StrokeStyle { width: 1.0, ink: c_line() }
+    for hz in [100.0f32, 1000.0, 10000.0] {
+        let x = std.f32.ln(hz / 30.0) / std.f32.ln(500.0) * w
+        g.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), line)
+    }
+    if curve.len() < 2 || pd_top(curve) <= -100.0 {
+        g.line(ui.canvas.Pt.new(0.0, h - 1.0), ui.canvas.Pt.new(w, h - 1.0), line)
+        return
+    }
+    let top = std.f32.ceil((pd_top(curve) + 3.0) / 6.0) * 6.0
+    let zero = (top - 0.0) / 48.0 * h
+    if zero > 0.0 && zero < h { g.line(ui.canvas.Pt.new(0.0, zero), ui.canvas.Pt.new(w, zero), ui.canvas.StrokeStyle { width: 1.0, ink: c_line_strong() }) }
+    paint_series(mut g, curve, top, 48.0, c_blood())
+}
+
+/// Values left to right, `top` at the top and `top - span` at the bottom.
+priv fn paint_series(mut g: ui.canvas.Ctx, list: Vec<f32>, top: f32, span: f32, ink: ui.Color) {
+    let n = list.len()
+    if n < 2 || span <= 0.0 { return }
+    let st = ui.canvas.StrokeStyle { width: 1.75, ink, caps: ui.CAP_ROUND }
+    // Two hundred points at most, so it fits one canvas.
+    let step = (n - 1) / 200 + 1
+    let i: u64 = 0
+    while i + 1 < n {
+        let k = std.num.min<u64>(i + step, n - 1)
+        let a = std.num.clamp<f32>((top - list[i]) / span, 0.0, 1.0) * g.bounds.h
+        let b = std.num.clamp<f32>((top - list[k]) / span, 0.0, 1.0) * g.bounds.h
+        g.line(ui.canvas.Pt.new(i.to_f32() / (n - 1).to_f32() * g.bounds.w, a), ui.canvas.Pt.new(k.to_f32() / (n - 1).to_f32() * g.bounds.w, b), st)
+        i = k
+    }
+}
+
+/// The curve on its way from what it was to what it is.
+priv fn pd_eased(mut v: ui.View<Msg>, curve: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    // Silence is far below the picture: come from its lower edge rather than from there.
+    let floor = pd_top(curve) - 60.0
+    for i in 0..curve.len() { out.push(v.spring("c${i}", std.num.max<f32>(curve[i], if floor > -160.0 { floor } else { -160.0 }), motion.SETTLE)) }
+    out
+}
+
+/// How strong each band is right now, from the ground up.
+priv fn paint_bands(mut g: ui.canvas.Ctx, bands: Vec<f32>) {
+    if bands.is_empty() { return }
+    let step = g.bounds.w / bands.len().to_f32()
+    for i in 0..bands.len() {
+        if bands[i] < 0.01 { continue }
+        let x = (i.to_f32() + 0.5) * step
+        g.line(ui.canvas.Pt.new(x, g.bounds.h), ui.canvas.Pt.new(x, g.bounds.h * (1.0 - bands[i] * 0.94)), ui.canvas.StrokeStyle { width: std.num.max<f32>(step - 1.5, 1.0), ink: c_blood().with_alpha(0.12 + 0.3 * bands[i]) })
+    }
+}
+
+/// The note before (thin) and after, each against its own height: their shapes are what matters.
+priv fn paint_note(mut g: ui.canvas.Ctx, before: Vec<f32>, after: Vec<f32>, top_in: f32, top_out: f32, alpha: f32) {
+    let h = g.bounds.h
+    g.set_alpha(alpha)
+    g.line(ui.canvas.Pt.new(0.0, h / 2.0), ui.canvas.Pt.new(g.bounds.w, h / 2.0), ui.canvas.StrokeStyle { width: 1.0, ink: c_line() })
+    if top_in > 0.0001 { paint_wave(mut g, before, top_in * 1.08, c_faint()) }
+    if top_out > 0.0001 { paint_wave(mut g, after, top_out * 1.08, c_blood()) }
+}
+
+priv fn paint_wave(mut g: ui.canvas.Ctx, list: Vec<f32>, peak: f32, ink: ui.Color) {
+    // Both waves share a canvas of 256 strokes: a hundred each.
+    let few: Vec<f32> = []
+    let step = list.len() / 100 + 1
+    let i: u64 = 0
+    while i < list.len() { few.push(list[i]); i += step }
+    paint_series(mut g, few, peak, peak * 2.0, ink)
+}
+
+// --- The right side: the picked part, or the pedal itself
+
+priv fn pd_side(s: App, mut v: ui.View<Msg>) {
+    let e = s.pd
+    v.scroll("side", ui.Box { w: .Fixed { pt: PD_RIGHT }, h: .Fill, gap: 14.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        if pd_part_ix(e.d, e.part) is .Some(i) {
+            pd_part_side(s, mut v, e.d.parts[i].clone())
+        } else if e.wire is .Some(i) && i < e.d.wires.len() {
+            txt(mut v, "t", "Wire", 15.0, ui.FACE_SEMIBOLD, c_text())
+            pd_about(mut v, "Drag from it to branch off. Wires that cross don't touch: end one on the other to join them.")
+            v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
+                button(mut v, "bend", "Bend other way", .Secondary, Msg.PdDo { what: PD_DO_BEND })
+                button(mut v, "del", "Delete", .Secondary, Msg.PdDo { what: PD_DO_DELETE })
+            }
+        } else {
+            pd_face(s, mut v)
+        }
+    }
+}
+
+pub fn pd_about(mut v: ui.View<Msg>, text: str) {
+    let st = v.style(text_style(12.0, ui.FACE_REGULAR, c_muted()))
+    v.text_box("about", text, .Fill, .Hug, st)
+}
+
+/// The pedal as the player sees it, its knobs working.
+priv fn pd_face(s: App, mut v: ui.View<Msg>) {
+    let e = s.pd
+    let paint = pd_paint(e.d.color)
+    txt(mut v, "t", "The pedal", 15.0, ui.FACE_SEMIBOLD, c_text())
+    let st = v.style(ui.Style { bg: .Some(c_raised()), border_w: 2.0, border: .Some(paint), radius: 14.0, corners: .Rounded, pad: ui.Insets { left: 6.0, top: 14.0, right: 6.0, bottom: 16.0 } })
+    v.col("box", ui.Box { w: .Fill, gap: 14.0, align: .Center, style: st }) { mut v =>
+        let places: Vec<u64> = []
+        for n in 0..PD_FACE { if pd_at_place(e.d, n.to_i64()) is .Some(_) { places.push(n) } }
+        for r in 0..((places.len() + 2) / 3) {
+            v.row_ix(r, ui.Box { w: .Fill, justify: .SpaceEvenly, align: .End }) { mut v =>
+                for c in 0..3 {
+                    if r * 3 + c >= places.len() { continue }
+                    let n = places[r * 3 + c]
+                    if pd_at_place(e.d, n.to_i64()) is .Some(i) {
+                        let p = e.d.parts[i].clone()
+                        if p.kind == PK_SW { pedal_switch(mut v, n, p.label, p.pos < 5.0, paint) }
+                        else { knob_with(mut v, s.kedit, "k${n}", shorten(p.label, 9), fixed1(p.pos), p.pos / 10.0, K_PEDAL + n, true, paint, 50.0) }
+                    }
+                }
+            }
+        }
+        if places.is_empty() { pd_about(mut v, "No knobs yet. Add one on the left.") }
+        txt(mut v, "name", shorten(e.d.name, 24), 14.0, ui.FACE_BOLD, paint)
+    }
+    pd_about(mut v, "Turn the knobs to hear it. Pick a part on the board to change it.")
+}
+
+/// A switch on a pedal's face: up or down.
+pub fn pedal_switch(mut v: ui.View<Msg>, n: u64, label: str, up: bool, ink: ui.Color) {
+    v.col("s${n}", ui.Box { w: .Fixed { pt: 62.0 }, gap: 6.0, align: .Center }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(c_bg()), border_w: 1.0, border: .Some(c_line_strong()), hover_border: .Some(c_soft()), corners: .Capsule, pad: ui.Insets.all(3.0) })
+        v.col("sw", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: if up { .Start } else { .End }, style: st }) { mut v =>
+            v.on_click(Msg.PdSwitch { n })
+            v.describe_click_label("${label}: ${if up { "up" } else { "down" }}")
+            let knob = v.style(ui.Style { bg: .Some(ink), corners: .Capsule })
+            v.rect("k", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: knob })
+        }
+        let name = v.style(text_style(10.0, ui.FACE_SEMIBOLD, c_muted()))
+        v.text("label", shorten(label, 9).upper(), name)
+    }
+}
+
+/// A row of a list to choose from, with the chosen one marked.
+pub fn pd_choice(mut v: ui.View<Msg>, ix: u64, name: str, more: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { c_blood_dim() } else { c_raised() })
+        border_w: 1.0
+        border: .Some(if on { c_blood() } else { c_line() })
+        hover_border: .Some(if on { c_blood() } else { c_line_strong() })
+        radius: 7.0
+        corners: .Rounded
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    v.row_ix(ix, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        txt(mut v, "n", name, 12.0, ui.FACE_SEMIBOLD, c_text())
+        v.space()
+        txt(mut v, "m", more, 11.0, ui.FACE_REGULAR, c_muted())
+    }
+}
+
+priv fn pd_field_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(c_bg())
+        border_w: 1.0
+        border: .Some(c_line_strong())
+        radius: 7.0
+        corners: .Rounded
+        color: .Some(c_text())
+        caret_ink: .Some(c_blood())
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+        pad: ui.Insets.xy(10.0, 0.0)
+    }
+}
+
+priv fn pd_part_side(s: App, mut v: ui.View<Msg>, p: PdPart) {
+    let e = s.pd
+    v.col("who", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("t", ui.Box { align: .Baseline, gap: 8.0 }) { mut v =>
+            txt(mut v, "k", pd_kind_title(p.kind), 15.0, ui.FACE_SEMIBOLD, c_text())
+            if p.kind >= PK_R { txt(mut v, "n", pd_part_name(p), 12.0, ui.FACE_MEDIUM, c_muted()) }
+        }
+        pd_about(mut v, pd_kind_about(p.kind))
+    }
+    if pd_has_value(p.kind) {
+        v.col("value", ui.Box { gap: 6.0 }) { mut v =>
+            eyebrow(mut v, "h", "Value", c_muted())
+            v.row("r", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                pd_step_button(mut v, "less", "minus", "Smaller", Msg.PdValueStep { up: false })
+                v.row("f", ui.Box { w: .Fill }) { mut v =>
+                    v.on_key(.Enter, ui.Mods {}, Msg.PdValueCommit)
+                    let shown = "${pd_value_text(p.kind, p.value)}${pd_unit(p.kind)}"
+                    let f = if e.typing { e.field.clone() } else { ui.TextField { value: shown.clone() } }
+                    let st = v.style(pd_field_style())
+                    v.text_field("pd_value", "Value", f, ui.FieldSpec { h: .Fixed { pt: 34.0 }, style: st }) { move change => Msg.PdValueField { change: FieldEdit { change: move change } } }
+                }
+                pd_step_button(mut v, "more", "plus", "Bigger", Msg.PdValueStep { up: true })
+            }
+        }
+    }
+    let models = pd_models(p.kind)
+    if !models.is_empty() {
+        v.col("model", ui.Box { gap: 6.0 }) { mut v =>
+            eyebrow(mut v, "h", "Type", c_muted())
+            for i in 0..models.len() { pd_choice(mut v, i, models[i].clone(), pd_model_about(models[i]), p.model == models[i], Msg.PdModel { ix: i }) }
+        }
+    }
+    for x in e.report.echoes {
+        if x.part != p.id { continue }
+        v.row("late", ui.Box { align: .Center }) { mut v =>
+            eyebrow(mut v, "h", "Its echo comes after", c_muted())
+            v.space()
+            txt(mut v, "ms", pd_ms_text(x.ms), 13.0, ui.FACE_TABULAR_MONO, c_text())
+        }
+    }
+    for x in e.report.tails {
+        if x.part != p.id { continue }
+        v.row("tail", ui.Box { align: .Center }) { mut v =>
+            eyebrow(mut v, "h", "It rings on for", c_muted())
+            v.space()
+            txt(mut v, "s", pd_s_text(x.s), 13.0, ui.FACE_TABULAR_MONO, c_text())
+        }
+    }
+    if p.kind == PK_POT {
+        v.col("taper", ui.Box { gap: 6.0 }) { mut v =>
+            eyebrow(mut v, "h", "How it turns", c_muted())
+            ui.kit.segments(mut v, "seg", ["Even", "Audio", "Reverse"], p.taper, PD_RIGHT - 32.0, .Dark) { ix => Msg.PdTaper { ix } }
+        }
+    }
+    if p.kind == PK_POT || p.kind == PK_SW {
+        v.col("face", ui.Box { gap: 8.0 }) { mut v =>
+            v.row("h", ui.Box { align: .Center }) { mut v =>
+                eyebrow(mut v, "t", "On the pedal", c_muted())
+                v.space()
+                ui.kit.switch_compact(mut v, "on", if p.knob >= 0 { "Shown" } else { "Inside" }, p.knob >= 0, Msg.PdShown, .Dark)
+            }
+            if p.knob >= 0 {
+                v.row("l", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    pd_step_button(mut v, "left", "chevron.left", "Earlier on the face", Msg.PdReorder { right: false })
+                    v.row("f", ui.Box { w: .Fill }) { mut v =>
+                        let st = v.style(pd_field_style())
+                        v.field("pd_label", "Its name", p.label.clone(), ui.FieldSpec { h: .Fixed { pt: 34.0 }, style: st }) { move text => Msg.PdLabel { text: move text } }
+                    }
+                    pd_step_button(mut v, "right", "chevron.right", "Later on the face", Msg.PdReorder { right: true })
+                }
+            }
+            v.row("k", ui.Box { justify: .Center }) { mut v =>
+                let paint = pd_paint(e.d.color)
+                if p.kind == PK_SW {
+                    pedal_switch(mut v, if p.knob >= 0 { p.knob.to_u64() } else { PD_FACE }, p.label, p.pos < 5.0, paint)
+                } else {
+                    knob_with(mut v, s.kedit, "kn", if p.knob >= 0 { shorten(p.label, 9) } else { "Set to" }, fixed1(p.pos), p.pos / 10.0, if p.knob >= 0 { K_PEDAL + p.knob.to_u64() } else { K_PD_TRIM }, true, paint, KNOB)
+                }
+            }
+        }
+    }
+    v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
+        button(mut v, "turn", "Turn", .Secondary, Msg.PdDo { what: PD_DO_TURN })
+        if p.kind >= PK_POT { button(mut v, "flip", "Mirror", .Secondary, Msg.PdDo { what: PD_DO_MIRROR }) }
+        button(mut v, "copy", "Copy", .Secondary, Msg.PdDo { what: PD_DO_COPY })
+        button(mut v, "del", "Delete", .Secondary, Msg.PdDo { what: PD_DO_DELETE })
+    }
+    // What the engine measured on its pins with nothing playing.
+    let volts: Vec<PdVolt> = []
+    for x in e.report.volts { if x.part == p.id { volts.push(x) } }
+    if !volts.is_empty() && p.kind >= PK_R {
+        v.col("volts", ui.Box { gap: 4.0 }) { mut v =>
+            eyebrow(mut v, "h", "At rest", c_muted())
+            for x in volts {
+                v.row_ix(x.pin, ui.Box { align: .Center }) { mut v =>
+                    txt(mut v, "n", pd_pin_name(p.kind, x.pin), 12.0, ui.FACE_REGULAR, c_soft())
+                    v.space()
+                    txt(mut v, "v", pd_volts_text(x.volts), 12.0, ui.FACE_TABULAR_MONO, c_text())
+                }
+            }
+        }
+    }
+}
+
+priv fn pd_step_button(mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(c_raised()), border_w: 1.0, border: .Some(c_line()), hover_border: .Some(c_line_strong()), pressed_bg: .Some(c_line()), radius: 7.0, corners: .Rounded })
+    v.row(key, ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        sf_icon(mut v, "i", icon, 16.0, 12.0, 5u8, .Color { color: c_soft() })
+    }
+}
+
+priv fn pd_foot(s: App, mut v: ui.View<Msg>) {
+    let e = s.pd
+    v.row("foot", ui.Box { align: .Center, gap: 10.0, h: .Fixed { pt: PD_FOOT }, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        txt(mut v, "with", "Hear it with", 12.0, ui.FACE_REGULAR, c_muted())
+        v.row("riffs", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let names = pd_riffs()
+            for i in 0..names.len() { pd_riff_button(mut v, i, names[i], e.riff is .Some(k) && k == i) }
+        }
+        let quiet = !s.running && !s.linked
+        if !e.note.is_empty() {
+            let words = v.style(text_style(12.0, ui.FACE_REGULAR, if e.note_bad { c_warn() } else { c_muted() }))
+            v.text_box("note", e.note.clone(), .Fill, .Hug, words)
+        } else {
+            let text = if e.riff.is_some() { "" } else if quiet { "or your own guitar:" } else { "or just play your own." }
+            if !text.is_empty() { txt(mut v, "own", text, 12.0, ui.FACE_REGULAR, c_muted()) }
+            if quiet { button(mut v, "play", "Start audio", .Secondary, Msg.ToggleAudio) }
+            v.space()
+        }
+        button(mut v, "cancel", if e.made { "Don't add it" } else { "Cancel" }, .Secondary, Msg.PdCancel)
+        button(mut v, "done", "Done", .Primary, Msg.PdDone)
+    }
+}
+
+/// The samples, in the engine's order (`namb_riff`).
+pub fn pd_riffs() -> Vec<str> { ["Picked", "Strummed", "Rock", "Lead", "Bass groove", "Bass drive"] }
+
+/// One sample: tap it to hear it, again to stop it.
+priv fn pd_riff_button(mut v: ui.View<Msg>, ix: u64, name: str, on: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { c_blood() } else { c_raised() })
+        border_w: 1.0
+        border: .Some(if on { c_blood() } else { c_line() })
+        hover_border: .Some(c_blood())
+        pressed_bg: .Some(c_line())
+        corners: .Capsule
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    v.row_ix(ix, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 5.0, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.PdRiff { ix })
+        v.describe_click_label(if on { "Stop ${name}" } else { "Play ${name}" })
+        sf_icon(mut v, "i", if on { "stop.fill" } else { "play.fill" }, 12.0, 9.0, 6u8, .Color { color: if on { c_text() } else { c_muted() } })
+        txt(mut v, "t", name, 12.0, ui.FACE_MEDIUM, if on { c_text() } else { c_soft() })
+    }
+}
+
+// --- Where to start
+
+/// The heights of a row of cards and of a heading above some, with the gaps below them.
+priv const PD_CARD_ROW: f32 = 66.0
+priv const PD_HEADING: f32 = 30.0
+
+priv fn pd_heading(mut v: ui.View<Msg>, key: str, title: str) {
+    v.row(key, ui.Box { h: .Fixed { pt: PD_HEADING - 8.0 }, align: .End }) { mut v => eyebrow(mut v, "t", title, c_muted()) }
+}
+
+priv fn pd_chooser(s: App, mut v: ui.View<Msg>) {
+    let e = s.pd
+    v.describe_dialog()
+    v.key(.Escape, ui.Mods {}, Msg.PdEscape)
+    v.row("head", ui.Box { align: .Center, h: .Fixed { pt: 60.0 }, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+        v.col("t", ui.Box { gap: 2.0, w: .Hug }) { mut v =>
+            txt(mut v, "t", if e.open { "Open another pedal" } else { "Build a pedal" }, 17.0, ui.FACE_SEMIBOLD, c_text())
+            if !e.note.is_empty() { txt(mut v, "s", shorten(e.note, 70), 12.0, ui.FACE_REGULAR, if e.note_bad { c_warn() } else { c_soft() }) }
+            else { txt(mut v, "s", if e.open { "It takes the place of the drawing you have. Undo brings that back." } else { if e.easy_list { "Line up ready-made pieces. Nothing to wire." } else { "Place the parts and wire them yourself." } }, 12.0, ui.FACE_REGULAR, c_muted()) }
+        }
+        v.space()
+        ui.kit.segments(mut v, "how", ["Easy", "Circuit"], if e.easy_list { 0 } else { 1 }, 170.0, .Dark) { ix => Msg.PdListEasy { on: ix == 0 } }
+        v.rect("gap", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 1.0 } })
+        button(mut v, "import", "Import…", .Secondary, Msg.PdImport)
+        v.rect("gap1", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 1.0 } })
+        button(mut v, "cancel", "Cancel", .Secondary, Msg.PdEscape)
+    }
+    pd_rule(mut v, "r", false)
+    let starters = if e.easy_list { pd_recipes() } else { e.starters.clone() }
+    let groups = pd_grouped(starters)
+    let tall: f32 = 36.0
+    if !e.mine.is_empty() { tall += PD_HEADING + ((e.mine.len() + 1) / 2).to_f32() * PD_CARD_ROW }
+    for g in groups { tall += ((g.picks.len() + 1) / 2).to_f32() * PD_CARD_ROW + if g.title.is_empty() { 0.0 } else { PD_HEADING } }
+    v.scroll("list", ui.Box { h: .Fixed { pt: std.num.min<f32>(tall, v.height() - 160.0) }, gap: 8.0, pad: ui.Insets.xy(22.0, 16.0) }) { mut v =>
+        // The empty one, which has no heading, stays above the player's own.
+        for g in 0..groups.len() { if groups[g].title.is_empty() { pd_cards(mut v, "g${g}", starters, groups[g].picks, false) } }
+        if !e.mine.is_empty() {
+            pd_heading(mut v, "mh", "My pedals")
+            let all: Vec<u64> = []
+            let mine: Vec<PdEntry> = []
+            for i in 0..e.mine.len() {
+                all.push(i)
+                mine.push(PdEntry { name: e.mine[i].name.clone(), more: shorten(e.made_of.get_cloned(i) ?? "", 52) })
+            }
+            pd_cards(mut v, "mine", mine, all, true)
+        }
+        for g in 0..groups.len() {
+            if groups[g].title.is_empty() { continue }
+            pd_heading(mut v, "h${g}", groups[g].title)
+            pd_cards(mut v, "g${g}", starters, groups[g].picks, false)
+        }
+    }
+}
+
+priv fn pd_cards(mut v: ui.View<Msg>, key: str, list: Vec<PdEntry>, picks: Vec<u64>, mine: bool) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        for r in 0..((picks.len() + 1) / 2) {
+            v.row_ix(r, ui.Box { gap: 8.0 }) { mut v =>
+                for c in 0..2 {
+                    let n = r * 2 + c
+                    // One alone in its group takes the whole row.
+                    if n >= picks.len() {
+                        if n > 1 { v.row("none", ui.Box { w: .Fill }) { mut v => v.space() } }
+                        continue
+                    }
+                    let i = picks[n]
+                    let st = v.style(ui.Style { bg: .Some(c_raised()), border_w: 1.0, border: .Some(c_line()), hover_border: .Some(c_blood()), pressed_bg: .Some(c_line()), radius: 9.0, corners: .Rounded, pad: ui.Insets.xy(12.0, 0.0) })
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, gap: 12.0, align: .Center, style: st }) { mut v =>
+                        v.on_click(Msg.PdStart { ix: i, mine })
+                        v.col("n", ui.Box { gap: 3.0 }) { mut v =>
+                            txt(mut v, "t", list[i].name.clone(), 13.0, ui.FACE_SEMIBOLD, c_text())
+                            txt(mut v, "s", list[i].more.clone(), 11.0, ui.FACE_REGULAR, c_muted())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the window's messages do
+
+pub fn pd_say(mut e: PedalEditor, text: str, bad: bool) {
+    e.note = text.clone()
+    e.note_bad = bad
+}
+
+/// The block on the board: its place in the chain, found by its id since blocks can move.
+pub fn pd_block(s: App) -> Option<u64> {
+    for i in 0..s.chain.len() { if s.chain[i].uid == s.pd.uid && s.chain[i].kind == "pedal" { return .Some(i) } }
+    .None
+}
+
+/// Has the engine try the drawing out.
+pub fn pd_examine(mut s: App) needs { Namb } {
+    s.pd.report = pd_report(pedal_report_text(pd_text(s.pd.d)))
+    s.pd.stale = false
+    // About what that took: what is hard to play is slow to try, and echoes and tails are waited for.
+    s.pd.look_ms = (s.pd.report.load * 2.5).to_i64() + 20 * (s.pd.report.echoes.len() + s.pd.report.tails.len()).to_i64()
+}
+
+/// Plays the drawing as it is now.
+priv fn pd_push(mut s: App) -> bool needs { Namb } {
+    let .Some(ix) = pd_block(s) else {
+        // A preset loaded over MIDI takes the block away.
+        s.pd.open = false
+        complain(mut s, "The pedal you were building is no longer in the chain.")
+        return false
+    }
+    if Namb.pedal_set(ix.to_i32(), std.bytes.of_str(pd_text(s.pd.d))) != 0i32 {
+        pd_say(mut s.pd, engine_error(), true)
+        return false
+    }
+    s.chain[ix] = read_block(ix)
+    s.sel = .Some(ix)
+    true
+}
+
+/// After any change to the circuit: play it, and look at what it does.
+pub fn pd_changed(mut s: App) needs { Namb } {
+    s.pd.note = ""
+    if pd_push(mut s) { pd_examine(mut s) }
+}
+
+/// A knob turned on the block itself, noted on its part so the drawing keeps it.
+pub fn pd_note_knob(mut e: PedalEditor, place: i64, value: f32) {
+    if pd_at_place(e.d, place) is .Some(i) { e.d.parts[i].pos = value; e.stale = true }
+}
+
+pub fn pd_set_trim(mut s: App, value: f32) needs { Namb } {
+    if pd_part_ix(s.pd.d, s.pd.part) is .Some(i) {
+        s.pd.d.parts[i].pos = value
+        let _ = pd_push(mut s)
+    }
+}
+
+/// A click on the value takes hold of it all selected, so what is typed replaces it.
+pub fn pd_on_field(mut e: PedalEditor, edit: FieldEdit) {
+    let .Some(i) = pd_part_ix(e.d, e.part) else { return }
+    let change = edit.change
+    if !e.typing {
+        let f = ui.TextField { value: "${pd_value_text(e.d.parts[i].kind, e.d.parts[i].value)}" }
+        f.select_all()
+        let typed = match change.operation { .Select => false, _ => true }
+        if typed && !change.text.is_empty() { let _ = f.commit(change.text, change.time_ns) }
+        e.typing = true
+        e.field = f
+        e.draft = e.field.value.clone()
+        return
+    }
+    let _ = e.field.apply_change(change)
+    e.draft = e.field.value.clone()
+}
+
+/// Applies a typed value, if one is waiting.
+pub fn pd_commit_value(mut s: App) needs { Namb } {
+    if !s.pd.typing { return }
+    s.pd.typing = false
+    let .Some(i) = pd_part_ix(s.pd.d, s.pd.part) else { return }
+    let p = s.pd.d.parts[i].clone()
+    let .Some(x) = pd_value_read(p.kind, s.pd.draft) else {
+        pd_say(mut s.pd, "“${shorten(s.pd.draft, 20)}” isn't a value. Try ${if p.kind == PK_C { "100n or 2.2u" } else if p.kind == PK_L { "500m" } else { "470, 4.7k or 1M" }}.", true)
+        return
+    }
+    pd_set_value(mut s, i, x)
+}
+
+priv fn pd_set_value(mut s: App, i: u64, x: f64) needs { Namb } {
+    if s.pd.d.parts[i].value == x { return }
+    let next = s.pd.d.clone()
+    next.parts[i].value = x
+    pd_change(mut s.pd, next)
+    pd_changed(mut s)
+}
+
+pub fn pd_on_step(mut s: App, up: bool) needs { Namb } {
+    pd_commit_value(mut s)
+    let .Some(i) = pd_part_ix(s.pd.d, s.pd.part) else { return }
+    let p = s.pd.d.parts[i].clone()
+    pd_set_value(mut s, i, pd_value_step(p.kind, p.value, up))
+}
+
+pub fn pd_on_model(mut s: App, ix: u64) needs { Namb } {
+    let .Some(i) = pd_part_ix(s.pd.d, s.pd.part) else { return }
+    let list = pd_models(s.pd.d.parts[i].kind)
+    if ix >= list.len() || s.pd.d.parts[i].model == list[ix] { return }
+    let next = s.pd.d.clone()
+    next.parts[i].model = list[ix].clone()
+    pd_change(mut s.pd, next)
+    pd_changed(mut s)
+}
+
+pub fn pd_on_taper(mut s: App, ix: u64) needs { Namb } {
+    let .Some(i) = pd_part_ix(s.pd.d, s.pd.part) else { return }
+    if s.pd.d.parts[i].taper == ix { return }
+    let next = s.pd.d.clone()
+    next.parts[i].taper = ix
+    pd_change(mut s.pd, next)
+    pd_changed(mut s)
+}
+
+/// Puts the picked knob or switch on the pedal's face, or takes it inside.
+pub fn pd_on_shown(mut s: App) needs { Namb } {
+    let .Some(i) = pd_part_ix(s.pd.d, s.pd.part) else { return }
+    let next = s.pd.d.clone()
+    if next.parts[i].knob >= 0 {
+        next.parts[i].knob = -1
+    } else {
+        let free = pd_free_place(next)
+        if free < 0 {
+            pd_say(mut s.pd, "The face is full: it holds ${PD_FACE} controls.", true)
+            return
+        }
+        next.parts[i].knob = free
+        if next.parts[i].label.is_empty() { next.parts[i].label = "Knob ${free + 1}" }
+    }
+    pd_change(mut s.pd, next)
+    pd_changed(mut s)
+}
+
+pub fn pd_on_reorder(mut s: App, right: bool) needs { Namb } {
+    let next = pd_reorder(s.pd.d, s.pd.part, right)
+    if next == s.pd.d { return }
+    pd_change(mut s.pd, next)
+    pd_changed(mut s)
+}
+
+/// Flips the switch at place `n` of the face; past the face, the picked one inside.
+pub fn pd_on_switch(mut s: App, n: u64) needs { Namb } {
+    if n < PD_FACE {
+        let id = K_PEDAL + n
+        knob_set(mut s, id, if knob_value(s, id) < 5.0 { 10.0 } else { 0.0 })
+        if s.pd.open { pd_examine(mut s) }
+        return
+    }
+    pd_set_trim(mut s, if knob_value(s, K_PD_TRIM) < 5.0 { 10.0 } else { 0.0 })
+    pd_examine(mut s)
+}
+
+pub fn pd_on_pointer(mut s: App, phase: u64, sx: f32, sy: f32, w: f32, h: f32) needs { Namb } {
+    if phase == 0 {
+        commit_knob(mut s)
+        pd_commit_value(mut s)
+    }
+    if pd_pointer(mut s.pd, phase, sx, sy, w, h) == PdDid.Changed { pd_changed(mut s) }
+    else if phase == 2 && s.pd.d.wires.len() >= PD_MAX_WIRES { pd_say(mut s.pd, "That is all the wire there is: ${PD_MAX_WIRES} pieces.", true) }
+}
+
+pub fn pd_on_wheel(mut e: PedalEditor, dx: f32, dy: f32, zoom: bool, sx: f32, sy: f32, w: f32, h: f32) {
+    let v = pd_view(e, w, h)
+    e.fit = false
+    e.view = if zoom { pd_zoomed(v, std.f32.exp(std.num.clamp<f32>(0.0 - dy, -40.0, 40.0) * 0.008), sx, sy) }
+        else { PdView { cell: v.cell, ox: v.ox + dx / v.cell, oy: v.oy + dy / v.cell } }
+}
+
+pub fn pd_on_zoom(mut e: PedalEditor, by: i64, w: f32, h: f32) {
+    if by == 0 {
+        e.fit = true
+        e.frame = e.d.clone()
+        return
+    }
+    let v = pd_view(e, w, h)
+    e.fit = false
+    e.view = pd_zoomed(v, if by > 0 { 1.25 } else { 0.8 }, w / 2.0, h / 2.0)
+}
+
+pub fn pd_take_tool(mut s: App, kind: u64) needs { Namb } {
+    pd_commit_value(mut s)
+    let same = s.pd.tool == kind
+    pd_let_go(mut s.pd)
+    pd_unpick(mut s.pd)
+    if same { return }
+    if s.pd.d.parts.len() >= PD_MAX_PARTS {
+        pd_say(mut s.pd, "The board is full: it holds ${PD_MAX_PARTS} parts.", true)
+        return
+    }
+    s.pd.tool = kind
+    s.pd.tool_rot = 0
+    s.pd.over = false
+    s.pd.note = ""
+}
+
+pub fn pd_on_do(mut s: App, what: u64) needs { Namb } {
+    pd_commit_value(mut s)
+    if pd_do(mut s.pd, what) == PdDid.Changed { pd_changed(mut s) }
+}
+
+pub fn pd_on_undo(mut s: App, forward: bool) needs { Namb } {
+    s.pd.typing = false
+    if pd_step_back(mut s.pd, forward) { pd_changed(mut s) }
+}
+
+/// Steps out of whatever is going on: a list, a part in the hand, a wire, a value, a pick.
+pub fn pd_escape(mut s: App) {
+    if s.pd.chooser { s.pd.chooser = false }
+    else if s.pd.grab.is_some() { s.pd.grab = .None; s.pd.press = .None }
+    else if s.pd.tool != PD_NO_TOOL || s.pd.wiring || s.pd.doing != PD_IDLE { pd_let_go(mut s.pd) }
+    else if s.pd.typing { s.pd.typing = false }
+    else {
+        s.pd.piece = 0
+        pd_unpick(mut s.pd)
+    }
+}
+
+priv fn pd_read_lists(mut s: App) needs { Namb } {
+    s.pd.starters = pd_entries(pedal_starters_text())
+    s.pd.mine = pd_entries(pedal_files_text())
+    s.pd.made_of = []
+    for m in s.pd.mine { s.pd.made_of.push(pd_made_of(pedal_file_text(m.more))) }
+}
+
+/// What a saved pedal is made of, to tell it from the others: its pieces, or how large a circuit.
+pub fn pd_made_of(text: str) -> str {
+    if text.is_empty() { return "Can't be read" }
+    let d = pd_parse(text)
+    if !pd_is_easy(d) { return "Circuit, ${d.parts.len()} ${if d.parts.len() == 1 { "part" } else { "parts" }}" }
+    if d.pieces.is_empty() { return "Empty" }
+    let out = ""
+    for p in d.pieces {
+        if !out.is_empty() { out.push(", ") }
+        out.push(pc_title(p.kind))
+    }
+    out
+}
+
+/// The list's headings in their order, each with the entries under it by their place in `list`.
+pub fn pd_grouped(list: Vec<PdEntry>) -> Vec<PdGroup> {
+    let out: Vec<PdGroup> = []
+    for i in 0..list.len() {
+        let at: Option<u64> = .None
+        for g in 0..out.len() { if out[g].title == list[i].group { at = .Some(g) } }
+        if at is .Some(g) { out[g].picks.push(i) } else { out.push(PdGroup { title: list[i].group.clone(), picks: [i] }) }
+    }
+    out
+}
+
+/// From the picker: a list of pedals to start from, for the slot picked there.
+pub fn pd_new(mut s: App) needs { Namb } {
+    if s.chain.len() >= MAX_BLOCKS {
+        complain(mut s, "The chain is full: remove a block first.")
+        return
+    }
+    commit_knob(mut s)
+    s.picker = false
+    s.menu = .None
+    s.pd = PedalEditor { chooser: true }
+    pd_read_lists(mut s)
+}
+
+pub fn pd_choose(mut s: App) needs { Namb } {
+    pd_commit_value(mut s)
+    pd_let_go(mut s.pd)
+    pd_read_lists(mut s)
+    s.pd.note = ""
+    s.pd.easy_list = s.pd.simple
+    s.pd.chooser = true
+}
+
+/// An empty slot for a new pedal, so no other block has to move: the one picked, else the next
+/// one after the picked block, else the first after the chain, else any.
+pub fn pd_slot(s: App) -> Option<Slot> {
+    if s.slot is .Some(sl) { return .Some(Slot { row: sl.row, col: sl.col }) }
+    let row: u64 = 0
+    let col: u64 = 0
+    if s.sel is .Some(i) && i < s.chain.len() {
+        row = s.chain[i].row
+        col = s.chain[i].col + 1
+    } else {
+        for b in s.chain { if b.row == 0 && b.col >= col { col = b.col + 1 } }
+    }
+    for c in col..COLS { if block_at(s.chain, row, c) is .None { return .Some(Slot { row, col: c }) } }
+    for r in 0..ROWS { for c in 0..COLS { if block_at(s.chain, r, c) is .None { return .Some(Slot { row: r, col: c }) } } }
+    .None
+}
+
+/// Starts from entry `ix` of a list: a new block, or in place of the drawing on the board.
+pub fn pd_start(mut s: App, ix: u64, mine: bool) needs { Namb } {
+    let easy = !mine && s.pd.easy_list
+    let list = if mine { s.pd.mine.clone() } else if easy { pd_recipes() } else { s.pd.starters.clone() }
+    if ix >= list.len() { return }
+    let text = if mine { pedal_file_text(list[ix].more) } else if easy { pd_text(pd_recipe(ix)) } else { pedal_starter_text(ix) }
+    if text.is_empty() {
+        s.pd.chooser = s.pd.open
+        complain(mut s, engine_error())
+        return
+    }
+    if s.pd.open {
+        s.pd.chooser = false
+        pd_unpick(mut s.pd)
+        pd_swap(mut s.pd, pd_parse(text))
+        s.pd.saved_as = if mine { s.pd.d.name.clone() } else { "" }
+        pd_changed(mut s)
+        return
+    }
+    let .Some(at) = pd_slot(s) else {
+        s.pd.chooser = false
+        complain(mut s, "The chain is full: remove a block first.")
+        return
+    }
+    let got = Namb.pedal_insert(at.row.to_i32(), at.col.to_i32(), std.bytes.of_str(text))
+    if got < 0i32 {
+        s.pd.chooser = false
+        complain(mut s, engine_error())
+        return
+    }
+    // It is no step in the history until Done, but a plugin plays it from now on.
+    Namb.link_sync()
+    refresh_chain(mut s)
+    pd_open(mut s, got.to_u64(), text)
+    s.pd.made = true
+    if mine { s.pd.saved_as = s.pd.d.name.clone() }
+}
+
+/// Puts block `ix` on the board.
+priv fn pd_open(mut s: App, ix: u64, text: str) needs { Namb } {
+    s.picker = false
+    s.menu = .None
+    s.dd = .None
+    s.drums.open = false
+    s.tuner.open = false
+    s.midi.open = false
+    s.eq_open = false
+    s.sel = .Some(ix)
+    s.slot = .None
+    s.io = 0
+    let d = pd_parse(text)
+    s.pd = PedalEditor { open: true, uid: s.chain[ix].uid, was: text.clone(), simple: pd_is_easy(d), frame: d.clone(), d }
+    pd_touch(mut s.pd)
+    pd_examine(mut s)
+}
+
+pub fn pd_edit(mut s: App, ix: u64) needs { Namb } {
+    if ix >= s.chain.len() || s.chain[ix].kind != "pedal" { return }
+    commit_knob(mut s)
+    pd_open(mut s, ix, pedal_block_text(ix))
+}
+
+/// Plays a sample in place of the input, or stops it when it is the one playing.
+pub fn pd_on_riff(mut s: App, ix: u64) needs { Namb } {
+    if s.pd.riff is .Some(k) && k == ix {
+        pd_riff_stop(mut s)
+        return
+    }
+    if Namb.riff(ix.to_i32()) != 0i32 {
+        pd_riff_stop(mut s)
+        pd_say(mut s.pd, engine_error(), true)
+        return
+    }
+    s.pd.riff = .Some(ix)
+    if s.running || s.linked { return }
+    open_audio(mut s)
+    if s.running {
+        s.pd.riff_audio = true
+    } else {
+        pd_riff_stop(mut s)
+        pd_say(mut s.pd, engine_error(), true)
+    }
+}
+
+/// Back to the player's own input. Audio that was only started for a sample stops with it, so
+/// that a microphone never comes on through the speakers unasked.
+pub fn pd_riff_stop(mut s: App) needs { Namb } {
+    if s.pd.riff.is_none() { return }
+    if s.pd.riff_audio && s.running { stop_audio(mut s) }
+    s.pd.riff = .None
+    s.pd.riff_audio = false
+    let _ = Namb.riff(-1i32)
+}
+
+pub fn pd_done(mut s: App) needs { Namb } {
+    commit_knob(mut s)
+    // A value that can't be read keeps the window open, saying so; an older warning doesn't.
+    s.pd.note = ""
+    pd_commit_value(mut s)
+    if !s.pd.note.is_empty() { return }
+    pd_let_go(mut s.pd)
+    if !pd_push(mut s) { return }
+    let name = pd_parse(pd_text(s.pd.d)).name
+    let bad = !s.pd.report.playable
+    pd_riff_stop(mut s)
+    Namb.pedal_watch(-1i32)
+    s.pd = PedalEditor {}
+    refresh_chain(mut s)
+    if bad { complain(mut s, "${name} isn't finished, so it lets the guitar straight through.") } else { say(mut s, "${name} is in the chain.") }
+}
+
+/// Leaves the chain as it was before the window opened.
+pub fn pd_cancel(mut s: App) needs { Namb } {
+    s.kedit = KnobEdit {}
+    if pd_block(s) is .Some(ix) {
+        if s.pd.made {
+            Namb.chain_remove(ix.to_i32())
+            Namb.link_sync()
+            s.sel = .None
+        } else {
+            Namb.pedal_set(ix.to_i32(), std.bytes.of_str(s.pd.was))
+        }
+    }
+    let made = s.pd.made
+    pd_riff_stop(mut s)
+    Namb.pedal_watch(-1i32)
+    s.pd = PedalEditor {}
+    refresh_chain(mut s)
+    say(mut s, if made { "The pedal wasn't added." } else { "The pedal is as it was." })
+}
+
+/// Saves the drawing among the player's own pedals, asking before it takes another's name.
+pub fn pd_save(mut s: App) needs { Namb } {
+    pd_commit_value(mut s)
+    let text = pd_text(s.pd.d)
+    let name = pd_parse(text).name
+    if name != s.pd.saved_as && name != s.pd.ask {
+        for f in pd_entries(pedal_files_text()) {
+            if f.name.lower() == pd_file_stem(name).lower() {
+                s.pd.ask = name.clone()
+                pd_say(mut s.pd, "You already have a pedal called ${f.name}. Save again to replace it, or change the name.", true)
+                return
+            }
+        }
+    }
+    if Namb.pedal_save(std.bytes.of_str(text)) != 0i32 {
+        pd_say(mut s.pd, engine_error(), true)
+        return
+    }
+    s.pd.ask = ""
+    s.pd.saved_as = name.clone()
+    pd_say(mut s.pd, "Saved ${name}. It is under Open… from now on.", false)
+}
+
+/// What the file of a pedal called `name` is called, before its ending: as the engine's `pedal_file`.
+pub fn pd_file_stem(name: str) -> str {
+    let out = name.clone()
+    for c in ["/", ":", "\\", "*", "?", "\"", "<", ">", "|"] { out = out.replace(c, "-") }
+    out
+}
+
+/// What a file of the drawing is called when it is passed on.
+pub fn pd_file_name(d: PdDesign) -> str { "${pd_file_stem(pd_parse(pd_text(d)).name)}.nbpedal" }
+
+/// Puts the drawing, knobs where they are, in a file to pass on.
+pub fn pd_export_to(mut s: App, path: str) needs { Namb } {
+    commit_knob(mut s)
+    pd_commit_value(mut s)
+    if Namb.pedal_export(std.bytes.of_str(pd_text(s.pd.d)), std.bytes.of_str(path)) != 0i32 {
+        pd_say(mut s.pd, engine_error(), true)
+        return
+    }
+    pd_say(mut s.pd, "Exported ${pd_parse(pd_text(s.pd.d)).name}. Anyone with NAM Blood can import it.", false)
+}
+
+/// Adds pedal files to the player's own. A single one goes straight on the board.
+pub fn pd_import_files(mut s: App, paths: Vec<str>) needs { Namb } {
+    if paths.is_empty() { return }
+    let last = ""
+    let got: u64 = 0
+    let wrong = ""
+    for p in paths {
+        let to = read_text { mut b => Namb.pedal_import(std.bytes.of_str(p), mut b) }
+        if to.is_empty() { wrong = engine_error() } else { got += 1; last = to }
+    }
+    pd_read_lists(mut s)
+    if paths.len() == 1 && got == 1 {
+        for i in 0..s.pd.mine.len() {
+            if s.pd.mine[i].more == last {
+                pd_start(mut s, i, true)
+                if s.pd.open { pd_say(mut s.pd, "Imported ${s.pd.d.name}. It is in My pedals now.", false) }
+                return
+            }
+        }
+    }
+    if got == 0 && !wrong.is_empty() { pd_say(mut s.pd, wrong, true) }
+    else if !wrong.is_empty() { pd_say(mut s.pd, "Added ${got} of ${paths.len()}. ${wrong}", true) }
+    else { pd_say(mut s.pd, "Added ${got} pedals to My pedals.", false) }
+}

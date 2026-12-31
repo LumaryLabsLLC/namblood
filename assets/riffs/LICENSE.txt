@@ -1,0 +1,12 @@
+The riffs in this folder are put together from single notes of two sample libraries by
+Karoryfer Samples, both released under CC0 1.0 (public domain dedication):
+
+  Black And Green Guitars (the Hofner Club), recorded by Brian Wood
+  https://github.com/sfzinstruments/karoryfer.black-and-green-guitars
+
+  Black And Blue Basses
+  https://github.com/sfzinstruments/karoryfer.black-and-blue-basses
+
+https://creativecommons.org/publicdomain/zero/1.0/
+
+tools/build_riffs.py makes them.
