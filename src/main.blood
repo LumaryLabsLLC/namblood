@@ -683,7 +683,7 @@ priv const ROW_PAD: f32 = 12.0
 priv const TRAFFIC_LIGHTS_W: f32 = 86.0
 pub const T3K_HOME: str = "https://www.tone3000.com"
 pub const T3K_API_DOCS: str = "https://www.tone3000.com/api"
-pub const APP_VERSION: str = "0.1.2"
+pub const APP_VERSION: str = "0.2.0"
 pub const LUMARY_URL: str = "https://lumarylabs.com"
 pub const SOURCE_URL: str = "https://github.com/LumaryLabsLLC/namblood"
 

@@ -156,7 +156,7 @@ const clap_plugin_descriptor_t kDescriptor = {
     "https://github.com/LumaryLabsLLC/namblood",
     "",
     "",
-    "0.1.2",
+    "0.2.0",
     "Neural Amp Modeler captures in a Quad Cortex-style grid",
     kFeatures,
 };
@@ -169,7 +169,7 @@ const clap_plugin_descriptor_t kSynthDescriptor = {
     "https://github.com/LumaryLabsLLC/namblood",
     "",
     "",
-    "0.1.2",
+    "0.2.0",
     "NAM Blood's synth: three parts, loops and effects, played from MIDI",
     kSynthFeatures,
 };

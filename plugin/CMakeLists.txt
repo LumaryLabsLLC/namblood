@@ -5,7 +5,7 @@
 cmake_minimum_required(VERSION 3.21)
 set(CMAKE_OSX_DEPLOYMENT_TARGET 15.0 CACHE STRING "")
 set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "")
-project(nam-blood-plugin VERSION 0.1.2 LANGUAGES C CXX)
+project(nam-blood-plugin VERSION 0.2.0 LANGUAGES C CXX)
 if(APPLE)
   enable_language(OBJC)
   enable_language(OBJCXX)
