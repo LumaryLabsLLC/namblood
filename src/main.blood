@@ -310,6 +310,8 @@ pub struct App {
     pub midi: Midi = Midi {}
     /// The pedal designer (pedal.blood).
     pub pd: PedalEditor = PedalEditor {}
+    /// Whose samples the pedal designer shows; kept from one pedal to the next.
+    pub riff_with: u64 = 0
     /// Changed since the preset was loaded or saved; and whether undo / redo have a step.
     pub dirty: bool = false
     pub can_undo: bool = false
@@ -545,6 +547,8 @@ pub enum Msg {
     PdEasy { on: bool }
     /// A sample of guitar or bass to hear the pedal with: starts it, or stops the one playing.
     PdRiff { ix: u64 }
+    /// Shows the samples of another instrument (`PD_WITH`).
+    PdWith { ix: u64 }
     PdListEasy { on: bool }
     PcAdd { kind: u64 }
     PcPick { id: u64 }
@@ -3590,6 +3594,7 @@ priv fn records_step(m: Msg) -> bool {
         Msg.PdValueField { change } => false
         Msg.PdEasy { on } => false
         Msg.PdRiff { ix } => false
+        Msg.PdWith { ix } => false
         Msg.PdListEasy { on } => false
         Msg.PcAdd { kind } => false
         Msg.PcPick { id } => false
@@ -4017,6 +4022,7 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
         }
         Msg.PdValueField { change } => pd_on_field(mut s.pd, change)
         Msg.PdEasy { on } => pd_on_easy(mut s, on)
+        Msg.PdWith { ix } => pd_on_with(mut s, ix)
         Msg.PdRiff { ix } => {
             pd_on_riff(mut s, ix)
             if s.running { ensure_tick(mut s, mut cmds) }

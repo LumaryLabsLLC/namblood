@@ -227,10 +227,12 @@ uint64_t namb_presets(uint8_t* buf, size_t cap);
 int32_t namb_load_di(const uint8_t* path, size_t len);
 int32_t namb_has_di(void);
 
-// The pedal designer's riffs (assets/riffs): short loops of dry guitar and bass that play in
+// The pedal designer's riffs (assets/riffs): short loops of dry guitar, bass and piano that play in
 // place of the input, whatever the source is set to. Not part of the rig: never saved, never
 // rendered. 0 to NAMB_RIFFS - 1 starts one from its beginning, -1 goes back to the input.
-enum { NAMB_RIFFS = 6 }; // picking, strumming, rock, lead (guitar), groove, driving (bass)
+// Picking, strumming, rock, lead (guitar), groove, driving (bass), ballad, boogie (an upright
+// piano), electric, electric lead (an electric one).
+enum { NAMB_RIFFS = 10 };
 int32_t namb_riff(int32_t index); // 0, or -1 when it cannot be played
 int32_t namb_riff_playing(void);  // which one, -1 for none
 

@@ -1,5 +1,6 @@
-The riffs in this folder are put together from single notes of two sample libraries by
-Karoryfer Samples, both released under CC0 1.0 (public domain dedication):
+The riffs in this folder are put together from single notes of four sample libraries.
+
+Guitar and bass, by Karoryfer Samples, both released under CC0 1.0 (public domain dedication):
 
   Black And Green Guitars (the Hofner Club), recorded by Brian Wood
   https://github.com/sfzinstruments/karoryfer.black-and-green-guitars
@@ -7,6 +8,21 @@ Karoryfer Samples, both released under CC0 1.0 (public domain dedication):
   Black And Blue Basses
   https://github.com/sfzinstruments/karoryfer.black-and-blue-basses
 
+Upright piano (ballad, boogie), by Gonzalo and Roberto for the FreePats project, released under
+CC0 1.0:
+
+  Upright piano KW
+  https://github.com/freepats/upright-piano-KW
+
+Electric piano (electric, electriclead), by Greg Sullivan, licensed under CC BY 3.0:
+
+  Wurlitzer EP200 Electric Piano, from Greg Sullivan's E-Pianos (http://www.sullivang.net/)
+  https://github.com/sfzinstruments/GregSullivan.E-Pianos
+
+  Changed here: single notes were retuned, evened out in loudness, shortened and mixed into two
+  short pieces.
+
 https://creativecommons.org/publicdomain/zero/1.0/
+https://creativecommons.org/licenses/by/3.0/
 
 tools/build_riffs.py makes them.

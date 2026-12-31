@@ -152,7 +152,7 @@ pub fn main() -> u8 {
                 if mode.ends_with("circuit") || mode.ends_with("dist") { namblood.pd_on_easy(mut s, false) }
             }
             if args.get_cloned(3) is .Some(k) {
-                if k == "quiet" { s.running = false } else { s.pd.riff = .Some(std.num.parse_u64(k) ?? 0) }
+                if k == "quiet" { s.running = false } else { s.pd.riff = .Some(std.num.parse_u64(k) ?? 0); for i in 0..3 { let (from, to) = namblood.pd_riffs_of(i); if s.pd.riff is .Some(n) && n >= from && n < to { s.riff_with = i } } }
                 // `easyNfull small panel`: the full row done, its knobs in the main window.
                 if k == "panel" {
                     s.pd.note = ""

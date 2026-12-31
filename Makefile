@@ -65,8 +65,8 @@ BLOOD_SRC := $(wildcard src/*.blood) package.blood
 drumkit:
 	python3 -I tools/build_drumkit.py third_party/bigrusty assets/drums
 
-# The pedal designer's riffs (assets/riffs) from Karoryfer's guitar and bass notes (CC0): fetches
-# about 45 MB of them the first time; needs ffmpeg.
+# The pedal designer's riffs (assets/riffs) from single notes of a guitar, a bass and two pianos
+# (whose, and their licenses: assets/riffs/LICENSE.txt): fetches about 65 MB of them the first time; needs ffmpeg.
 riffs:
 	python3 -I tools/build_riffs.py third_party/riffs assets/riffs
 

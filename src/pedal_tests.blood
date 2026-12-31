@@ -903,9 +903,29 @@ test "samples play in place of the guitar and stop with the window" {
             assert s.pd.note.is_empty()
         }
         // The same one again stops it, and the audio that was running goes on.
-        pd_on_riff(mut s, 5)
+        pd_on_riff(mut s, pd_riffs().len() - 1)
         assert s.pd.riff.is_none() && Namb.riff_playing() == -1i32
         assert s.running
+
+        // Every sample belongs to one instrument. Another one's take over from the one that plays,
+        // and start nothing by themselves.
+        let next: u64 = 0
+        for ix in 0..pd_with().len() {
+            let (from, to) = pd_riffs_of(ix)
+            assert from == next && to > from
+            next = to
+        }
+        assert next == pd_riffs().len()
+        pd_on_with(mut s, 2)
+        assert s.riff_with == 2 && Namb.riff_playing() == -1i32
+        pd_on_riff(mut s, 7)
+        pd_on_with(mut s, 2)
+        assert Namb.riff_playing() == 7i32
+        pd_on_with(mut s, 1)
+        assert s.pd.riff is .Some(k) && k == 4 && Namb.riff_playing() == 4i32
+        pd_on_with(mut s, 9)
+        assert s.riff_with == 1
+        pd_on_with(mut s, 0)
 
         // It plays on through Circuit, undo and another pedal, and ends with Done or Cancel.
         pd_on_riff(mut s, 2)

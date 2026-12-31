@@ -166,14 +166,14 @@ int main()
     check(steady && namb_riff_playing() == -1, "stopped, the input is back");
     namb_riff(2);
     check(text([](uint8_t* b, size_t n) { return namb_state(b, n); }) == state && namb_get_param(NAMB_P_SOURCE) == 0.0, "the rig knows nothing of it");
-    // Eleven seconds: every sample comes round, without a jump at the seam.
+    // Every sample comes round, without a jump at the seam.
     double jump = 0;
     for (int i = 0; i < NAMB_RIFFS; ++i)
     {
       namb_riff(i);
-      const auto x = play(4125);
-      const size_t frames[] = {480000, 443077, 377705, 500870, 480000, 365714};
-      for (size_t k = frames[i] - 2; k < frames[i] + 3 && k < x.size(); ++k)
+      const size_t frames[NAMB_RIFFS] = {480000, 443077, 377705, 500870, 480000, 365714, 640000, 333913, 490213, 523636};
+      const auto x = play(int(frames[i] / 128) + 40);
+      for (size_t k = frames[i] - 2; k < frames[i] + 3; ++k)
         jump = std::max(jump, double(std::abs(x[k] - x[k - 1])));
     }
     check(jump < 0.006, "and it comes round without a click");

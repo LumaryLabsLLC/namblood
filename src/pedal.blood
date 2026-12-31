@@ -2350,16 +2350,18 @@ priv fn pd_foot(s: App, mut v: ui.View<Msg>) {
     let e = s.pd
     v.row("foot", ui.Box { align: .Center, gap: 10.0, h: .Fixed { pt: PD_FOOT }, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
         txt(mut v, "with", "Hear it with", 12.0, ui.FACE_REGULAR, c_muted())
+        ui.kit.segments(mut v, "whose", pd_with(), s.riff_with, 186.0, .Dark) { ix => Msg.PdWith { ix } }
         v.row("riffs", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
             let names = pd_riffs()
-            for i in 0..names.len() { pd_riff_button(mut v, i, names[i], e.riff is .Some(k) && k == i) }
+            let (from, to) = pd_riffs_of(s.riff_with)
+            for i in from..to { pd_riff_button(mut v, i, names[i], e.riff is .Some(k) && k == i) }
         }
         let quiet = !s.running && !s.linked
         if !e.note.is_empty() {
             let words = v.style(text_style(12.0, ui.FACE_REGULAR, if e.note_bad { c_warn() } else { c_muted() }))
             v.text_box("note", e.note.clone(), .Fill, .Hug, words)
         } else {
-            let text = if e.riff.is_some() { "" } else if quiet { "or your own guitar:" } else { "or just play your own." }
+            let text = if e.riff.is_some() { "" } else if quiet { "or play your own:" } else { "or just play your own." }
             if !text.is_empty() { txt(mut v, "own", text, 12.0, ui.FACE_REGULAR, c_muted()) }
             if quiet { button(mut v, "play", "Start audio", .Secondary, Msg.ToggleAudio) }
             v.space()
@@ -2370,7 +2372,13 @@ priv fn pd_foot(s: App, mut v: ui.View<Msg>) {
 }
 
 /// The samples, in the engine's order (`namb_riff`).
-pub fn pd_riffs() -> Vec<str> { ["Picked", "Strummed", "Rock", "Lead", "Bass groove", "Bass drive"] }
+pub fn pd_riffs() -> Vec<str> { ["Picked", "Strummed", "Rock", "Lead", "Groove", "Drive", "Ballad", "Boogie", "Electric", "Electric lead"] }
+
+/// The instruments they are played on.
+pub fn pd_with() -> Vec<str> { ["Guitar", "Bass", "Piano"] }
+
+/// Which of the samples are instrument `with`'s: from the first to before the second.
+pub fn pd_riffs_of(with: u64) -> (u64, u64) { if with == 0 { (0, 4) } else if with == 1 { (4, 6) } else { (6, pd_riffs().len()) } }
 
 /// One sample: tap it to hear it, again to stop it.
 priv fn pd_riff_button(mut v: ui.View<Msg>, ix: u64, name: str, on: bool) {
@@ -2854,6 +2862,14 @@ pub fn pd_edit(mut s: App, ix: u64) needs { Namb } {
     if ix >= s.chain.len() || s.chain[ix].kind != "pedal" { return }
     commit_knob(mut s)
     pd_open(mut s, ix, pedal_block_text(ix))
+}
+
+/// Shows an instrument's samples. While one plays, the first of these takes over.
+pub fn pd_on_with(mut s: App, ix: u64) needs { Namb } {
+    if ix >= pd_with().len() || ix == s.riff_with { return }
+    s.riff_with = ix
+    let (from, _) = pd_riffs_of(ix)
+    if s.pd.riff.is_some() { pd_on_riff(mut s, from) }
 }
 
 /// Plays a sample in place of the input, or stops it when it is the one playing.

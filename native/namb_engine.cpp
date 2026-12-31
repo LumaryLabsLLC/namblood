@@ -3482,7 +3482,8 @@ int32_t namb_has_di(void) { return g && g->di.active ? 1 : 0; }
 
 int32_t namb_riff(int32_t index)
 {
-  static const char* const files[NAMB_RIFFS] = {"picking", "strumming", "rock", "lead", "groove", "driving"};
+  static const char* const files[NAMB_RIFFS] = {"picking", "strumming", "rock", "lead", "groove", "driving",
+                                                 "ballad", "boogie", "electric", "electriclead"};
   if (namb_init() != 0 && g == nullptr)
     return -1;
   if (index < 0 || index >= NAMB_RIFFS)
