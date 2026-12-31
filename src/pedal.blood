@@ -2240,11 +2240,11 @@ priv fn pd_part_side(s: App, mut v: ui.View<Msg>, p: PdPart) {
             v.row("r", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 pd_step_button(mut v, "less", "minus", "Smaller", Msg.PdValueStep { up: false })
                 v.row("f", ui.Box { w: .Fill }) { mut v =>
-                    v.on_key(.Enter, ui.Mods {}, Msg.PdValueCommit)
                     let shown = "${pd_value_text(p.kind, p.value)}${pd_unit(p.kind)}"
                     let f = if e.typing { e.field.clone() } else { ui.TextField { value: shown.clone() } }
                     let st = v.style(pd_field_style())
                     v.text_field("pd_value", "Value", f, ui.FieldSpec { h: .Fixed { pt: 34.0 }, style: st }) { move change => Msg.PdValueField { change: FieldEdit { change: move change } } }
+                    v.on_key(.Enter, ui.Mods {}, Msg.PdValueCommit)
                 }
                 pd_step_button(mut v, "more", "plus", "Bigger", Msg.PdValueStep { up: true })
             }

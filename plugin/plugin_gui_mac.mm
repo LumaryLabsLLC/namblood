@@ -64,7 +64,7 @@ NSTextField* label(NSString* text, CGFloat size, NSFontWeight weight, NSColor* c
   icon.imageScaling = NSImageScaleProportionallyUpOrDown;
   [self addSubview:icon];
 
-  NSTextField* title = label(@"NAM Blood", 20, NSFontWeightSemibold, rgb(0xF2F2F5));
+  NSTextField* title = label(namb_plugin_is_synth(plugin) ? @"NAM Blood Synth" : @"NAM Blood", 20, NSFontWeightSemibold, rgb(0xF2F2F5));
   title.frame = NSMakeRect(136, 30, 280, 26);
   [self addSubview:title];
 
@@ -89,10 +89,17 @@ NSTextField* label(NSString* text, CGFloat size, NSFontWeight weight, NSColor* c
   [self addSubview:_open];
 
   __weak NambPluginView* weak = self;
-  _timer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer*) { [weak refresh]; }];
+  _timer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer*) { [weak tick]; }];
   [[NSRunLoop mainRunLoop] addTimer:_timer forMode:NSRunLoopCommonModes];
   [self refresh];
   return self;
+}
+
+- (void)tick
+{
+  if (_plugin)
+    namb_plugin_work(_plugin);
+  [self refresh];
 }
 
 - (void)refresh

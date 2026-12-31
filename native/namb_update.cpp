@@ -105,18 +105,10 @@ Updater& up()
   return u;
 }
 
-std::string u8(const fs::path& p)
-{
-  const auto s = p.u8string();
-  return std::string(reinterpret_cast<const char*>(s.data()), s.size());
-}
-
-fs::path from_u8(const std::string& s) { return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size())); }
-
 // ---------------------------------------------------------------------------
 // Preferences: whether to check by itself, and when it last did.
 
-fs::path prefs_path() { return from_u8(namb_paths::config()) / "updates.json"; }
+fs::path prefs_path() { return namb_paths::to_path(namb_paths::config()) / "updates.json"; }
 
 json read_prefs()
 {
@@ -197,7 +189,7 @@ std::string fetch(const std::string& url, double timeout)
 {
   if (url.rfind("file://", 0) == 0)
   {
-    std::ifstream f(from_u8(url.substr(7)), std::ios::binary);
+    std::ifstream f(namb_paths::to_path(url.substr(7)), std::ios::binary);
     if (!f)
       throw std::runtime_error("Could not read " + url);
     return std::string((std::istreambuf_iterator<char>(f)), {});
@@ -227,7 +219,7 @@ void write_file(const fs::path& p, const std::string& bytes)
   std::ofstream f(p, std::ios::binary | std::ios::trunc);
   f.write(bytes.data(), std::streamsize(bytes.size()));
   if (!f)
-    throw std::runtime_error("Could not save the update in " + u8(p.parent_path()) + ".");
+    throw std::runtime_error("Could not save the update in " + namb_paths::to_utf8(p.parent_path()) + ".");
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +236,7 @@ fs::path install_target()
     return {};
   const fs::path exe = fs::weakly_canonical(fs::path(buf), ec); // .../NAM Blood.app/Contents/MacOS/namblood
   const fs::path app = exe.parent_path().parent_path().parent_path();
-  if (app.extension() != ".app" || u8(app).find("/AppTranslocation/") != std::string::npos)
+  if (app.extension() != ".app" || namb_paths::to_utf8(app).find("/AppTranslocation/") != std::string::npos)
     return {};
   if (access(app.c_str(), W_OK) != 0 || access(app.parent_path().c_str(), W_OK) != 0)
     return {};
@@ -273,6 +265,23 @@ fs::path install_target()
 #endif
 }
 
+// This program's own file, on the systems where a plugin can't ask for the app by name.
+fs::path own_file()
+{
+#if defined(__APPLE__)
+  return {};
+#elif defined(_WIN32)
+  wchar_t exe[MAX_PATH] = {};
+  return GetModuleFileNameW(nullptr, exe, MAX_PATH) == 0 ? fs::path() : fs::path(exe);
+#else
+  if (const char* image = std::getenv("APPIMAGE"); image != nullptr && *image != 0)
+    return fs::path(image);
+  std::error_code ec;
+  const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+  return ec ? fs::path() : exe;
+#endif
+}
+
 // Runs a program and waits for it; its exit code, or -1.
 int run(const std::vector<std::string>& args)
 {
@@ -282,7 +291,7 @@ int run(const std::vector<std::string>& args)
   {
     if (!cmd.empty())
       cmd += L' ';
-    cmd += L'"' + from_u8(a).wstring() + L'"';
+    cmd += L'"' + namb_paths::to_path(a).wstring() + L'"';
   }
   STARTUPINFOW si{};
   si.cb = sizeof(si);
@@ -331,17 +340,17 @@ void unpack(const std::string& pkg, const Release& r, const fs::path& target, fs
   const fs::path dmg = work / "update.dmg";
   write_file(dmg, pkg);
   const fs::path mnt = work / "mnt";
-  if (run({"/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-quiet", "-mountpoint", u8(mnt), u8(dmg)}) != 0)
+  if (run({"/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-quiet", "-mountpoint", namb_paths::to_utf8(mnt), namb_paths::to_utf8(dmg)}) != 0)
     throw std::runtime_error("Could not open the update's disk image.");
   // Beside the app, so putting it in place is a rename on the same disk.
   staged = target.parent_path() / ".NAM Blood.app.update";
   fs::remove_all(staged, ec);
-  const int copied = run({"/usr/bin/ditto", u8(mnt / "NAM Blood.app"), u8(staged)});
-  run({"/usr/bin/hdiutil", "detach", "-quiet", u8(mnt)});
+  const int copied = run({"/usr/bin/ditto", namb_paths::to_utf8(mnt / "NAM Blood.app"), namb_paths::to_utf8(staged)});
+  run({"/usr/bin/hdiutil", "detach", "-quiet", namb_paths::to_utf8(mnt)});
   fs::remove(dmg, ec);
   if (copied != 0)
     throw std::runtime_error("Could not copy the update next to the app.");
-  if (run({"/usr/bin/codesign", "--verify", "--deep", "--strict", std::string("-R") + kRequirement, u8(staged)}) != 0)
+  if (run({"/usr/bin/codesign", "--verify", "--deep", "--strict", std::string("-R") + kRequirement, namb_paths::to_utf8(staged)}) != 0)
   {
     fs::remove_all(staged, ec);
     throw std::runtime_error("The update isn't signed by NAM Blood's publisher, so it was not installed.");
@@ -366,7 +375,7 @@ void unpack(const std::string& pkg, const Release& r, const fs::path& target, fs
   write_file(zip, pkg);
   wchar_t sys[MAX_PATH] = {};
   GetSystemDirectoryW(sys, MAX_PATH);
-  if (run({u8(fs::path(sys) / "tar.exe"), "-xf", u8(zip), "-C", u8(work)}) != 0)
+  if (run({namb_paths::to_utf8(fs::path(sys) / "tar.exe"), "-xf", namb_paths::to_utf8(zip), "-C", namb_paths::to_utf8(work)}) != 0)
     throw std::runtime_error("Could not unpack the update.");
   fs::remove(zip, ec);
   staged = work / ("NAM-Blood-" + r.version + "-Windows-x64");
@@ -391,7 +400,7 @@ void unpack(const std::string& pkg, const Release& r, const fs::path& target, fs
   fs::create_directories(work);
   const fs::path tgz = work / "update.tar.gz";
   write_file(tgz, pkg);
-  if (run({"/bin/tar", "-xzf", u8(tgz), "-C", u8(work)}) != 0 && run({"/usr/bin/tar", "-xzf", u8(tgz), "-C", u8(work)}) != 0)
+  if (run({"/bin/tar", "-xzf", namb_paths::to_utf8(tgz), "-C", namb_paths::to_utf8(work)}) != 0 && run({"/usr/bin/tar", "-xzf", namb_paths::to_utf8(tgz), "-C", namb_paths::to_utf8(work)}) != 0)
     throw std::runtime_error("Could not unpack the update.");
   fs::remove(tgz, ec);
   staged = work / ("NAM-Blood-" + r.version + "-" + kSystem);
@@ -445,7 +454,7 @@ void check_job(bool automatic)
   {
     std::lock_guard<std::mutex> lock(u.mu);
     // A check that ran by itself fails quietly; one you asked for says why.
-    u.error = automatic ? "" : std::string("Could not check for updates: ") + e.what();
+    u.error = automatic ? "" : "Could not check for updates: " + namb_paths::message(e.what());
     u.state = automatic ? UP_IDLE : UP_FAILED;
   }
 }
@@ -501,7 +510,7 @@ void install_job()
   catch (const std::exception& e)
   {
     std::lock_guard<std::mutex> lock(u.mu);
-    u.error = e.what();
+    u.error = namb_paths::message(e.what());
     u.state = UP_FAILED;
   }
 }
@@ -554,6 +563,28 @@ void namb_update_set_auto(int32_t on)
   json j = read_prefs();
   j["auto"] = on != 0;
   write_prefs(j);
+}
+
+void namb_note_app(void)
+{
+  const fs::path exe = own_file();
+  if (exe.empty())
+    return;
+  try
+  {
+    const fs::path to = namb_paths::to_path(namb_paths::config()) / "app-path.txt";
+    std::error_code ec;
+    fs::create_directories(to.parent_path(), ec);
+    std::string was;
+    if (std::ifstream f(to, std::ios::binary); f)
+      std::getline(f, was);
+    if (was != namb_paths::to_utf8(exe))
+      write_file(to, namb_paths::to_utf8(exe) + "\n");
+  }
+  catch (const std::exception&)
+  {
+    // The plugin also looks where the app is usually installed.
+  }
 }
 
 int32_t namb_update_check(const uint8_t* version, size_t len, int32_t force)
@@ -649,13 +680,13 @@ int32_t namb_update_apply(void)
                        "fi\n"
                        "rm -rf \"$4\"\n"
                        "open -n \"$3\"\n";
-  return spawn_detached(script, {std::to_string(getpid()), u8(staged), u8(target), u8(work)}) ? 0 : -1;
+  return spawn_detached(script, {std::to_string(getpid()), namb_paths::to_utf8(staged), namb_paths::to_utf8(target), namb_paths::to_utf8(work)}) ? 0 : -1;
 #else
   const char* script = "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done\n"
                        "cp -Rf \"$2\"/. \"$3\"/\n"
                        "rm -rf \"$4\"\n"
                        "cd \"$3\" && exec ./namblood\n";
-  return spawn_detached(script, {std::to_string(getpid()), u8(staged), u8(target), u8(work)}) ? 0 : -1;
+  return spawn_detached(script, {std::to_string(getpid()), namb_paths::to_utf8(staged), namb_paths::to_utf8(target), namb_paths::to_utf8(work)}) ? 0 : -1;
 #endif
 }
 

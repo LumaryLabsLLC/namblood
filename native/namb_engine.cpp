@@ -39,6 +39,7 @@
 #include "../third_party/miniaudio/miniaudio.h"
 #include "namb_circuit.h"
 #include "namb_drums.h"
+#include "namb_synth.h"
 #include "namb_logo.h"
 #include "namb_metro.h"
 #include "namb_midi.h"
@@ -481,6 +482,8 @@ struct Block
 };
 
 using BlockPtr = std::shared_ptr<Block>;
+using namb_paths::to_path;
+using namb_paths::to_utf8;
 
 // A designed pedal's circuit, run where a capture's model would be. It follows the block's knobs.
 class PedalDsp : public nam::DSP
@@ -536,6 +539,7 @@ struct Op
   {
     In,
     Drums,
+    Synth, // lane a = the synth, in stereo
     Copy,
     Run,
     Gate,
@@ -557,12 +561,17 @@ struct Chain
   std::vector<Op> ops;
   int out = 0;       // the lane that reaches the output
   int drum_out = -1; // the lane that carries the drums back after their chain, or -1
+  int synth_out = -1; // the same for the synth's
 };
 
-constexpr int kLanes = NAMB_ROWS + 1; // the grid's rows, then the drums' chain
+constexpr int kLanes = NAMB_ROWS + 2; // the grid's rows, then the drums' chain and the synth's
 constexpr int kDrumLane = NAMB_DRUM_ROW;
+constexpr int kSynthLane = NAMB_SYNTH_ROW;
 
-bool valid_slot(int row, int col) { return row >= 0 && row <= NAMB_DRUM_ROW && col >= 0 && col < NAMB_COLS; }
+// The drums' and the synth's chains are their own: a preset is the guitar's rig and leaves them be.
+constexpr bool own_chain(int row) { return row == NAMB_DRUM_ROW || row == NAMB_SYNTH_ROW; }
+
+bool valid_slot(int row, int col) { return row >= 0 && row < kLanes && col >= 0 && col < NAMB_COLS; }
 
 // ---------------------------------------------------------------------------
 // Hand-off of heavy objects from the UI thread to the audio thread.
@@ -690,7 +699,7 @@ struct Engine
   std::vector<double> lane_l[kLanes], lane_r[kLanes];
   bool lane_st[kLanes] = {};
   std::vector<double> g_in, g_wet, g_dry, g_out; // per-sample block gains
-  double row_l_s[kLanes] = {1, 1, 1, 1, 1}, row_r_s[kLanes] = {1, 1, 1, 1, 1};
+  double row_l_s[kLanes] = {1, 1, 1, 1, 1, 1}, row_r_s[kLanes] = {1, 1, 1, 1, 1, 1};
   // Splits, per row pair: smoothed balance gains, and Linkwitz-Riley crossovers ([pair][channel][stage]).
   double split_ga_s[2] = {1, 1}, split_gb_s[2] = {1, 1};
   Biquad xo_lp[2][2][2], xo_hp[2][2][2];
@@ -715,6 +724,14 @@ struct Engine
   // The drum machine; its output joins after the output stage.
   namb_drums::Machine drums;
   std::vector<double> drum_l, drum_r;
+  // The looping synth's parts join there too, after a chain of their own, or go in with the guitar.
+  namb_synth::Machine synths[namb_synth::kParts];
+  int synth_part = 0; // UI thread: the one the window shows
+  std::string synth_set = "New set";
+  bool synth_set_edited = false, synth_dirty = false;
+  double synth_gain = 0.5;
+  std::vector<double> part_l, part_r;
+  std::vector<double> synth_l, synth_r;
   namb_tuner::Tuner tuner;
   namb_scope::Scope scope; // on the pedal that is open on the board
   namb_metro::Metronome metro;
@@ -747,6 +764,25 @@ struct Engine
     params[NAMB_P_METRO_DB] = -6.0;
     drum_l.assign(kMaxBlock, 0.0);
     drum_r.assign(kMaxBlock, 0.0);
+    synth_l.assign(kMaxBlock, 0.0);
+    synth_r.assign(kMaxBlock, 0.0);
+    part_l.assign(kMaxBlock, 0.0);
+    part_r.assign(kMaxBlock, 0.0);
+    {
+      // The first set's parts, with only the first of them on.
+      const auto set = namb_synth::set_from(namb_synth::kSets[0]);
+      for (int k = 0; k < namb_synth::kParts; ++k)
+      {
+        const auto& x = set.part[k];
+        for (int f = 0; f < namb_synth::kFields; ++f)
+          params[int(NAMB_P_SYNTH) + k * NAMB_SY_STRIDE + f] = namb_synth::is_loop(f) ? x.loop.v[f] : namb_synth::is_mix(f) ? x.mix[f] : x.sound.v[f];
+        params[int(NAMB_P_SYNTH) + k * NAMB_SY_STRIDE + namb_synth::On] = k == 0;
+        synths[k].set_notes(x.loop.notes);
+        synths[k].sound_name = x.sound.name;
+        synths[k].loop_name = x.loop.name;
+      }
+      params[int(NAMB_P_SYNTH) + namb_synth::Volume] = 0;
+    }
     {
       const auto first = namb_drums::from_def(namb_drums::kBuiltin[0]);
       drums.load(first);
@@ -994,6 +1030,11 @@ struct Engine
       std::copy(drum_r.begin(), drum_r.begin() + n, lane_r[op.a].begin());
       lane_st[op.a] = true;
       break;
+    case Op::Synth:
+      std::copy(synth_l.begin(), synth_l.begin() + n, lane_l[op.a].begin());
+      std::copy(synth_r.begin(), synth_r.begin() + n, lane_r[op.a].begin());
+      lane_st[op.a] = true;
+      break;
     case Op::Copy:
       std::copy(lane_l[op.a].begin(), lane_l[op.a].begin() + n, lane_l[op.b].begin());
       if (lane_st[op.a])
@@ -1069,6 +1110,18 @@ struct Engine
     }
   }
 
+  // The synth's level.
+  void synth_level(int n)
+  {
+    const double to = db_to_gain(p(int(NAMB_P_SYNTH) + namb_synth::Level)), c = 1.0 - std::exp(-1.0 / (0.010 * kRate));
+    for (int i = 0; i < n; ++i)
+    {
+      synth_gain += c * (to - synth_gain);
+      synth_l[i] *= synth_gain;
+      synth_r[i] *= synth_gain;
+    }
+  }
+
   // Runs one chunk (n <= kMaxBlock) through the chain. `in` is mono; writes l/r.
   void process_chunk(const float* in_src, int in_stride, int n, float* out, int out_channels)
   {
@@ -1126,14 +1179,50 @@ struct Engine
     const bool tuning = p(NAMB_P_TUNER) > 0.5;
     tuner.process(buf_in.data(), n, tuning);
 
+    // The drums and the synth, before the grid, which holds their effects; the synth may also play
+    // through the guitar's rig.
+    drums.process(drum_l.data(), drum_r.data(), n, p(NAMB_P_DRUM_PLAY) > 0.5, p(NAMB_P_DRUM_TEMPO),
+                  p(NAMB_P_DRUM_SWING), int(p(NAMB_P_DRUM_FILL_EVERY)));
+    const bool host = drums.host_state >= 0;
+    const bool host_moves = host && drums.host_state == 1;
+    const double bpm = host && drums.host_bpm > 0 ? drums.host_bpm : p(NAMB_P_DRUM_TEMPO);
+    if (metro_sync.exchange(false))
+      metro_host_beat = drums.host_beats;
+    const double song_beat = drums.block_run ? drums.block_b0 : metro_host_beat;
+    {
+      using namespace namb_synth;
+      const bool run = p(int(NAMB_P_SYNTH) + Play) > 0.5 && (!host || host_moves);
+      const double swing = drums.steps.load(std::memory_order_relaxed) == 16 ? p(NAMB_P_DRUM_SWING) : 50.0;
+      std::fill(synth_l.begin(), synth_l.begin() + n, 0.0);
+      std::fill(synth_r.begin(), synth_r.begin() + n, 0.0);
+      for (int k = 0; k < kParts; ++k)
+      {
+        double s[kFields];
+        for (int f = 0; f < kFields; ++f)
+          s[f] = p(int(NAMB_P_SYNTH) + (is_shared(f) ? 0 : k) * NAMB_SY_STRIDE + f);
+        s[Level] = 0; // the whole synth's comes after its chain
+        synths[k].process(part_l.data(), part_r.data(), n, fs, s, run, bpm, swing, drums.block_run || host, song_beat);
+        for (int i = 0; i < n; ++i)
+        {
+          synth_l[i] += part_l[i];
+          synth_r[i] += part_r[i];
+        }
+      }
+      if (p(int(NAMB_P_SYNTH) + Route) > 0.5)
+      {
+        synth_level(n);
+        for (int i = 0; i < n; ++i)
+        {
+          buf_in[i] += 0.5 * (synth_l[i] + synth_r[i]);
+          synth_l[i] = synth_r[i] = 0.0;
+        }
+      }
+    }
+
     // Gate detector, on the clean input.
     for (int i = 0; i < n; ++i)
       buf_gate[i] = gate.trigger(buf_in[i], fs, gate_db);
     gate.reduction_db = gain_to_db(gate.gain);
-
-    // The drums first: path B may be their effects.
-    drums.process(drum_l.data(), drum_r.data(), n, p(NAMB_P_DRUM_PLAY) > 0.5, p(NAMB_P_DRUM_TEMPO),
-                  p(NAMB_P_DRUM_SWING), int(p(NAMB_P_DRUM_FILL_EVERY)));
 
     // The routing plan. With no plan (bypass, or an empty grid) the gated input goes straight out.
     Chain* c = bypass ? nullptr : chain.active;
@@ -1156,6 +1245,12 @@ struct Engine
           std::copy(lane_r[dl].begin(), lane_r[dl].begin() + n, drum_r.begin());
         else
           std::copy(lane_l[dl].begin(), lane_l[dl].begin() + n, drum_r.begin());
+      }
+      if (const int sl = c->synth_out; sl >= 0)
+      {
+        std::copy(lane_l[sl].begin(), lane_l[sl].begin() + n, synth_l.begin());
+        const auto& right = lane_st[sl] ? lane_r[sl] : lane_l[sl];
+        std::copy(right.begin(), right.begin() + n, synth_r.begin());
       }
       cur = lane_l[c->out].data();
       stereo = lane_st[c->out];
@@ -1200,17 +1295,23 @@ struct Engine
     // is the guitar's).
     drums.apply_level(drum_l.data(), drum_r.data(), n, p(NAMB_P_DRUM_LEVEL));
 
-    // The metronome, on the drums' clock while they play, else the DAW's, else its own.
+    // The synth, unless it went in with the guitar.
+    if (p(int(NAMB_P_SYNTH) + namb_synth::Route) < 0.5)
+      synth_level(n);
+    for (int i = 0; i < n; ++i)
     {
-      const bool host = drums.host_state >= 0;
-      const double bpm = host && drums.host_bpm > 0 ? drums.host_bpm : p(NAMB_P_DRUM_TEMPO);
-      const bool locked = drums.block_run || host;
-      const bool moving = drums.block_run || (host && drums.host_state == 1);
-      if (metro_sync.exchange(false))
-        metro_host_beat = drums.host_beats;
-      const double b0 = drums.block_run ? drums.block_b0 : metro_host_beat;
+      drum_l[i] += synth_l[i];
+      drum_r[i] += synth_r[i];
+    }
+
+    // The metronome, on the drums' clock while they play, else the DAW's, else the synth's, else
+    // its own.
+    {
+      const bool locked = drums.block_run || host || synths[0].block_run;
+      const bool moving = drums.block_run || host_moves || synths[0].block_run;
+      const double b0 = drums.block_run || host ? song_beat : synths[0].block_b0;
       metro.process(drum_l.data(), drum_r.data(), n, fs, p(NAMB_P_METRO) > 0.5, bpm, p(NAMB_P_METRO_DB), locked, moving, b0);
-      if (host && drums.host_state == 1)
+      if (host_moves)
         metro_host_beat += n * bpm / (60.0 * fs);
     }
 
@@ -1486,16 +1587,19 @@ struct Engine
         c->out = 2;
     }
 
-    // The drums' chain: the drum machine through its own row, in stereo.
-    if (row_used(kDrumLane))
-    {
-      push(Op::Drums, kDrumLane);
-      st[kDrumLane] = true;
+    // The drums and the synth, each through its own row, in stereo.
+    const auto own = [&](Op::Kind from, int lane, int& out) {
+      if (!row_used(lane))
+        return;
+      push(from, lane);
+      st[lane] = true;
       for (int col = 0; col < NAMB_COLS; ++col)
-        if (Block* x = at(kDrumLane, col))
-          run(kDrumLane, x);
-      c->drum_out = kDrumLane;
-    }
+        if (Block* x = at(lane, col))
+          run(lane, x);
+      out = lane;
+    };
+    own(Op::Drums, kDrumLane, c->drum_out);
+    own(Op::Synth, kSynthLane, c->synth_out);
 
     // The noise gate goes after each NAM block or designed pedal whose signal meets no later one (hiss
     // comes from the amp, and reverb tails and echoes after it stay untouched), or on the input when
@@ -1517,6 +1621,7 @@ struct Engine
           break;
         case Op::In:
         case Op::Drums:
+        case Op::Synth:
           in[o.a] = false;
           break;
         case Op::Run:
@@ -1535,9 +1640,8 @@ struct Engine
       const Op& o = c->ops[k];
       gated.push_back(o);
       const bool source = o.k == Op::In || (o.k == Op::Run && !rings_on(o.blk));
-      // The gate listens to the guitar: it never touches the drums' chain.
-      const bool on_drums = o.a == kDrumLane;
-      if (source && !on_drums && !feeds_nam(k, o.a))
+      // The gate listens to the guitar: it never touches the drums' chain or the synth's.
+      if (source && !own_chain(o.a) && !feeds_nam(k, o.a))
       {
         Op gop;
         gop.k = Op::Gate;
@@ -1562,10 +1666,22 @@ Engine* g = nullptr;
 void midi_load(Engine& e);
 void audio_prefs_load(Engine& e);
 
+std::mutex midi_in_mu;
+std::atomic<bool> midi_deaf{false}; // while another engine stands in for the app's (writing a file)
+
+ma_result open_encoder(const std::string& path, const ma_encoder_config& cfg, ma_encoder& enc)
+{
+#ifdef _WIN32
+  return ma_encoder_init_file_w(to_path(path).c_str(), &cfg, &enc);
+#else
+  return ma_encoder_init_file(path.c_str(), &cfg, &enc);
+#endif
+}
+
 void set_error(const std::string& msg)
 {
   if (g)
-    g->error = msg;
+    g->error = namb_paths::message(msg);
 }
 
 std::string to_string(const uint8_t* p, size_t n) { return std::string(reinterpret_cast<const char*>(p), n); }
@@ -1630,7 +1746,11 @@ std::string clean(std::string s)
 
 std::string base_name(const std::string& path)
 {
+#ifdef _WIN32
+  const auto slash = path.find_last_of("/\\"); // a path from a file window has these
+#else
   const auto slash = path.find_last_of('/');
+#endif
   std::string b = slash == std::string::npos ? path : path.substr(slash + 1);
   const auto dot = b.find_last_of('.');
   return dot == std::string::npos ? b : b.substr(0, dot);
@@ -1638,7 +1758,7 @@ std::string base_name(const std::string& path)
 
 std::unique_ptr<nam::DSP> load_dsp(const std::string& path, nam::dspData& data)
 {
-  auto dsp = nam::get_dsp(std::filesystem::path(path), data);
+  auto dsp = nam::get_dsp(to_path(path), data);
   if (!dsp)
     throw std::runtime_error("the file did not produce a model");
   dsp->Reset(kRate, kMaxBlock); // allocates and prewarms, here on the UI thread
@@ -1649,7 +1769,7 @@ std::unique_ptr<DiBuffer> decode_mono(const std::string& path)
 {
   ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 1, ma_uint32(kRate));
   ma_decoder dec;
-  if (ma_decoder_init_file(path.c_str(), &cfg, &dec) != MA_SUCCESS)
+  if (namb_drums::open_decoder(path, cfg, dec) != MA_SUCCESS)
     throw std::runtime_error("could not decode the audio file (WAV, FLAC or MP3)");
   auto out = std::make_unique<DiBuffer>();
   std::vector<float> chunk(16384);
@@ -1748,8 +1868,8 @@ BlockPtr make_block(const std::string& file)
     return make_pedal(read_file(file));
   auto b = std::make_shared<Block>();
   std::error_code ec;
-  const auto abs = std::filesystem::absolute(file, ec);
-  b->file = ec ? file : abs.lexically_normal().string();
+  const auto abs = std::filesystem::absolute(to_path(file), ec);
+  b->file = ec ? file : to_utf8(abs.lexically_normal());
   b->kind = ends_with(lower(file), ".wav") ? Block::Ir : Block::Nam;
   nam::dspData data;
   b->dsp = std::shared_ptr<nam::DSP>(load_dsp(file, data).release());
@@ -1789,7 +1909,7 @@ BlockPtr make_block(const std::string& file)
   {
     double rate = kRate;
     int channels = 1;
-    const std::vector<float> w = nam::detail::load_wav_ir(std::filesystem::path(file), rate, channels);
+    const std::vector<float> w = nam::detail::load_wav_ir(to_path(file), rate, channels);
     double energy = 0.0;
     for (float x : w)
       energy += double(x) * double(x);
@@ -1997,7 +2117,7 @@ struct VReader
 
 std::string read_file(const std::string& path)
 {
-  std::ifstream f(path, std::ios::binary);
+  std::ifstream f(to_path(path), std::ios::binary);
   if (!f)
     throw std::runtime_error("could not open " + path);
   return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -2051,7 +2171,7 @@ Preset parse_t3k_preset(const std::string& path)
   if (out.name.empty())
     out.name = base_name(path);
   const std::string dir = namb_paths::music() + "/Imported/" + safe_name(out.name);
-  std::filesystem::create_directories(dir);
+  std::filesystem::create_directories(to_path(dir));
 
   // The plugin's chain: head blocks, then (when branched) a left and a right branch that meet
   // at the end. Head and left go on row 1, the right branch on row 2 from the split.
@@ -2111,7 +2231,7 @@ Preset parse_t3k_preset(const std::string& path)
       }
       const std::string stem = safe_name((pb.title.empty() ? type : pb.title) + " " + std::to_string((long long)model_id));
       pb.file = dir + "/" + stem + (wav ? ".wav" : ".nam");
-      std::ofstream f(pb.file, std::ios::binary | std::ios::trunc);
+      std::ofstream f(to_path(pb.file), std::ios::binary | std::ios::trunc);
       f.write(blob.data(), std::streamsize(blob.size()));
       if (!f)
         throw std::runtime_error("could not write " + pb.file);
@@ -2225,11 +2345,22 @@ const struct
 };
 
 std::string state_json(const std::string& name, bool rig_only = false);
-void apply_preset(const Preset& pr, bool keep_drums = false);
+void apply_preset(const Preset& pr, bool keep_own = false);
 nlohmann::json drum_json(bool with_play);
 void apply_drum_json(const nlohmann::json& j);
 void save_drums_if_dirty();
 void load_drums();
+nlohmann::json synth_json(bool with_play);
+void apply_synth_json(const nlohmann::json& j);
+void save_synth_if_dirty();
+void load_synth();
+void synth_param_set(int part, int f, double was, double value);
+// The parts share some of the synth's settings: those are the first part's.
+int synth_id(int id)
+{
+  const int f = (id - NAMB_P_SYNTH) % NAMB_SY_STRIDE;
+  return id >= NAMB_P_SYNTH && id < NAMB_P_COUNT && namb_synth::is_shared(f) ? NAMB_P_SYNTH + f : id;
+}
 void history_commit();
 void history_saved();
 
@@ -2282,11 +2413,11 @@ Preset parse_json_preset(const std::string& path) { return parse_json_text(read_
 void find_presets(const std::string& dir, std::vector<std::pair<std::string, std::string>>& out)
 {
   std::error_code ec;
-  if (!std::filesystem::is_directory(dir, ec))
+  if (!std::filesystem::is_directory(to_path(dir), ec))
     return;
-  for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
-    if (it->is_regular_file(ec) && lower(it->path().extension().string()) == ".nbpreset")
-      out.push_back({it->path().stem().string(), it->path().string()});
+  for (auto it = std::filesystem::recursive_directory_iterator(to_path(dir), ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+    if (it->is_regular_file(ec) && lower(to_utf8(it->path().extension())) == ".nbpreset")
+      out.push_back({to_utf8(it->path().stem()), to_utf8(it->path())});
 }
 
 } // namespace
@@ -2302,6 +2433,7 @@ int32_t namb_init(void)
     return 0;
   g = new Engine();
   load_drums();
+  load_synth();
   midi_load(*g);
   audio_prefs_load(*g);
   namb_drum_sounds_reload();
@@ -2323,6 +2455,7 @@ void namb_shutdown(void)
   if (g == nullptr)
     return;
   save_drums_if_dirty();
+  save_synth_if_dirty();
   namb_audio_stop();
   if (g->context_ok)
     ma_context_uninit(&g->context);
@@ -2350,7 +2483,7 @@ void place_new(const BlockPtr& b, int row, int col)
       if (g->at(row, c) == nullptr)
         free = c;
     if (free < 0)
-      throw std::runtime_error(row == NAMB_DRUM_ROW ? std::string("the drums' chain is full") : "row " + std::to_string(row + 1) + " is full");
+      throw std::runtime_error(row == NAMB_DRUM_ROW ? std::string("the drums' chain is full") : row == NAMB_SYNTH_ROW ? std::string("the synth's chain is full") : "row " + std::to_string(row + 1) + " is full");
     for (auto& x : g->blocks)
       if (x->row == row && x->col >= col && x->col < free)
         ++x->col;
@@ -2647,9 +2780,9 @@ uint64_t namb_pedal_files(uint8_t* buf, size_t cap)
 {
   std::vector<std::pair<std::string, std::string>> found;
   std::error_code ec;
-  for (std::filesystem::directory_iterator it(namb_paths::music() + "/Pedals", ec), end; !ec && it != end; it.increment(ec))
-    if (it->is_regular_file(ec) && lower(it->path().extension().string()) == ".nbpedal")
-      found.push_back({clean(it->path().stem().string()), it->path().string()});
+  for (std::filesystem::directory_iterator it(to_path(namb_paths::music() + "/Pedals"), ec), end; !ec && it != end; it.increment(ec))
+    if (it->is_regular_file(ec) && lower(to_utf8(it->path().extension())) == ".nbpedal")
+      found.push_back({clean(to_utf8(it->path().stem())), to_utf8(it->path())});
   std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return lower(a.first) < lower(b.first); });
   std::string s;
   for (const auto& [name, path] : found)
@@ -2661,7 +2794,7 @@ uint64_t namb_pedal_files(uint8_t* buf, size_t cap)
 static std::string pedals_dir()
 {
   const std::string dir = namb_paths::music() + "/Pedals";
-  std::filesystem::create_directories(dir);
+  std::filesystem::create_directories(to_path(dir));
   return dir;
 }
 
@@ -2679,16 +2812,16 @@ static std::string pedal_file(std::string name)
 static void write_pedal(const namb_circuit::Design& d, const std::string& path)
 {
   const std::string tmp = path + ".tmp";
-  std::ofstream f(tmp, std::ios::trunc | std::ios::binary);
+  std::ofstream f(to_path(tmp), std::ios::trunc | std::ios::binary);
   f << namb_circuit::write(d);
   f.close();
   std::error_code ec;
   if (f)
-    std::filesystem::rename(tmp, path, ec);
+    std::filesystem::rename(to_path(tmp), to_path(path), ec);
   if (!f || ec)
   {
     std::error_code gone;
-    std::filesystem::remove(tmp, gone);
+    std::filesystem::remove(to_path(tmp), gone);
     throw std::runtime_error("could not write " + path);
   }
 }
@@ -2703,7 +2836,7 @@ int32_t namb_pedal_export(const uint8_t* text, size_t len, const uint8_t* path, 
     {
       to += ".nbpedal";
       std::error_code ec;
-      if (std::filesystem::exists(to, ec)) // the dialog asked about another name
+      if (std::filesystem::exists(to_path(to), ec)) // the dialog asked about another name
         throw std::runtime_error(base_name(to) + " is already there. Pick another name");
     }
     write_pedal(d, to);
@@ -2722,18 +2855,18 @@ uint64_t namb_pedal_import(const uint8_t* path, size_t len, uint8_t* buf, size_t
   try
   {
     std::error_code ec;
-    if (const auto size = std::filesystem::file_size(from, ec); !ec && size > (1u << 20))
+    if (const auto size = std::filesystem::file_size(to_path(from), ec); !ec && size > (1u << 20))
       throw std::runtime_error("not a NAM Blood pedal");
     namb_circuit::Design d = namb_circuit::parse(read_file(from));
     if (d.name.empty())
-      d.name = std::filesystem::path(from).stem().string();
+      d.name = to_utf8(to_path(from).stem());
     const std::string dir = pedals_dir(), name = d.name;
     for (int n = 1; n < 1000; ++n)
     {
       if (n > 1)
         d.name = namb_circuit::cut(name, 34) + " " + std::to_string(n); // the window shows 40 letters
       const std::string to = dir + "/" + pedal_file(d.name);
-      if (!std::filesystem::exists(to, ec))
+      if (!std::filesystem::exists(to_path(to), ec))
       {
         write_pedal(d, to);
         return copy_out(to, buf, cap);
@@ -2944,7 +3077,7 @@ int32_t namb_preset_save(const uint8_t* path, size_t len, const uint8_t* name, s
   try
   {
     const std::string out = to_string(path, len);
-    std::ofstream f(out, std::ios::trunc);
+    std::ofstream f(to_path(out), std::ios::trunc);
     f << state_json(to_string(name, name_len), true) << "\n";
     if (!f)
       throw std::runtime_error("could not write " + out);
@@ -2977,7 +3110,7 @@ std::string state_json(const std::string& name, bool rig_only)
     j["blocks"] = nlohmann::json::array();
     for (const auto& b : g->blocks)
     {
-      if (rig_only && b->row == NAMB_DRUM_ROW)
+      if (rig_only && own_chain(b->row))
         continue;
       nlohmann::json jb;
       jb["file"] = b->file;
@@ -3035,19 +3168,19 @@ int32_t namb_preset_load(const uint8_t* path, size_t len)
 namespace
 {
 // Replaces the rig with `pr`. Models already loaded for the current blocks are reused.
-// `keep_drums`: the drums' chain stays as it is (loading a preset changes the guitar rig only).
-void apply_preset(const Preset& pr_in, bool keep_drums)
+// `keep_own`: the drums' and the synth's chains stay as they are (loading a preset changes the guitar rig only).
+void apply_preset(const Preset& pr_in, bool keep_own)
 {
   {
     Preset pr = pr_in;
-    std::vector<BlockPtr> drum_chain;
-    if (keep_drums)
+    std::vector<BlockPtr> own_chains;
+    if (keep_own)
     {
-      pr.blocks.erase(std::remove_if(pr.blocks.begin(), pr.blocks.end(), [](const PresetBlock& pb) { return pb.row == NAMB_DRUM_ROW; }),
+      pr.blocks.erase(std::remove_if(pr.blocks.begin(), pr.blocks.end(), [](const PresetBlock& pb) { return own_chain(pb.row); }),
                       pr.blocks.end());
       for (const auto& b : g->blocks)
-        if (b->row == NAMB_DRUM_ROW)
-          drum_chain.push_back(b);
+        if (own_chain(b->row))
+          own_chains.push_back(b);
     }
     // Blocks already loaded are reused (same model, same uid, so the UI can animate them back).
     // A pedal counts as the same when its circuit is, wherever its knobs are.
@@ -3061,7 +3194,7 @@ void apply_preset(const Preset& pr_in, bool keep_drums)
     };
     std::multimap<std::string, BlockPtr> have;
     for (const auto& b : g->blocks)
-      if (!(keep_drums && b->row == NAMB_DRUM_ROW))
+      if (!(keep_own && own_chain(b->row)))
         have.emplace(b->kind == Block::Pedal ? kPedalKey + shape(b->design) : b->file, b);
     std::vector<BlockPtr> next;
     for (const auto& pb : pr.blocks)
@@ -3112,8 +3245,8 @@ void apply_preset(const Preset& pr_in, bool keep_drums)
       next.push_back(b);
     }
     // Slots: as saved, else the next free one after the previous block.
-    std::vector<bool> used((NAMB_ROWS + 1) * NAMB_COLS, false);
-    for (const auto& b : drum_chain)
+    std::vector<bool> used(kLanes * NAMB_COLS, false);
+    for (const auto& b : own_chains)
       used[size_t(b->row * NAMB_COLS + b->col)] = true;
     int cursor = 0;
     for (size_t i = 0; i < next.size(); ++i)
@@ -3139,7 +3272,7 @@ void apply_preset(const Preset& pr_in, bool keep_drums)
     for (const auto& [id, v] : pr.route)
       if (std::isfinite(v) && id >= 0 && id < NAMB_R_COUNT)
         g->route[id].store(v, std::memory_order_relaxed);
-    next.insert(next.end(), drum_chain.begin(), drum_chain.end());
+    next.insert(next.end(), own_chains.begin(), own_chains.end());
     g->blocks = std::move(next);
     g->publish_chain();
   }
@@ -3420,7 +3553,7 @@ std::string zoom_file() { return namb_paths::config() + "/ui-zoom"; }
 
 int32_t namb_ui_zoom(void)
 {
-  std::ifstream f(zoom_file());
+  std::ifstream f(to_path(zoom_file()));
   int pct = 100;
   if (!(f >> pct))
     return 100;
@@ -3430,10 +3563,27 @@ int32_t namb_ui_zoom(void)
 void namb_set_ui_zoom(int32_t pct)
 {
   std::error_code ec;
-  std::filesystem::create_directories(namb_paths::config(), ec);
-  std::ofstream f(zoom_file(), std::ios::trunc);
+  std::filesystem::create_directories(to_path(namb_paths::config()), ec);
+  std::ofstream f(to_path(zoom_file()), std::ios::trunc);
   f << std::clamp(int(pct), 50, 200) << "\n";
 }
+int32_t namb_synth_board(int32_t which)
+{
+  std::ifstream f(to_path(namb_paths::config() + "/synth-keyboard"));
+  int v[3] = {};
+  if (which < 0 || which > 2 || !(f >> v[0] >> v[1] >> v[2]))
+    return which == 0 ? 4 : which == 1 ? 36 : 0;
+  return v[which];
+}
+
+void namb_set_synth_board(int32_t octaves, int32_t low, int32_t height)
+{
+  std::error_code ec;
+  std::filesystem::create_directories(to_path(namb_paths::config()), ec);
+  std::ofstream f(to_path(namb_paths::config() + "/synth-keyboard"), std::ios::trunc);
+  f << octaves << " " << low << " " << height << "\n";
+}
+
 int32_t namb_undo(void) { return g ? history_step(g->h_undo, g->h_redo) : 1; }
 int32_t namb_redo(void) { return g ? history_step(g->h_redo, g->h_undo) : 1; }
 int32_t namb_can_undo(void) { return g && !g->h_undo.empty() ? 1 : 0; }
@@ -3446,7 +3596,7 @@ uint64_t namb_presets_dir(uint8_t* buf, size_t cap)
 {
   const std::string dir = namb_paths::music() + "/Presets";
   std::error_code ec;
-  std::filesystem::create_directories(dir, ec);
+  std::filesystem::create_directories(to_path(dir), ec);
   return copy_out(dir, buf, cap);
 }
 
@@ -3554,7 +3704,7 @@ std::string audio_file() { return namb_paths::config() + "/audio.json"; }
 
 void audio_prefs_load(Engine& e)
 {
-  std::ifstream f(audio_file());
+  std::ifstream f(to_path(audio_file()));
   if (!f)
     return;
   try
@@ -3732,21 +3882,21 @@ void namb_set_audio_prefs(int32_t rate, int32_t frames)
   g->want_rate = std::clamp(int(rate), 0, 384000);
   g->want_frames = std::clamp(int(frames), 16, 4096);
   std::error_code ec;
-  std::filesystem::create_directories(namb_paths::config(), ec);
+  std::filesystem::create_directories(to_path(namb_paths::config()), ec);
   nlohmann::json j{{"rate", g->want_rate}, {"frames", g->want_frames}};
   const std::string tmp = audio_file() + ".tmp";
   {
-    std::ofstream f(tmp, std::ios::trunc);
+    std::ofstream f(to_path(tmp), std::ios::trunc);
     f << j.dump(2) << "\n";
   }
-  std::filesystem::rename(tmp, audio_file(), ec);
+  std::filesystem::rename(to_path(tmp), to_path(audio_file()), ec);
 }
 
 static std::string eq_presets_file() { return namb_paths::config() + "/eq-presets.json"; }
 
 static nlohmann::json eq_presets_read()
 {
-  std::ifstream f(eq_presets_file());
+  std::ifstream f(to_path(eq_presets_file()));
   if (!f)
     return nlohmann::json::array();
   try
@@ -3765,15 +3915,15 @@ static nlohmann::json eq_presets_read()
 static bool eq_presets_write(const nlohmann::json& list)
 {
   std::error_code ec;
-  std::filesystem::create_directories(namb_paths::config(), ec);
+  std::filesystem::create_directories(to_path(namb_paths::config()), ec);
   const std::string tmp = eq_presets_file() + ".tmp";
   {
-    std::ofstream f(tmp, std::ios::trunc);
+    std::ofstream f(to_path(tmp), std::ios::trunc);
     if (!f)
       return false;
     f << nlohmann::json{{"format", "namblood-eq-presets"}, {"presets", list}}.dump(2) << "\n";
   }
-  std::filesystem::rename(tmp, eq_presets_file(), ec);
+  std::filesystem::rename(to_path(tmp), to_path(eq_presets_file()), ec);
   return !ec;
 }
 
@@ -3969,9 +4119,10 @@ void namb_set_param(int32_t id, double value)
 {
   if (namb_init() != 0 && g == nullptr)
     return;
+  id = synth_id(id);
   if (id >= 0 && id < NAMB_P_COUNT && std::isfinite(value))
   {
-    g->params[id].store(value, std::memory_order_relaxed);
+    const double was = g->params[id].exchange(value, std::memory_order_relaxed);
     namb_link_note(NAMB_LINK_PARAM, id, 0, value);
     if (id >= NAMB_P_DRUM_PLAY && id <= NAMB_P_DRUM_FILL_EVERY)
     {
@@ -3979,6 +4130,8 @@ void namb_set_param(int32_t id, double value)
       if (id == NAMB_P_DRUM_PLAY && value > 0.5 && !namb_linked())
         namb_drums::kit_ensure();
     }
+    if (id >= NAMB_P_SYNTH && (id - NAMB_P_SYNTH) % NAMB_SY_STRIDE < namb_synth::kFields)
+      synth_param_set((id - NAMB_P_SYNTH) / NAMB_SY_STRIDE, (id - NAMB_P_SYNTH) % NAMB_SY_STRIDE, was, value);
   }
 }
 
@@ -3986,7 +4139,18 @@ double namb_get_param(int32_t id)
 {
   if (!g || id < 0 || id >= NAMB_P_COUNT)
     return 0.0;
-  return g->params[id].load(std::memory_order_relaxed);
+  return g->params[synth_id(id)].load(std::memory_order_relaxed);
+}
+
+static double synth_meter(Engine& e, int id)
+{
+  const int k = id - NAMB_M_SYNTH_POS;
+  if (k < 0 || k >= 4 * namb_synth::kParts)
+    return 0.0;
+  const auto& m = e.synths[k / 4];
+  if (!e.running)
+    return k % 4 == 0 ? -1.0 : 0.0;
+  return (k % 4 == 0 ? m.pos_meter : k % 4 == 1 ? m.level_meter : k % 4 == 2 ? m.cut_meter : m.env_meter).load();
 }
 
 double namb_meter(int32_t id)
@@ -4014,7 +4178,7 @@ double namb_meter(int32_t id)
     case NAMB_M_TUNER_DB: return g->running ? g->tuner.level.load() : -120.0;
     case NAMB_M_METRO_BEAT: return g->running ? double(g->metro.beat_meter.load()) : -1.0;
     case NAMB_M_MIDI_VERSION: return double(g->midi.version.load());
-    default: return 0.0;
+    default: return synth_meter(*g, id);
   }
 }
 
@@ -4032,7 +4196,7 @@ int32_t namb_render_file(const uint8_t* in_path, size_t in_len, const uint8_t* o
     const std::string out = to_string(out_path, out_len);
     ma_encoder_config ecfg = ma_encoder_config_init(ma_encoding_format_wav, ma_format_f32, 2, ma_uint32(kRate));
     ma_encoder enc;
-    if (ma_encoder_init_file(out.c_str(), &ecfg, &enc) != MA_SUCCESS)
+    if (open_encoder(out, ecfg, enc) != MA_SUCCESS)
       throw std::runtime_error("could not create the output file");
 
     // Run with live settings but the file as the source.
@@ -4184,7 +4348,7 @@ double namb_instance_meter(void* inst, int32_t id)
     case NAMB_M_TUNER_DB: return e->running ? e->tuner.level.load() : -120.0;
     case NAMB_M_METRO_BEAT: return e->running ? double(e->metro.beat_meter.load()) : -1.0;
     case NAMB_M_MIDI_VERSION: return double(e->midi.version.load());
-    default: return 0.0;
+    default: return synth_meter(*e, id);
   }
 }
 
@@ -4275,6 +4439,7 @@ uint64_t namb_state(uint8_t* buf, size_t cap)
     return 0;
   auto j = nlohmann::json::parse(state_json(g->preset_name));
   j["drums"] = drum_json(true);
+  j["synth"] = synth_json(true);
   return copy_out(j.dump(2), buf, cap);
 }
 
@@ -4293,6 +4458,8 @@ int32_t namb_state_apply(const uint8_t* text, size_t len)
     const auto j = nlohmann::json::parse(body);
     if (j.contains("drums"))
       apply_drum_json(j["drums"]);
+    if (j.contains("synth"))
+      apply_synth_json(j["synth"]);
     return 0;
   }
   catch (const std::exception& ex)
@@ -4325,12 +4492,13 @@ int32_t namb_resume_save(void)
   {
     nlohmann::json st = nlohmann::json::parse(state_json(g->preset_name));
     st["drums"] = drum_json(true);
+    st["synth"] = synth_json(true);
     nlohmann::json j;
     j["state"] = st;
     j["saved_rig"] = g->h_saved_rig;
     std::error_code ec;
-    std::filesystem::create_directories(namb_paths::config(), ec);
-    std::ofstream f(namb_paths::config() + "/resume.json", std::ios::trunc);
+    std::filesystem::create_directories(to_path(namb_paths::config()), ec);
+    std::ofstream f(to_path(namb_paths::config() + "/resume.json"), std::ios::trunc);
     f << j.dump() << "\n";
     return f ? 0 : -1;
   }
@@ -4346,14 +4514,14 @@ int32_t namb_resume_load(void)
   if (!g)
     return 0;
   const std::string path = namb_paths::config() + "/resume.json";
-  std::ifstream f(path);
+  std::ifstream f(to_path(path));
   if (!f)
     return 0;
   std::string text((std::istreambuf_iterator<char>(f)), {});
   f.close();
   // Once only, even if it can't be read.
   std::error_code ec;
-  std::filesystem::remove(path, ec);
+  std::filesystem::remove(to_path(path), ec);
   try
   {
     const nlohmann::json j = nlohmann::json::parse(text);
@@ -4419,18 +4587,18 @@ void load_grooves()
     grooves.push_back(namb_drums::from_def(d));
   std::vector<namb_drums::Groove> mine;
   std::error_code ec;
-  for (const auto& e : std::filesystem::directory_iterator(grooves_dir(), ec))
+  for (const auto& e : std::filesystem::directory_iterator(to_path(grooves_dir()), ec))
   {
     if (e.path().extension() != ".json")
       continue;
     try
     {
       namb_drums::Groove gr;
-      if (namb_drums::groove_from_json(nlohmann::json::parse(read_file(e.path().string())), gr))
+      if (namb_drums::groove_from_json(nlohmann::json::parse(read_file(to_utf8(e.path()))), gr))
       {
         gr.user = true;
         gr.style = "Mine";
-        gr.file = e.path().string();
+        gr.file = to_utf8(e.path());
         mine.push_back(gr);
       }
     }
@@ -4504,8 +4672,8 @@ void save_drums_if_dirty()
   if (!drums_standalone())
     return;
   std::error_code ec;
-  std::filesystem::create_directories(namb_paths::config(), ec);
-  std::ofstream(drums_file()) << drum_json(false).dump(2);
+  std::filesystem::create_directories(to_path(namb_paths::config()), ec);
+  std::ofstream(to_path(drums_file())) << drum_json(false).dump(2);
 }
 
 void load_drums()
@@ -4667,9 +4835,9 @@ int32_t namb_drum_save(const uint8_t* name, size_t len)
   try
   {
     std::error_code ec;
-    std::filesystem::create_directories(grooves_dir(), ec);
+    std::filesystem::create_directories(to_path(grooves_dir()), ec);
     const std::string file = grooves_dir() + "/" + safe_name(n) + ".json";
-    std::ofstream out(file);
+    std::ofstream out(to_path(file));
     out << namb_drums::groove_json(gr).dump(2);
     if (!out)
       throw std::runtime_error("could not write " + file);
@@ -4694,7 +4862,7 @@ int32_t namb_drum_delete(int32_t index)
   if (index < 0 || size_t(index) >= gl.size() || !gl[size_t(index)].user)
     return -1;
   std::error_code ec;
-  std::filesystem::remove(gl[size_t(index)].file, ec);
+  std::filesystem::remove(to_path(gl[size_t(index)].file), ec);
   load_grooves();
   return ec ? -1 : 0;
 }
@@ -4767,14 +4935,747 @@ void namb_host_transport(void* inst, int32_t state, double beats, double bpm)
 } // extern "C"
 
 // ---------------------------------------------------------------------------
+// The looping synth's sounds, loops, sets, state and C functions.
+
+namespace
+{
+static_assert(int(namb_synth::kFields) == NAMB_SY_FIELDS && int(namb_synth::Trim) == NAMB_SY_TRIM && int(namb_synth::Swing) == NAMB_SY_SWING &&
+              int(namb_synth::PhRate) == NAMB_SY_PHASER_RATE && int(namb_synth::Record) == NAMB_SY_RECORD && namb_synth::kParts == NAMB_SY_PARTS &&
+              int(namb_synth::kFields) <= NAMB_SY_STRIDE);
+
+std::vector<namb_synth::Sound> synth_sounds;
+std::vector<namb_synth::Loop> synth_loops;
+std::vector<namb_synth::Set> synth_sets;
+bool synth_lists_loaded = false;
+
+std::string synth_dir(int which) { return namb_paths::music() + (which == 0 ? "/Synth sounds" : which == 1 ? "/Synth loops" : "/Synth sets"); }
+std::string synth_file() { return namb_paths::config() + "/synth.json"; }
+
+template <class T, class Read>
+void synth_mine(int which, std::vector<T>& into, Read read)
+{
+  std::vector<T> mine;
+  std::error_code ec;
+  for (const auto& e : std::filesystem::directory_iterator(to_path(synth_dir(which)), ec))
+  {
+    if (e.path().extension() != ".json")
+      continue;
+    try
+    {
+      T x;
+      if (read(nlohmann::json::parse(read_file(to_utf8(e.path()))), x))
+      {
+        x.user = true;
+        x.group = "Mine";
+        x.file = to_utf8(e.path());
+        mine.push_back(x);
+      }
+    }
+    catch (...)
+    {
+    }
+  }
+  std::sort(mine.begin(), mine.end(), [](const auto& a, const auto& b) { return lower(a.name) < lower(b.name); });
+  into.insert(into.end(), mine.begin(), mine.end());
+}
+
+void load_synth_lists()
+{
+  synth_sounds.clear();
+  synth_loops.clear();
+  synth_sets.clear();
+  synth_mine(0, synth_sounds, namb_synth::sound_from_json);
+  synth_mine(1, synth_loops, namb_synth::loop_from_json);
+  synth_mine(2, synth_sets, namb_synth::set_from_json);
+  for (const auto& d : namb_synth::kSounds)
+    synth_sounds.push_back(namb_synth::sound_from(d));
+  for (const auto& d : namb_synth::kLoops)
+    synth_loops.push_back(namb_synth::loop_from(d));
+  for (const auto& d : namb_synth::kSets)
+    synth_sets.push_back(namb_synth::set_from(d));
+  synth_lists_loaded = true;
+}
+
+void synth_lists()
+{
+  if (!synth_lists_loaded)
+    load_synth_lists();
+}
+
+// Calls `f` with the list of `which` (0 sounds, 1 loops, 2 sets).
+template <class F>
+auto with_list(int which, F f)
+{
+  synth_lists();
+  return which == 0 ? f(synth_sounds) : which == 1 ? f(synth_loops) : f(synth_sets);
+}
+
+namb_synth::Machine& synth_now() { return g->synths[g->synth_part]; }
+
+double synth_get(int part, int f) { return g->p(synth_id(int(NAMB_P_SYNTH) + part * NAMB_SY_STRIDE + f)); }
+void synth_put(int part, int f, double v)
+{
+  g->params[synth_id(int(NAMB_P_SYNTH) + part * NAMB_SY_STRIDE + f)].store(namb_synth::tidy(f, v), std::memory_order_relaxed);
+}
+int synth_steps(int part) { return int(synth_get(part, namb_synth::Bars)) * 16; }
+
+namb_synth::Sound synth_sound_now(int part)
+{
+  namb_synth::Sound s;
+  s.name = g->synths[part].sound_name;
+  for (int f = 0; f < namb_synth::kFields; ++f)
+    s.v[f] = synth_get(part, f);
+  return s;
+}
+
+namb_synth::Loop synth_loop_now(int part)
+{
+  namb_synth::Loop l;
+  l.name = g->synths[part].loop_name;
+  l.key = int(synth_get(0, namb_synth::Key));
+  l.scale = int(synth_get(0, namb_synth::Scale));
+  for (int f = 0; f < namb_synth::kFields; ++f)
+    l.v[f] = synth_get(part, f);
+  l.notes = g->synths[part].get_notes();
+  return l;
+}
+
+namb_synth::Set synth_set_now()
+{
+  namb_synth::Set s;
+  s.name = g->synth_set;
+  s.key = int(synth_get(0, namb_synth::Key));
+  for (int k = 0; k < namb_synth::kParts; ++k)
+  {
+    s.part[k].sound = synth_sound_now(k);
+    s.part[k].loop = synth_loop_now(k);
+    for (int f = 0; f < namb_synth::kFields; ++f)
+      s.part[k].mix[f] = synth_get(k, f);
+  }
+  return s;
+}
+
+void synth_use(int part, const namb_synth::Sound& s)
+{
+  for (int f = 0; f < namb_synth::kFields; ++f)
+    if (namb_synth::is_sound(f))
+      synth_put(part, f, s.v[f]);
+  g->synths[part].sound_name = s.name;
+  g->synths[part].sound_edited = false;
+}
+
+// The loop alone, as it is: the key and the scale stay.
+void synth_use_notes(int part, const namb_synth::Loop& l)
+{
+  for (int f = 0; f < namb_synth::kFields; ++f)
+    if (namb_synth::is_loop(f))
+      synth_put(part, f, l.v[f]);
+  g->synths[part].set_notes(l.notes);
+  g->synths[part].loop_name = l.name;
+  g->synths[part].loop_edited = false;
+}
+
+// Picks a loop. The parts share the key and the scale, so when others play it moves into theirs.
+void synth_use(int part, namb_synth::Loop l)
+{
+  using namespace namb_synth;
+  bool alone = true;
+  for (int k = 0; k < kParts; ++k)
+    alone = alone && (k == part || synth_get(k, On) < 0.5 || g->synths[k].count.load() == 0);
+  if (alone)
+  {
+    if (l.key >= 0)
+      synth_put(0, Key, l.key);
+    synth_put(0, Scale, l.scale);
+  }
+  else if (const int to = int(synth_get(0, Scale)); to != l.scale)
+  {
+    for (auto& n : l.notes)
+      n.pitch = rescale(n.pitch, l.scale, to);
+    l.notes = tidy_notes(l.notes, l.bars() * 16);
+  }
+  synth_use_notes(part, l);
+}
+
+void synth_use(const namb_synth::Set& s)
+{
+  using namespace namb_synth;
+  if (s.key >= 0)
+    synth_put(0, Key, s.key);
+  synth_put(0, Scale, s.part[0].loop.scale);
+  for (int k = 0; k < kParts; ++k)
+  {
+    synth_use(k, s.part[k].sound);
+    synth_use_notes(k, s.part[k].loop);
+    for (int f = 0; f < kFields; ++f)
+      if (is_mix(f))
+        synth_put(k, f, s.part[k].mix[f]);
+  }
+  g->synth_set = s.name;
+  g->synth_set_edited = false;
+}
+
+// Remember the change, and send it to the plugin when this is a linked editor.
+void synth_changed(bool set_too = true)
+{
+  g->synth_dirty = true;
+  if (set_too)
+    g->synth_set_edited = true;
+  namb_link_note(NAMB_LINK_SYNTH, 0, 0, 0.0);
+}
+
+// A setting changed: the notes follow a new scale or length.
+void synth_param_set(int part, int f, double was, double value)
+{
+  using namespace namb_synth;
+  synth_put(part, f, value);
+  g->synth_dirty = true;
+  auto& m = g->synths[part];
+  if (is_sound(f))
+    m.sound_edited = true;
+  else if (is_loop(f))
+    m.loop_edited = true;
+  if (is_sound(f) || is_loop(f) || is_mix(f) || f == Key || f == Scale)
+    g->synth_set_edited = true;
+  if (f == Key || f == Scale)
+    for (auto& x : g->synths)
+      x.loop_edited = true;
+  if (f == Scale && int(was) != int(synth_get(0, Scale)))
+    for (int k = 0; k < kParts; ++k)
+    {
+      auto v = g->synths[k].get_notes();
+      for (auto& n : v)
+        n.pitch = rescale(n.pitch, int(was), int(synth_get(0, Scale)));
+      g->synths[k].set_notes(tidy_notes(v, synth_steps(k)));
+    }
+  if (f == Bars)
+    m.set_notes(tidy_notes(m.get_notes(), synth_steps(part)));
+  // No key stays down on a part the keyboard has left.
+  if (f == Keys)
+    for (auto& x : g->synths)
+      x.ui_hands.push({Hand::AllOff});
+}
+
+nlohmann::json synth_json(bool with_play)
+{
+  using namespace namb_synth;
+  nlohmann::json j = set_json(synth_set_now());
+  j["format"] = "namblood-synth";
+  j["set_edited"] = g->synth_set_edited;
+  for (int k = 0; k < kParts; ++k)
+  {
+    j["parts"][size_t(k)]["sound_edited"] = g->synths[k].sound_edited;
+    j["parts"][size_t(k)]["loop_edited"] = g->synths[k].loop_edited;
+  }
+  for (const int f : {int(Level), int(Route), int(Keys)})
+    j[kDefs[f].key] = synth_get(0, f);
+  if (with_play)
+    j["play"] = synth_get(0, Play);
+  return j;
+}
+
+void apply_synth_json(const nlohmann::json& given)
+{
+  using namespace namb_synth;
+  if (!given.is_object())
+    return;
+  const auto flag = [](const nlohmann::json& j, const char* k) { return j.contains(k) && j[k].is_boolean() && j[k].get<bool>(); };
+  Set s;
+  nlohmann::json j = given;
+  // From before there were three parts: that one is the first.
+  if (!j.contains("parts") && j.contains("sound") && j.contains("loop"))
+  {
+    j["parts"] = set_json(set_from(kSets[0]))["parts"];
+    for (auto& p : j["parts"])
+      p["on"] = 0;
+    j["parts"][0] = {{"sound", j["sound"]}, {"loop", j["loop"]}, {"on", 1}, {"sound_edited", flag(j, "sound_edited")}, {"loop_edited", flag(j, "loop_edited")}};
+    j["set_edited"] = true;
+    j["name"] = "New set";
+    if (j["loop"].is_object() && j["loop"].contains("key"))
+      j["key"] = j["loop"]["key"];
+  }
+  if (!set_from_json(j, s))
+    return;
+  synth_use(s);
+  g->synth_set_edited = flag(j, "set_edited");
+  for (int k = 0; k < kParts && size_t(k) < j["parts"].size(); ++k)
+  {
+    g->synths[k].sound_edited = flag(j["parts"][size_t(k)], "sound_edited");
+    g->synths[k].loop_edited = flag(j["parts"][size_t(k)], "loop_edited");
+  }
+  for (const int f : {int(Level), int(Route), int(Keys), int(Play)})
+    if (const char* k = kDefs[f].key; j.contains(k) && j[k].is_number())
+      synth_put(0, f, j[k].get<double>());
+}
+
+// Kept between launches as the drums are, and it never starts by itself.
+void save_synth_if_dirty()
+{
+  if (!g || !g->synth_dirty)
+    return;
+  g->synth_dirty = false;
+  if (!drums_standalone())
+    return;
+  std::error_code ec;
+  std::filesystem::create_directories(to_path(namb_paths::config()), ec);
+  std::ofstream(to_path(synth_file())) << synth_json(false).dump(2);
+}
+
+void load_synth()
+{
+  try
+  {
+    const std::string text = read_file(synth_file());
+    if (!text.empty())
+      apply_synth_json(nlohmann::json::parse(text));
+  }
+  catch (...)
+  {
+  }
+  g->synth_dirty = false;
+}
+
+uint32_t synth_dice()
+{
+  static uint32_t s = uint32_t(std::chrono::steady_clock::now().time_since_epoch().count());
+  s = s * 1664525u + 1013904223u;
+  return s ^ (s >> 15);
+}
+
+// The loops as a standard MIDI file: a track with the tempo, then one for each part that plays.
+std::string synth_midi_file()
+{
+  using namespace namb_synth;
+  constexpr int kPpq = 480;
+  const auto big = [](std::string& s, uint32_t v, int bytes) {
+    for (int i = bytes - 1; i >= 0; --i)
+      s.push_back(char(v >> (8 * i) & 0xFF));
+  };
+  const auto wait = [](std::string& s, uint32_t v) {
+    char b[5];
+    int n = 0;
+    do
+      b[n++] = char(v & 0x7F);
+    while (v >>= 7);
+    while (n > 1)
+      s.push_back(char(b[--n] | 0x80));
+    s.push_back(b[0]);
+  };
+  std::vector<std::string> tracks;
+  std::string head;
+  wait(head, 0);
+  head += "\xFF\x51\x03";
+  big(head, uint32_t(std::lround(60e6 / std::clamp(g->p(NAMB_P_DRUM_TEMPO), 20.0, 400.0))), 3);
+  wait(head, 0);
+  head += std::string("\xFF\x58\x04\x04\x02\x18\x08", 7);
+  tracks.push_back(head);
+  int longest = 16;
+  for (int k = 0; k < kParts; ++k)
+    if (synth_get(k, On) > 0.5)
+      longest = std::max(longest, synth_steps(k));
+  for (int k = 0; k < kParts; ++k)
+  {
+    const auto notes = g->synths[k].get_notes();
+    if (synth_get(k, On) < 0.5 || notes.empty())
+      continue;
+    struct Ev
+    {
+      int tick;
+      bool on;
+      int note, vel;
+    };
+    std::vector<Ev> evs;
+    const int low = 48 + int(synth_get(0, Key)) + 12 * int(synth_get(k, Octave)), steps = synth_steps(k);
+    // A shorter loop goes round as often as the longest one needs.
+    for (int from = 0; from < longest; from += steps)
+      for (const auto& n : notes)
+      {
+        const int note = std::clamp(low + n.pitch, 0, 127);
+        evs.push_back({(from + n.start) * kPpq / 4, true, note, n.vel});
+        evs.push_back({(from + n.start + n.len) * kPpq / 4, false, note, 0});
+      }
+    std::stable_sort(evs.begin(), evs.end(), [](const Ev& a, const Ev& b) { return a.tick != b.tick ? a.tick < b.tick : a.on < b.on; });
+    std::string t;
+    const std::string name = clean(g->synths[k].sound_name);
+    wait(t, 0);
+    t += "\xFF\x03";
+    wait(t, uint32_t(name.size()));
+    t += name;
+    int at = 0;
+    for (const auto& e : evs)
+    {
+      wait(t, uint32_t(e.tick - at));
+      at = e.tick;
+      t.push_back(char((e.on ? 0x90 : 0x80) | k));
+      t.push_back(char(e.note));
+      t.push_back(char(e.vel));
+    }
+    wait(t, uint32_t(longest * kPpq / 4 - at));
+    tracks.push_back(t);
+  }
+  std::string out = "MThd";
+  big(out, 6, 4);
+  big(out, 1, 2);
+  big(out, uint32_t(tracks.size()), 2);
+  big(out, kPpq, 2);
+  for (size_t i = 0; i < tracks.size(); ++i)
+  {
+    std::string t = tracks[i];
+    if (i == 0)
+      wait(t, 0);
+    t += std::string("\xFF\x2F\x00", 3);
+    out += "MTrk";
+    big(out, uint32_t(t.size()), 4);
+    out += t;
+  }
+  return out;
+}
+
+// Once round the longest loop, as it sounds with its effects, so that it can be looped: what rings
+// on from the time before is in it. An engine of its own plays it, so what is playing goes on.
+void synth_wav_file(const std::string& path)
+{
+  using namespace namb_synth;
+  auto rig = nlohmann::json::parse(state_json(""));
+  const bool through_rig = synth_get(0, Route) > 0.5;
+  // Only the blocks it plays through.
+  if (rig.contains("blocks") && rig["blocks"].is_array())
+  {
+    auto keep = nlohmann::json::array();
+    for (const auto& b : rig["blocks"])
+      if (const int row = b.value("row", 0); through_rig ? row < NAMB_ROWS : row == NAMB_SYNTH_ROW)
+        keep.push_back(b);
+    rig["blocks"] = keep;
+  }
+  rig["synth"] = synth_json(true);
+  int steps = 16;
+  for (int k = 0; k < kParts; ++k)
+    if (synth_get(k, On) > 0.5)
+      steps = std::max(steps, synth_steps(k));
+  const double bpm = std::clamp(g->p(NAMB_P_DRUM_TEMPO), 40.0, 240.0), swing = g->p(NAMB_P_DRUM_SWING);
+  const int drum_steps = g->drums.steps.load();
+  const auto frames = size_t(std::llround(steps * 0.25 * 60.0 / bpm * kRate));
+  // The run-up: long enough for every echo to be there.
+  const size_t before = std::min(frames, size_t(8 * kRate));
+  Engine* app = g;
+  midi_deaf.store(true);
+  { std::lock_guard<std::mutex> lock(midi_in_mu); } // whoever was in is out
+  void* own = namb_instance_new();
+  std::string error;
+  try
+  {
+    const std::string text = rig.dump();
+    if (namb_state_apply(reinterpret_cast<const uint8_t*>(text.data()), text.size()) != 0)
+      throw std::runtime_error(g->error);
+    g->params[int(NAMB_P_SYNTH) + Play] = 1;
+    g->params[int(NAMB_P_SYNTH) + Record] = 0;
+    g->params[NAMB_P_DRUM_PLAY] = 0;
+    g->params[NAMB_P_DRUM_SWING] = swing;
+    g->drums.steps.store(drum_steps);
+    constexpr int kBlock = 512;
+    if (namb_host_start(own, kRate, kBlock) != 0)
+      throw std::runtime_error("could not start");
+    ma_encoder enc;
+    const auto cfg = ma_encoder_config_init(ma_encoding_format_wav, ma_format_f32, 2, ma_uint32(kRate));
+    if (open_encoder(path, cfg, enc) != MA_SUCCESS)
+      throw std::runtime_error("cannot write " + path);
+    std::vector<float> quiet(kBlock, 0.0f), l(kBlock), r(kBlock), both(kBlock * 2);
+    const double per = bpm / (60.0 * kRate), from = steps * 0.25 - double(before) * per;
+    for (size_t at = 0; at < before + frames;)
+    {
+      const int n = int(std::min<size_t>(kBlock, (at < before ? before : before + frames) - at));
+      namb_host_transport(own, 1, from + double(at) * per, bpm);
+      namb_host_process(own, quiet.data(), l.data(), r.data(), n);
+      if (at >= before)
+      {
+        for (int i = 0; i < n; ++i)
+        {
+          both[size_t(i) * 2] = l[size_t(i)];
+          both[size_t(i) * 2 + 1] = r[size_t(i)];
+        }
+        ma_encoder_write_pcm_frames(&enc, both.data(), ma_uint64(n), nullptr);
+      }
+      at += size_t(n);
+    }
+    ma_encoder_uninit(&enc);
+  }
+  catch (const std::exception& ex)
+  {
+    error = ex.what();
+  }
+  namb_host_stop(own);
+  namb_instance_free(own);
+  g = app;
+  midi_deaf.store(false);
+  if (!error.empty())
+    throw std::runtime_error(error);
+}
+} // namespace
+
+int32_t namb_synth_part(int32_t part)
+{
+  if (namb_init() != 0 && g == nullptr)
+    return 0;
+  if (part >= 0 && part < namb_synth::kParts)
+    g->synth_part = part;
+  return g->synth_part;
+}
+
+uint64_t namb_synth_notes(uint8_t* buf, size_t cap) { return g ? copy_out(namb_synth::notes_text(synth_now().get_notes()), buf, cap) : 0; }
+
+void namb_synth_set_notes(const uint8_t* text, size_t len)
+{
+  if (namb_init() != 0 && g == nullptr)
+    return;
+  synth_now().set_notes(namb_synth::tidy_notes(namb_synth::notes_from_text(to_string(text, len)), synth_steps(g->synth_part)));
+  synth_now().loop_edited = true;
+  synth_changed();
+}
+
+uint64_t namb_synth_scales(uint8_t* buf, size_t cap)
+{
+  std::string s;
+  for (const auto& d : namb_synth::kScales)
+  {
+    s += std::string(d.name) + "\t";
+    for (int i = 0; i < d.n; ++i)
+      s += (i ? "," : "") + std::to_string(d.t[i]);
+    s += "\n";
+  }
+  return copy_out(s, buf, cap);
+}
+
+uint64_t namb_synth_list(int32_t which, uint8_t* buf, size_t cap)
+{
+  std::string s;
+  with_list(which, [&](const auto& list) {
+    for (const auto& x : list)
+      s += clean(x.group) + "\t" + clean(x.name) + "\t" + (x.user ? "1" : "0") + "\n";
+  });
+  return copy_out(s, buf, cap);
+}
+
+static const std::string& synth_name_now(int which) { return which == 0 ? synth_now().sound_name : which == 1 ? synth_now().loop_name : g->synth_set; }
+
+int32_t namb_synth_current(int32_t which)
+{
+  if (!g)
+    return -1;
+  return with_list(which, [&](const auto& list) {
+    for (size_t i = 0; i < list.size(); ++i)
+      if (list[i].name == synth_name_now(which))
+        return int32_t(i);
+    return int32_t(-1);
+  });
+}
+
+uint64_t namb_synth_name(int32_t which, uint8_t* buf, size_t cap) { return g ? copy_out(clean(synth_name_now(which)), buf, cap) : 0; }
+
+int32_t namb_synth_edited(int32_t which)
+{
+  return g && (which == 0 ? synth_now().sound_edited : which == 1 ? synth_now().loop_edited : g->synth_set_edited) ? 1 : 0;
+}
+
+int32_t namb_synth_pick(int32_t which, int32_t index)
+{
+  if (namb_init() != 0 && g == nullptr)
+    return -1;
+  synth_lists();
+  if (index < 0 || size_t(index) >= (which == 0 ? synth_sounds.size() : which == 1 ? synth_loops.size() : synth_sets.size()))
+    return -1;
+  if (which == 0)
+    synth_use(g->synth_part, synth_sounds[size_t(index)]);
+  else if (which == 1)
+    synth_use(g->synth_part, synth_loops[size_t(index)]);
+  else
+    synth_use(synth_sets[size_t(index)]);
+  synth_changed(which != 2);
+  return 0;
+}
+
+int32_t namb_synth_save(int32_t which, const uint8_t* name, size_t len)
+{
+  if (namb_init() != 0 && g == nullptr)
+    return -1;
+  std::string n = clean(to_string(name, len));
+  while (!n.empty() && std::isspace(static_cast<unsigned char>(n.back())))
+    n.pop_back();
+  while (!n.empty() && std::isspace(static_cast<unsigned char>(n.front())))
+    n.erase(n.begin());
+  if (n.empty())
+  {
+    set_error(which == 0 ? "Give the sound a name." : which == 1 ? "Give the loop a name." : "Give the set a name.");
+    return -1;
+  }
+  const bool taken = with_list(which, [&](const auto& list) {
+    for (const auto& x : list)
+      if (!x.user && lower(x.name) == lower(n))
+        return true;
+    return false;
+  });
+  if (taken)
+  {
+    set_error("\"" + n + "\" is a built-in one. Pick another name.");
+    return -1;
+  }
+  nlohmann::json j = which == 0   ? namb_synth::sound_json(synth_sound_now(g->synth_part))
+                     : which == 1 ? namb_synth::loop_json(synth_loop_now(g->synth_part))
+                                  : namb_synth::set_json(synth_set_now());
+  j["name"] = n;
+  try
+  {
+    std::error_code ec;
+    std::filesystem::create_directories(to_path(synth_dir(which)), ec);
+    const std::string file = synth_dir(which) + "/" + safe_name(n) + ".json";
+    std::ofstream out(to_path(file));
+    out << j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+    out.close();
+    if (!out)
+      throw std::runtime_error("could not write " + file);
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not save it: ") + ex.what());
+    return -1;
+  }
+  (which == 0 ? synth_now().sound_name : which == 1 ? synth_now().loop_name : g->synth_set) = n;
+  (which == 0 ? synth_now().sound_edited : which == 1 ? synth_now().loop_edited : g->synth_set_edited) = false;
+  load_synth_lists();
+  synth_changed(which != 2);
+  return namb_synth_current(which);
+}
+
+int32_t namb_synth_delete(int32_t which, int32_t index)
+{
+  const std::string file = with_list(which, [&](const auto& list) { return index >= 0 && size_t(index) < list.size() && list[size_t(index)].user ? list[size_t(index)].file : std::string(); });
+  if (file.empty())
+    return -1;
+  std::error_code ec;
+  std::filesystem::remove(to_path(file), ec);
+  load_synth_lists();
+  return ec ? -1 : 0;
+}
+
+void namb_synth_surprise(int32_t which)
+{
+  if (namb_init() != 0 && g == nullptr)
+    return;
+  auto& m = synth_now();
+  if (which == 0)
+  {
+    synth_use(g->synth_part, namb_synth::random_sound(synth_dice()));
+    m.sound_edited = true;
+  }
+  else
+  {
+    m.set_notes(namb_synth::random_notes(synth_dice(), int(synth_get(0, namb_synth::Scale)), synth_steps(g->synth_part) / 16));
+    m.loop_name = "Surprise";
+    m.loop_edited = true;
+  }
+  synth_changed();
+}
+
+void namb_synth_play_note(int32_t pitch)
+{
+  if (!g || pitch < 0 || pitch > namb_synth::kTopNote)
+    return;
+  synth_now().audition.store(pitch);
+  namb_link_note(NAMB_LINK_SYNTH_NOTE, pitch, g->synth_part, 0.0);
+}
+
+void namb_synth_key(int32_t note, int32_t vel)
+{
+  if (!g || note < 0 || note > 127)
+    return;
+  if (g->running)
+    synth_now().ui_hands.push({namb_synth::Hand::KeyDown, uint8_t(note), float(std::clamp(vel, 0, 127)) / 127.0f});
+  namb_link_note(NAMB_LINK_SYNTH_KEY, note, vel, double(g->synth_part));
+}
+
+int32_t namb_synth_take(void)
+{
+  if (!g)
+    return 0;
+  bool any = false;
+  for (int k = 0; k < namb_synth::kParts; ++k)
+  {
+    auto& m = g->synths[k];
+    std::vector<namb_synth::Note> v;
+    for (namb_synth::Take t; m.takes.pop(t);)
+    {
+      if (v.empty())
+        v = m.get_notes();
+      v.push_back(namb_synth::note_from(t, int(synth_get(0, namb_synth::Key)), synth_steps(k)));
+    }
+    if (v.empty())
+      continue;
+    m.set_notes(namb_synth::tidy_notes(v, synth_steps(k)));
+    m.loop_edited = true;
+    any = true;
+  }
+  if (any)
+    synth_changed();
+  return any ? 1 : 0;
+}
+
+int32_t namb_synth_export(int32_t kind, const uint8_t* path, size_t len)
+{
+  if (!g)
+    return -1;
+  const std::string file = to_string(path, len);
+  try
+  {
+    if (kind == 1)
+    {
+      synth_wav_file(file);
+      return 0;
+    }
+    std::ofstream out(to_path(file), std::ios::binary);
+    const std::string body = synth_midi_file();
+    out.write(body.data(), std::streamsize(body.size()));
+    out.close();
+    if (!out)
+      throw std::runtime_error("cannot write " + file);
+    return 0;
+  }
+  catch (const std::exception& ex)
+  {
+    set_error(std::string("Could not write the loop: ") + ex.what());
+    return -1;
+  }
+}
+
+uint64_t namb_synth_state(uint8_t* buf, size_t cap) { return g ? copy_out(synth_json(false).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), buf, cap) : 0; }
+
+int32_t namb_synth_state_apply(const uint8_t* text, size_t len)
+{
+  if (!g)
+    return -1;
+  try
+  {
+    const auto j = nlohmann::json::parse(to_string(text, len));
+    apply_synth_json(j);
+    synth_changed(false);
+    return 0;
+  }
+  catch (...)
+  {
+    return -1;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // MIDI control.
 
 namespace {
 
 std::string midi_file() { return namb_paths::config() + "/midi.json"; }
 
+void midi_note_maps(Engine& e);
+
 void midi_save(Engine& e)
 {
+  midi_note_maps(e);
   nlohmann::json j = {{"programs", e.midi.programs}, {"maps", nlohmann::json::array()}};
   {
     std::lock_guard<std::mutex> lock(e.midi.mu);
@@ -4782,13 +5683,13 @@ void midi_save(Engine& e)
       j["maps"].push_back({{"target", m.target}, {"kind", m.kind}, {"ch", m.ch}, {"num", m.num}, {"mode", m.mode}});
   }
   std::error_code ec;
-  std::filesystem::create_directories(std::filesystem::path(midi_file()).parent_path(), ec);
+  std::filesystem::create_directories(to_path(midi_file()).parent_path(), ec);
   const std::string tmp = midi_file() + ".tmp";
   {
-    std::ofstream f(tmp);
+    std::ofstream f(to_path(tmp));
     f << j.dump(2);
   }
-  std::filesystem::rename(tmp, midi_file(), ec);
+  std::filesystem::rename(to_path(tmp), to_path(midi_file()), ec);
   e.midi.version.fetch_add(1);
 }
 
@@ -4796,6 +5697,51 @@ std::string note_name(int n)
 {
   static const char* names[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
   return std::string(names[n % 12]) + std::to_string(n / 12 - 1);
+}
+
+// Which notes and controllers are mapped to something, for the audio thread: those don't play the synth.
+void midi_note_maps(Engine& e)
+{
+  uint64_t bits[2][16][2] = {};
+  {
+    std::lock_guard<std::mutex> lock(e.midi.mu);
+    for (const auto& m : e.midi.maps)
+      for (int ch = 0; ch < 16; ++ch)
+        if ((m.ch < 0 || m.ch == ch) && m.kind >= 0 && m.kind < 2)
+          bits[m.kind][ch][(m.num & 127) >> 6] |= 1ull << (m.num & 63);
+  }
+  for (int k = 0; k < 2; ++k)
+    for (int ch = 0; ch < 16; ++ch)
+      for (int w = 0; w < 2; ++w)
+        e.midi.mapped[k][ch][w].store(bits[k][ch][w], std::memory_order_relaxed);
+}
+
+// A MIDI keyboard plays the synth (the thread the message came on: the audio thread in a plugin).
+void midi_play(Engine& e, int status, int d1, int d2)
+{
+  using namb_synth::Hand;
+  const int part = int(e.p(int(NAMB_P_SYNTH) + namb_synth::Keys)) - 1;
+  if (part < 0 || part >= namb_synth::kParts || !e.running)
+    return;
+  const int type = status & 0xF0, ch = status & 15;
+  d1 &= 127;
+  d2 &= 127;
+  const auto mapped = [&](int kind) { return (e.midi.mapped[kind][ch][d1 >> 6].load(std::memory_order_relaxed) >> (d1 & 63) & 1) != 0; };
+  auto& to = e.synths[part].midi_hands;
+  if (type == 0x80 || (type == 0x90 && d2 == 0))
+    to.push({Hand::KeyDown, uint8_t(d1), 0.0f});
+  else if (type == 0x90)
+  {
+    // A key pressed to teach a mapping isn't played, nor one that already does something.
+    if (e.midi.learn.load() < 0 && !mapped(1))
+      to.push({Hand::KeyDown, uint8_t(d1), float(d2) / 127.0f});
+  }
+  else if (type == 0xE0)
+    to.push({Hand::Bend, 0, float((d1 | d2 << 7) - 8192) / 8192.0f});
+  else if (type == 0xB0 && (d1 == 120 || d1 == 123))
+    to.push({Hand::AllOff});
+  else if (type == 0xB0 && (d1 == 1 || d1 == 64) && !mapped(0))
+    to.push({d1 == 1 ? Hand::Wheel : Hand::Pedal, 0, float(d2) / 127.0f});
 }
 
 // One message, acted on (main thread, or CoreMIDI's).
@@ -4878,8 +5824,9 @@ int midi_act(Engine& e, int status, int d1, int d2)
     }
     else if (namb_midi::is_switch(t))
     {
-      const bool block = t >= NAMB_MIDI_BLOCK;
-      const double now = block ? namb_block_get(t - NAMB_MIDI_BLOCK, NAMB_B_ENABLED) : e.p(t);
+      const bool block = t >= NAMB_MIDI_BLOCK && t < NAMB_MIDI_TAP;
+      const int id = namb_midi::param_of(t);
+      const double now = block ? namb_block_get(t - NAMB_MIDI_BLOCK, NAMB_B_ENABLED) : e.p(id);
       double next = now;
       if (m.mode == 1)
         next = val >= 64 ? 1.0 : 0.0;
@@ -4890,20 +5837,37 @@ int midi_act(Engine& e, int status, int d1, int d2)
       if (block)
         namb_block_set(t - NAMB_MIDI_BLOCK, NAMB_B_ENABLED, next);
       else
-        namb_set_param(t, next);
+        namb_set_param(id, next);
     }
     else
     {
       double lo = 0, hi = 1;
       if (!namb_midi::range_of(t, lo, hi))
         continue;
-      namb_set_param(t, lo + (hi - lo) * double(val) / 127.0);
+      // A filter is swept evenly to the ear, not in hertz.
+      const double x = double(val) / 127.0;
+      namb_set_param(namb_midi::param_of(t), namb_midi::synth_field(t) == NAMB_SY_CUTOFF ? lo * std::pow(hi / lo, x) : lo + (hi - lo) * x);
     }
     ++done;
   }
   if (done > 0)
     e.midi.changes.fetch_add(1);
   return done;
+}
+
+// From a MIDI device, on whichever thread it comes.
+
+void midi_in(int status, int d1, int d2)
+{
+  if (midi_deaf.load())
+    return;
+  std::lock_guard<std::mutex> lock(midi_in_mu);
+  if (g == nullptr || midi_deaf.load())
+    return;
+  // As a plugin's editor: the DAW hears the keyboard itself.
+  if (!namb_linked())
+    midi_play(*g, status, d1, d2);
+  midi_act(*g, status, d1, d2);
 }
 
 // The app listens to every MIDI source there is, and to new ones as they come.
@@ -4957,7 +5921,7 @@ void midi_read(const MIDIPacketList* list, void*, void*)
         break;
       const int d1 = pk->data[b], d2 = need == 2 ? pk->data[b + 1] : 0;
       b = UInt16(b + need);
-      midi_act(*g, status, d1, d2);
+      midi_in(status, d1, d2);
     }
     pk = MIDIPacketNext(pk);
   }
@@ -5032,16 +5996,19 @@ void midi_thread()
     switch (ev->type)
     {
     case SND_SEQ_EVENT_CONTROLLER:
-      midi_act(*g, 0xB0 | (ev->data.control.channel & 15), int(ev->data.control.param) & 127, int(ev->data.control.value) & 127);
+      midi_in(0xB0 | (ev->data.control.channel & 15), int(ev->data.control.param) & 127, int(ev->data.control.value) & 127);
       break;
     case SND_SEQ_EVENT_PGMCHANGE:
-      midi_act(*g, 0xC0 | (ev->data.control.channel & 15), int(ev->data.control.value) & 127, 0);
+      midi_in(0xC0 | (ev->data.control.channel & 15), int(ev->data.control.value) & 127, 0);
+      break;
+    case SND_SEQ_EVENT_PITCHBEND:
+      midi_in(0xE0 | (ev->data.control.channel & 15), (int(ev->data.control.value) + 8192) & 127, (int(ev->data.control.value) + 8192) >> 7 & 127);
       break;
     case SND_SEQ_EVENT_NOTEON:
-      midi_act(*g, 0x90 | (ev->data.note.channel & 15), ev->data.note.note & 127, ev->data.note.velocity & 127);
+      midi_in(0x90 | (ev->data.note.channel & 15), ev->data.note.note & 127, ev->data.note.velocity & 127);
       break;
     case SND_SEQ_EVENT_NOTEOFF:
-      midi_act(*g, 0x80 | (ev->data.note.channel & 15), ev->data.note.note & 127, ev->data.note.velocity & 127);
+      midi_in(0x80 | (ev->data.note.channel & 15), ev->data.note.note & 127, ev->data.note.velocity & 127);
       break;
     case SND_SEQ_EVENT_PORT_START:
     case SND_SEQ_EVENT_PORT_EXIT:
@@ -5087,7 +6054,7 @@ void CALLBACK midi_in_proc(HMIDIIN, UINT msg, DWORD_PTR, DWORD_PTR p1, DWORD_PTR
     return;
   const int status = int(p1 & 0xFF), d1 = int((p1 >> 8) & 0x7F), d2 = int((p1 >> 16) & 0x7F);
   if (status >= 0x80 && status < 0xF0)
-    midi_act(*g, status, d1, d2);
+    midi_in(status, d1, d2);
 }
 
 void midi_connect_all()
@@ -5145,7 +6112,7 @@ void midi_load(Engine& e)
 {
   try
   {
-    std::ifstream f(midi_file());
+    std::ifstream f(to_path(midi_file()));
     if (!f)
       return;
     const auto j = nlohmann::json::parse(f);
@@ -5188,13 +6155,16 @@ uint64_t namb_midi_sources(uint8_t* buf, size_t cap)
 void namb_midi_event(int32_t status, int32_t d1, int32_t d2)
 {
   if (g)
-    midi_act(*g, status, d1, d2);
+    midi_in(status, d1, d2);
 }
 
 void namb_instance_midi(void* inst, int32_t status, int32_t d1, int32_t d2)
 {
   if (auto* e = static_cast<Engine*>(inst))
+  {
+    midi_play(*e, status, d1, d2);
     e->midi.ring.push(uint8_t(status), uint8_t(d1), uint8_t(d2));
+  }
 }
 
 int32_t namb_midi_pump(void)
@@ -5315,19 +6285,19 @@ void sounds_save()
     if (!u.files[l].empty())
       j[namb_drums::kFiles[l]] = u.files[l];
   std::error_code ec;
-  std::filesystem::create_directories(std::filesystem::path(sounds_file()).parent_path(), ec);
+  std::filesystem::create_directories(to_path(sounds_file()).parent_path(), ec);
   const std::string tmp = sounds_file() + ".tmp";
   {
-    std::ofstream f(tmp);
+    std::ofstream f(to_path(tmp));
     f << j.dump(2);
   }
-  std::filesystem::rename(tmp, sounds_file(), ec);
+  std::filesystem::rename(to_path(tmp), to_path(sounds_file()), ec);
   namb_link_note(NAMB_LINK_SOUNDS, 0, 0, 0.0);
 }
 
 bool is_audio(const std::filesystem::path& p)
 {
-  std::string ext = p.extension().string();
+  std::string ext = to_utf8(p.extension());
   for (auto& c : ext)
     c = char(std::tolower((unsigned char)c));
   return ext == ".wav" || ext == ".flac" || ext == ".mp3" || ext == ".aif" || ext == ".aiff";
@@ -5364,7 +6334,7 @@ void namb_drum_sound_clear(int32_t lane)
 
 int32_t namb_drum_sound_folder(const uint8_t* dir, size_t len)
 {
-  const std::filesystem::path root(std::string(reinterpret_cast<const char*>(dir), len));
+  const std::filesystem::path root = to_path(std::string(reinterpret_cast<const char*>(dir), len));
   std::vector<std::string> found[namb_drums::kLanes];
   std::error_code ec;
   for (auto it = std::filesystem::recursive_directory_iterator(root, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
@@ -5372,11 +6342,11 @@ int32_t namb_drum_sound_folder(const uint8_t* dir, size_t len)
     if (!it->is_regular_file() || !is_audio(it->path()))
       continue;
     // The file's name, or the folder it is in ("Snare/01.wav").
-    int lane = namb_drums::lane_for_name(it->path().filename().string());
+    int lane = namb_drums::lane_for_name(to_utf8(it->path().filename()));
     if (lane < 0)
-      lane = namb_drums::lane_for_name(it->path().parent_path().filename().string());
+      lane = namb_drums::lane_for_name(to_utf8(it->path().parent_path().filename()));
     if (lane >= 0 && found[lane].size() < 16)
-      found[lane].push_back(it->path().string());
+      found[lane].push_back(to_utf8(it->path()));
   }
   int n = 0;
   for (int l = 0; l < namb_drums::kLanes; ++l)
@@ -5412,7 +6382,7 @@ void namb_drum_sounds_reload(void)
   std::vector<std::string> want[namb_drums::kLanes];
   try
   {
-    std::ifstream f(sounds_file());
+    std::ifstream f(to_path(sounds_file()));
     if (f)
     {
       const auto j = nlohmann::json::parse(f);

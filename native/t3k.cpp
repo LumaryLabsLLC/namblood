@@ -663,17 +663,17 @@ std::string download(const std::string& url, const std::string& folder, const st
     if (e.size() <= 6)
       ext = e;
   }
-  std::filesystem::path dir = std::filesystem::path(namb_paths::music()) / "TONE3000" / safe_name(folder);
+  std::filesystem::path dir = namb_paths::to_path(namb_paths::music() + "/TONE3000/" + safe_name(folder));
   std::filesystem::create_directories(dir);
   std::string base = safe_name(name);
   if (base.size() >= ext.size() && base.compare(base.size() - ext.size(), ext.size(), ext) == 0)
     base.resize(base.size() - ext.size());
-  std::filesystem::path file = dir / (base + ext);
+  std::filesystem::path file = dir / namb_paths::to_path(base + ext);
   std::ofstream f(file, std::ios::binary);
   f.write(r.body.data(), std::streamsize(r.body.size()));
   if (!f)
-    throw Fail("Could not save " + file.string());
-  return "F\t" + file.string() + "\n";
+    throw Fail("Could not save " + namb_paths::to_utf8(file));
+  return "F\t" + namb_paths::to_utf8(file) + "\n";
 }
 
 template <class F>
@@ -695,7 +695,7 @@ int32_t start(F work)
     catch (const std::exception& e)
     {
       ok = false;
-      err = e.what();
+      err = namb_paths::message(e.what());
     }
     State& s = st();
     {
@@ -844,7 +844,7 @@ void work()
     {
       const std::string path = cache_path(url);
       std::string bytes;
-      std::ifstream in(path, std::ios::binary);
+      std::ifstream in(namb_paths::to_path(path), std::ios::binary);
       if (in)
         bytes.assign(std::istreambuf_iterator<char>(in), {});
       if (bytes.empty())
@@ -854,8 +854,8 @@ void work()
         {
           bytes = r.body;
           std::error_code ec;
-          std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-          std::ofstream(path, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
+          std::filesystem::create_directories(namb_paths::to_path(path).parent_path(), ec);
+          std::ofstream(namb_paths::to_path(path), std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
         }
       }
       ok = !bytes.empty() && decode(bytes, rgba);
@@ -932,7 +932,7 @@ int32_t t3k_reveal_folder(int32_t which)
   if (p.empty())
     return -1;
   std::error_code ec;
-  std::filesystem::create_directories(p, ec);
+  std::filesystem::create_directories(namb_paths::to_path(p), ec);
   return t3k_plat::open_folder(p) ? 0 : -1;
 }
 
@@ -940,10 +940,10 @@ int64_t t3k_folder_bytes(int32_t which)
 {
   const std::string p = app_folder(which);
   std::error_code ec;
-  if (p.empty() || !std::filesystem::is_directory(p, ec))
+  if (p.empty() || !std::filesystem::is_directory(namb_paths::to_path(p), ec))
     return 0;
   int64_t total = 0;
-  for (auto it = std::filesystem::recursive_directory_iterator(p, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+  for (auto it = std::filesystem::recursive_directory_iterator(namb_paths::to_path(p), ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
     if (it->is_regular_file(ec))
       total += int64_t(it->file_size(ec));
   return total;
@@ -953,9 +953,9 @@ int32_t t3k_clear_photo_cache(void)
 {
   const std::string p = app_folder(3);
   std::error_code ec;
-  if (!std::filesystem::is_directory(p, ec))
+  if (!std::filesystem::is_directory(namb_paths::to_path(p), ec))
     return 0;
-  for (auto it = std::filesystem::directory_iterator(p, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+  for (auto it = std::filesystem::directory_iterator(namb_paths::to_path(p), ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
     if (it->is_regular_file(ec))
       std::filesystem::remove(it->path(), ec);
   return 0;
@@ -966,7 +966,7 @@ int64_t t3k_app_icon(uint8_t* buf, size_t cap)
   std::string path = t3k_plat::app_icon_path();
   if (path.empty())
     path = "icon/NAM-Blood-icon.png"; // running from the source tree
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(namb_paths::to_path(path), std::ios::binary);
   if (!in)
     return -1;
   const std::string bytes((std::istreambuf_iterator<char>(in)), {});

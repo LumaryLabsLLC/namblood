@@ -30,6 +30,8 @@
 #include <thread>
 #include <vector>
 
+#include "namb_paths.h"
+
 namespace namb_drums
 {
 
@@ -126,31 +128,40 @@ inline std::string find_asset_dir(const std::string& name, const char* probe, co
   {
     const fs::path dir = bin.parent_path();
 #if defined(__APPLE__)
-    tries.push_back((dir.parent_path() / "Resources" / name).string());
+    tries.push_back(namb_paths::to_utf8(dir.parent_path() / "Resources" / name));
 #else
-    tries.push_back((dir / name).string());
-    tries.push_back((dir.parent_path() / "share" / "nam-blood" / name).string());
-    tries.push_back((dir.parent_path() / "Resources" / name).string()); // a VST3 bundle's Contents/Resources
+    tries.push_back(namb_paths::to_utf8(dir / name));
+    tries.push_back(namb_paths::to_utf8(dir.parent_path() / "share" / "nam-blood" / name));
+    tries.push_back(namb_paths::to_utf8(dir.parent_path() / "Resources" / name)); // a VST3 bundle's Contents/Resources
 #endif
   }
-  if (const char* env = std::getenv(env_name))
+  if (const std::string env = namb_paths::env(env_name); !env.empty())
     tries.push_back(env);
 #ifdef NAMB_ASSETS_DIR
   tries.push_back(std::string(NAMB_ASSETS_DIR) + "/" + name);
 #endif
   for (const auto& t : tries)
-    if (fs::exists(fs::path(t) / probe, ec))
+    if (fs::exists(namb_paths::to_path(t) / probe, ec))
       return t;
   return "";
 }
 
 inline std::string find_kit_dir() { return find_asset_dir("drums", "kick_1_1.flac", "NAMB_DRUMS_DIR"); }
 
+inline ma_result open_decoder(const std::string& path, const ma_decoder_config& cfg, ma_decoder& dec)
+{
+#ifdef _WIN32
+  return ma_decoder_init_file_w(namb_paths::to_path(path).c_str(), &cfg, &dec);
+#else
+  return ma_decoder_init_file(path.c_str(), &cfg, &dec);
+#endif
+}
+
 inline bool decode_hit(const std::string& path, Hit& out)
 {
   ma_decoder_config cfg = ma_decoder_config_init(ma_format_s16, 2, ma_uint32(kRate));
   ma_decoder dec;
-  if (ma_decoder_init_file(path.c_str(), &cfg, &dec) != MA_SUCCESS)
+  if (open_decoder(path, cfg, dec) != MA_SUCCESS)
     return false;
   std::vector<int16_t> data;
   int16_t buf[4096 * 2];
@@ -289,7 +300,7 @@ inline void kit_ensure()
     nlohmann::json loud = nlohmann::json::object();
     try
     {
-      std::ifstream f(k.dir + "/kit.json");
+      std::ifstream f(namb_paths::to_path(k.dir + "/kit.json"));
       if (f)
         loud = nlohmann::json::parse(f).value("loudness", nlohmann::json::object());
     }
@@ -305,7 +316,7 @@ inline void kit_ensure()
           Hit h;
           const std::string stem = std::string(kFiles[lane]) + "_" + std::to_string(layer + 1) + "_" + std::to_string(rr);
           const std::string f = k.dir + "/" + stem + ".flac";
-          if (std::filesystem::exists(f) && decode_hit(f, h))
+          if (std::filesystem::exists(namb_paths::to_path(f)) && decode_hit(f, h))
           {
             if (loud.contains(stem) && loud[stem].is_number())
               h.lufs = loud[stem].get<double>();

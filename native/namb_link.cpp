@@ -7,11 +7,16 @@
 //                     {"t":"state","rig":{...}}          the whole rig, after each finished change
 //                     {"t":"d","drums":{...}}           the drum pattern, after each edit
 //                     {"t":"f"}                          play a drum fill
+//                     {"t":"sy","synth":{...}}          the synth's sound and loop, after each edit
+//                     {"t":"sn","p":P,"part":K}         play one note of the synth, on part K
+//                     {"t":"sk","n":N,"v":V,"part":K}   a key of the synth down, or up (V 0)
 //                     {"t":"h","l":L,"v":V}             play one drum hit
 //                     {"t":"pw","i":I}                   watch the pedal in block I (-1: none)
-//   plugin -> editor  {"t":"hi","host":"..."}            on connect, then the rig as "state"
+//   plugin -> editor  {"t":"hi","host":"..."}            on connect, then the rig as "state"; with
+//                                                        "synth":1 it is the synth instrument
 //                     {"t":"state","rig":{...}}          the rig, when the DAW loads a project
 //                     {"t":"p","id":N,"v":x}            automation moved a master parameter
+//                     {"t":"sy","synth":{...}}          the synth, when playing was recorded into it
 //                     {"t":"m",...}                      meters, about 20 times a second
 //                     {"t":"pl","d":"..."}               the watched pedal as it plays, as often
 //                     {"t":"front"}                      bring the editor's window forward
@@ -19,30 +24,6 @@
 // arrives in namb_link_poll, without sending it back.
 
 #include "namb.h"
-
-#ifdef _WIN32
-// The plugin and its link are macOS and Linux for now: on Windows the app is never linked.
-#include <cstring>
-extern "C" {
-int32_t namb_link_connect(const uint8_t*, size_t) { return -1; }
-int32_t namb_linked(void) { return 0; }
-uint64_t namb_link_arg(uint8_t*, size_t) { return 0; }
-int32_t namb_link_poll(void) { return 0; }
-void namb_link_note(int32_t, int32_t, int32_t, double) {}
-int32_t namb_link_remote_meter(int32_t, double*) { return 0; }
-int64_t namb_link_remote_live(uint8_t*, size_t) { return -1; }
-uint64_t namb_link_host(uint8_t*, size_t) { return 0; }
-void* namb_link_serve(void*, void (*)(void*), void*, const char*) { return nullptr; }
-void namb_link_close(void*) {}
-uint64_t namb_link_path(void*, uint8_t*, size_t) { return 0; }
-int32_t namb_link_clients(void*) { return 0; }
-int32_t namb_link_pump(void*) { return 0; }
-void namb_link_push_state(void*) {}
-void namb_link_push_param(void*, int32_t, double) {}
-void namb_link_push_preset(void*, int32_t) {}
-void namb_link_front(void*) {}
-}
-#else
 
 #include <atomic>
 #include <chrono>
@@ -54,33 +35,130 @@ void namb_link_front(void*) {}
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+// Windows has the same sockets with a path (AF_UNIX), since Windows 10 1803.
+#include <winsock2.h>
+#include <afunix.h>
+#include <shellapi.h>
+#include <windows.h>
+#else
+#include <cerrno>
 #include <fcntl.h>
+#include <fstream>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
-#include <cerrno>
-#include <fstream>
+#endif
 #ifdef __APPLE__
 #include <crt_externs.h>
 #endif
 
 #include "json.hpp"
+#include "namb_paths.h"
 
 namespace
 {
 using nlohmann::json;
 
-ssize_t sock_write(int fd, const void* p, size_t n)
+// ---------------------------------------------------------------------------
+// Sockets, the same on every system. -1 is none.
+
+#ifdef _WIN32
+using Sock = intptr_t;
+constexpr size_t kMaxPath = UNIX_PATH_MAX;
+
+// Winsock has to be started once in the process; it stays on.
+bool sock_begin()
+{
+  static const bool ok = [] {
+    WSADATA d;
+    return WSAStartup(MAKEWORD(2, 2), &d) == 0;
+  }();
+  return ok;
+}
+
+long sock_read(Sock s, void* p, size_t n) { return ::recv(SOCKET(s), static_cast<char*>(p), int(n), 0); }
+long sock_write(Sock s, const void* p, size_t n) { return ::send(SOCKET(s), static_cast<const char*>(p), int(std::min<size_t>(n, 1u << 20)), 0); }
+void sock_close(Sock s) { ::closesocket(SOCKET(s)); }
+bool sock_wait() { return WSAGetLastError() == WSAEWOULDBLOCK; }
+bool sock_again() { return WSAGetLastError() == WSAEINTR; }
+int sock_poll(pollfd* f, int n, int ms) { return ::WSAPoll(f, ULONG(n), ms); }
+
+void sock_no_wait(Sock s)
+{
+  u_long on = 1;
+  ::ioctlsocket(SOCKET(s), FIONBIO, &on);
+}
+
+void sock_unlink(const std::string& path) { ::DeleteFileW(namb_paths::to_path(path).c_str()); }
+
+int process_id() { return int(::GetCurrentProcessId()); }
+
+// Folders to put a socket in, best first: the temporary folder, by its short name in case the long
+// one leaves too little of the 107 bytes a socket's path may have, then one every PC has.
+std::vector<std::string> sock_dirs()
+{
+  std::vector<std::string> dirs;
+  wchar_t dir[MAX_PATH + 1] = {}, brief[MAX_PATH + 1] = {};
+  if (::GetTempPathW(MAX_PATH, dir) > 0)
+  {
+    dirs.push_back(namb_paths::narrow(dir));
+    if (const DWORD n = ::GetShortPathNameW(dir, brief, MAX_PATH); n > 0 && n < MAX_PATH)
+      dirs.push_back(namb_paths::narrow(brief));
+  }
+  wchar_t data[MAX_PATH + 1] = {};
+  if (const DWORD n = ::GetEnvironmentVariableW(L"ProgramData", data, MAX_PATH); n > 0 && n < MAX_PATH)
+    dirs.push_back(namb_paths::narrow(data) + "\\");
+  return dirs;
+}
+#else
+using Sock = int;
+constexpr size_t kMaxPath = sizeof(sockaddr_un::sun_path);
+
+bool sock_begin() { return true; }
+long sock_read(Sock s, void* p, size_t n) { return long(::read(s, p, n)); }
+
+long sock_write(Sock s, const void* p, size_t n)
 {
 #ifdef MSG_NOSIGNAL
-  return ::send(fd, p, n, MSG_NOSIGNAL);
+  return long(::send(s, p, n, MSG_NOSIGNAL));
 #else
-  return ::write(fd, p, n);
+  return long(::write(s, p, n));
 #endif
 }
 
-bool write_line(int fd, const std::string& line)
+void sock_close(Sock s) { ::close(s); }
+bool sock_wait() { return errno == EAGAIN || errno == EWOULDBLOCK; }
+bool sock_again() { return errno == EINTR; }
+int sock_poll(pollfd* f, int n, int ms) { return ::poll(f, nfds_t(n), ms); }
+void sock_no_wait(Sock s) { ::fcntl(s, F_SETFL, ::fcntl(s, F_GETFL) | O_NONBLOCK); }
+void sock_unlink(const std::string& path) { ::unlink(path.c_str()); }
+int process_id() { return int(::getpid()); }
+
+std::vector<std::string> sock_dirs()
+{
+  const char* tmp = std::getenv("TMPDIR");
+  std::string dir = tmp && *tmp ? tmp : "/tmp/";
+  if (dir.back() != '/')
+    dir.push_back('/');
+  return {dir, "/tmp/"};
+}
+#endif
+
+Sock sock_open() { return sock_begin() ? Sock(::socket(AF_UNIX, SOCK_STREAM, 0)) : Sock(-1); }
+
+bool sock_address(const std::string& path, sockaddr_un& addr)
+{
+  addr = {};
+  addr.sun_family = AF_UNIX;
+  if (path.empty() || path.size() >= kMaxPath)
+    return false;
+  std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+  return true;
+}
+
+bool write_line(Sock fd, const std::string& line)
 {
   if (fd < 0)
     return false;
@@ -89,7 +167,7 @@ bool write_line(int fd, const std::string& line)
   size_t off = 0;
   while (off < out.size())
   {
-    const ssize_t n = sock_write(fd, out.data() + off, out.size() - off);
+    const long n = sock_write(fd, out.data() + off, out.size() - off);
     if (n <= 0)
       return false;
     off += size_t(n);
@@ -98,7 +176,7 @@ bool write_line(int fd, const std::string& line)
 }
 
 // A peer that went away must not kill the DAW with SIGPIPE.
-void quiet_pipe(int fd)
+void quiet_pipe(Sock fd)
 {
 #ifdef SO_NOSIGPIPE
   int one = 1;
@@ -109,11 +187,11 @@ void quiet_pipe(int fd)
 }
 
 // Splits what arrived into lines; returns false when the peer closed.
-bool read_lines(int fd, std::string& pending, std::vector<std::string>& lines)
+bool read_lines(Sock fd, std::string& pending, std::vector<std::string>& lines)
 {
   char buf[16384];
-  const ssize_t n = ::read(fd, buf, sizeof(buf));
-  if (n < 0 && (errno == EAGAIN || errno == EINTR))
+  const long n = sock_read(fd, buf, sizeof(buf));
+  if (n < 0 && (sock_wait() || sock_again()))
     return true;
   if (n <= 0)
     return false;
@@ -151,10 +229,17 @@ std::string state_line()
   return std::string("{\"t\":\"state\",\"rig\":") + rig.dump() + "}";
 }
 
+std::string synth_line()
+{
+  std::string d(size_t(namb_synth_state(nullptr, 0)), '\0');
+  namb_synth_state(reinterpret_cast<uint8_t*>(d.data()), d.size());
+  return std::string("{\"t\":\"sy\",\"synth\":") + (d.empty() ? "{}" : d) + "}";
+}
+
 std::string drums_line()
 {
-  std::string d(64 * 1024, '\0');
-  d.resize(size_t(namb_drum_state(reinterpret_cast<uint8_t*>(d.data()), d.size())));
+  std::string d(size_t(namb_drum_state(nullptr, 0)), '\0');
+  namb_drum_state(reinterpret_cast<uint8_t*>(d.data()), d.size());
   json j;
   try
   {
@@ -172,14 +257,15 @@ std::string drums_line()
 
 struct Client
 {
-  int fd = -1;
+  Sock fd = -1;
   std::mutex send_mu, in_mu;
   std::deque<std::string> inbox;
   std::atomic<bool> closed{false};
   std::thread reader;
-  std::atomic<double> meters[16];
+  std::atomic<double> meters[NAMB_M_COUNT];
   std::string live; // the watched pedal, under in_mu
   std::string host;
+  bool synth = false; // the plugin is the synth instrument
 };
 
 Client* client = nullptr;
@@ -203,8 +289,9 @@ struct Server
   void (*wake)(void*) = nullptr;
   void* ctx = nullptr;
   std::string host, path;
-  int listen_fd = -1;
-  std::atomic<int> client_fd{-1};
+  bool synth = false; // hosts the synth instrument
+  Sock listen_fd = -1;
+  std::atomic<Sock> client_fd{-1};
   std::mutex send_mu, in_mu;
   std::deque<std::string> inbox;
   std::atomic<bool> stop{false};
@@ -216,24 +303,24 @@ struct Server
 
   void drop_client_locked()
   {
-    const int fd = client_fd.exchange(-1);
+    const Sock fd = client_fd.exchange(-1);
     if (fd >= 0)
-      ::close(fd);
+      sock_close(fd);
     outbuf.clear();
   }
 
   void flush_locked()
   {
-    const int fd = client_fd.load();
+    const Sock fd = client_fd.load();
     size_t off = 0;
     while (fd >= 0 && off < outbuf.size())
     {
-      const ssize_t n = sock_write(fd, outbuf.data() + off, outbuf.size() - off);
+      const long n = sock_write(fd, outbuf.data() + off, outbuf.size() - off);
       if (n > 0)
         off += size_t(n);
-      else if (n < 0 && errno == EINTR)
+      else if (n < 0 && sock_again())
         continue;
-      else if (n < 0 && errno == EAGAIN)
+      else if (n < 0 && sock_wait())
         break;
       else
       {
@@ -293,30 +380,38 @@ struct Server
       had_client = has_client;
       pollfd fds[2];
       int nfds = 0;
-      fds[nfds++] = {listen_fd, POLLIN, 0};
-      const int cfd = client_fd.load();
+      fds[nfds].fd = decltype(pollfd::fd)(listen_fd);
+      fds[nfds].events = POLLIN;
+      fds[nfds++].revents = 0;
+      const Sock cfd = client_fd.load();
       if (cfd >= 0)
-        fds[nfds++] = {cfd, short(POLLIN | (backlog() ? POLLOUT : 0)), 0};
-      const int r = ::poll(fds, nfds_t(nfds), 50);
+      {
+        fds[nfds].fd = decltype(pollfd::fd)(cfd);
+        fds[nfds].events = short(POLLIN | (backlog() ? POLLOUT : 0));
+        fds[nfds++].revents = 0;
+      }
+      const int r = sock_poll(fds, nfds, 50);
       if (stop.load())
         break;
       if (r > 0 && (fds[0].revents & POLLIN))
       {
-        const int fd = ::accept(listen_fd, nullptr, nullptr);
+        const Sock fd = Sock(::accept(decltype(pollfd::fd)(listen_fd), nullptr, nullptr));
         if (fd >= 0)
         {
           quiet_pipe(fd);
-          ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+          sock_no_wait(fd);
           {
             // A new editor replaces the old one.
             std::lock_guard<std::mutex> lock(send_mu);
-            const int old = client_fd.exchange(fd);
+            const Sock old = client_fd.exchange(fd);
             if (old >= 0)
-              ::close(old);
+              sock_close(old);
             outbuf.clear();
           }
           pending.clear();
           json hi = {{"t", "hi"}, {"host", host}};
+          if (synth)
+            hi["synth"] = 1;
           send(hi.dump());
           queue("{\"t\":\"hello\"}");
         }
@@ -324,10 +419,10 @@ struct Server
       if (nfds > 1 && fds[1].revents & (POLLIN | POLLHUP | POLLERR))
       {
         std::vector<std::string> lines;
-        if (!read_lines(fds[1].fd, pending, lines))
+        if (!read_lines(cfd, pending, lines))
         {
           std::lock_guard<std::mutex> lock(send_mu);
-          if (client_fd.load() == fds[1].fd)
+          if (client_fd.load() == cfd)
             drop_client_locked();
         }
         for (auto& l : lines)
@@ -336,7 +431,7 @@ struct Server
       if (nfds > 1 && (fds[1].revents & POLLOUT))
       {
         std::lock_guard<std::mutex> lock(send_mu);
-        if (client_fd.load() == fds[1].fd)
+        if (client_fd.load() == cfd)
           flush_locked();
       }
       const auto now = std::chrono::steady_clock::now();
@@ -358,6 +453,11 @@ struct Server
                   {"tl", namb_instance_meter(inst, NAMB_M_TUNER_DB)},
                   {"mb", namb_instance_meter(inst, NAMB_M_METRO_BEAT)},
                   {"mv", namb_instance_meter(inst, NAMB_M_MIDI_VERSION)}};
+        // The synth's parts, four readings each.
+        json parts = json::array();
+        for (int k = 0; k < 4 * NAMB_SY_PARTS; ++k)
+          parts.push_back(namb_instance_meter(inst, NAMB_M_SYNTH_POS + k));
+        m["sm"] = std::move(parts);
         send(m.dump(), true);
         std::vector<uint8_t> live(8192);
         const size_t n = std::min(size_t(namb_instance_pedal_live(inst, live.data(), live.size())), live.size());
@@ -387,18 +487,16 @@ int32_t namb_link_connect(const uint8_t* path, size_t len)
   if (client != nullptr)
     return 0;
   const std::string p(reinterpret_cast<const char*>(path), len);
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  if (p.size() >= sizeof(addr.sun_path))
+  sockaddr_un addr;
+  if (!sock_address(p, addr))
     return -1;
-  std::memcpy(addr.sun_path, p.c_str(), p.size() + 1);
-  const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  const Sock fd = sock_open();
   if (fd < 0)
     return -1;
   quiet_pipe(fd);
-  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
+  if (::connect(decltype(pollfd::fd)(fd), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
   {
-    ::close(fd);
+    sock_close(fd);
     return -1;
   }
   client = new Client();
@@ -407,6 +505,8 @@ int32_t namb_link_connect(const uint8_t* path, size_t len)
     m.store(0.0);
   client->meters[NAMB_M_IN_DB].store(-180.0);
   client->meters[NAMB_M_DRUM_POS].store(-1.0);
+  for (int part = 0; part < NAMB_SY_PARTS; ++part)
+    client->meters[NAMB_M_SYNTH_POS + part * 4].store(-1.0);
   client->meters[NAMB_M_OUT_DB].store(-180.0);
   client->reader = std::thread([c = client] {
     std::string pending;
@@ -441,6 +541,10 @@ int32_t namb_link_connect(const uint8_t* path, size_t len)
             c->meters[NAMB_M_TUNER_DB].store(m.contains("tl") ? num(m, "tl") : -120.0);
             c->meters[NAMB_M_METRO_BEAT].store(m.contains("mb") ? num(m, "mb") : -1.0);
             c->meters[NAMB_M_MIDI_VERSION].store(m.contains("mv") ? num(m, "mv") : 0.0);
+            if (const auto sm = m.find("sm"); sm != m.end() && sm->is_array())
+              for (size_t k = 0; k < std::min<size_t>(sm->size(), 4 * NAMB_SY_PARTS); ++k)
+                if ((*sm)[k].is_number())
+                  c->meters[NAMB_M_SYNTH_POS + k].store((*sm)[k].get<double>());
           }
           catch (...)
           {
@@ -478,6 +582,14 @@ uint64_t namb_link_arg(uint8_t* buf, size_t cap)
   char** argv = *_NSGetArgv();
   for (int i = 0; i < argc; ++i)
     args.emplace_back(argv[i]);
+#elif defined(_WIN32)
+  int argc = 0;
+  if (LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc))
+  {
+    for (int i = 0; i < argc; ++i)
+      args.push_back(namb_paths::narrow(argv[i]));
+    ::LocalFree(argv);
+  }
 #else
   std::ifstream cmdline("/proc/self/cmdline", std::ios::binary);
   for (std::string a; std::getline(cmdline, a, '\0');)
@@ -525,8 +637,17 @@ int32_t namb_link_poll(void)
         namb_set_param(int32_t(num(m, "id")), num(m, "v"));
         bits |= 1;
       }
+      else if (t == "sy" && m.contains("synth"))
+      {
+        const std::string d = m["synth"].dump();
+        if (namb_synth_state_apply(reinterpret_cast<const uint8_t*>(d.data()), d.size()) == 0)
+          bits |= 8;
+      }
       else if (t == "hi")
+      {
         client->host = m.value("host", "");
+        client->synth = int(num(m, "synth")) != 0;
+      }
       else if (t == "front")
         bits |= 4;
       else if (t == "pc")
@@ -553,6 +674,9 @@ void namb_link_note(int32_t kind, int32_t a, int32_t b, double value)
     case NAMB_LINK_ROUTE: client_send(json({{"t", "r"}, {"id", a}, {"v", value}}).dump()); break;
     case NAMB_LINK_STATE: client_send(state_line()); break;
     case NAMB_LINK_DRUMS: client_send(drums_line()); break;
+    case NAMB_LINK_SYNTH: client_send(synth_line()); break;
+    case NAMB_LINK_SYNTH_NOTE: client_send(json({{"t", "sn"}, {"p", a}, {"part", b}}).dump()); break;
+    case NAMB_LINK_SYNTH_KEY: client_send(json({{"t", "sk"}, {"n", a}, {"v", b}, {"part", int(value)}}).dump()); break;
     case NAMB_LINK_DRUM_FILL: client_send("{\"t\":\"f\"}"); break;
     case NAMB_LINK_DRUM_HIT: client_send(json({{"t", "h"}, {"l", a}, {"v", b}}).dump()); break;
     case NAMB_LINK_MIDI: client_send("{\"t\":\"mr\"}"); break;
@@ -573,8 +697,13 @@ void namb_link_note(int32_t kind, int32_t a, int32_t b, double value)
 
 int32_t namb_link_remote_meter(int32_t id, double* out)
 {
-  if (client == nullptr || id < 0 || id >= 16)
+  if (client == nullptr || id < 0 || id >= NAMB_M_COUNT)
     return 0;
+  if (id >= NAMB_M_SYNTH_POS && id < NAMB_M_SYNTH_POS + 4 * NAMB_SY_PARTS)
+  {
+    *out = client->meters[id].load();
+    return 1;
+  }
   switch (id)
   {
     case NAMB_M_IN_DB:
@@ -605,6 +734,8 @@ int64_t namb_link_remote_live(uint8_t* buf, size_t cap)
   return int64_t(client->live.size());
 }
 
+int32_t namb_link_wants_synth(void) { return client != nullptr && client->synth ? 1 : 0; }
+
 uint64_t namb_link_host(uint8_t* buf, size_t cap)
 {
   if (client == nullptr)
@@ -625,23 +756,26 @@ void* namb_link_serve(void* inst, void (*wake)(void*), void* ctx, const char* ho
   s->wake = wake;
   s->ctx = ctx;
   s->host = host_name ? host_name : "";
-  const char* tmp = std::getenv("TMPDIR");
-  std::string dir = tmp && *tmp ? tmp : "/tmp/";
-  if (dir.back() != '/')
-    dir.push_back('/');
-  s->path = dir + "namblood-" + std::to_string(::getpid()) + "-" + std::to_string(next_server.fetch_add(1)) + ".sock";
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  if (s->path.size() >= sizeof(addr.sun_path))
-    s->path = "/tmp/namblood-" + std::to_string(::getpid()) + "-" + std::to_string(next_server.fetch_add(1)) + ".sock";
-  std::memcpy(addr.sun_path, s->path.c_str(), s->path.size() + 1);
-  ::unlink(s->path.c_str());
-  s->listen_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-  if (s->listen_fd < 0 || ::bind(s->listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-      ::listen(s->listen_fd, 2) != 0)
+  // The first folder a socket opens in.
+  const std::string name = "namblood-" + std::to_string(process_id()) + "-" + std::to_string(next_server.fetch_add(1)) + ".sock";
+  for (const std::string& dir : sock_dirs())
   {
-    if (s->listen_fd >= 0)
-      ::close(s->listen_fd);
+    sockaddr_un addr;
+    if (!sock_address(dir + name, addr))
+      continue;
+    s->path = dir + name;
+    sock_unlink(s->path);
+    s->listen_fd = sock_open();
+    if (s->listen_fd < 0)
+      break;
+    const auto fd = decltype(pollfd::fd)(s->listen_fd);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && ::listen(fd, 2) == 0)
+      break;
+    sock_close(s->listen_fd);
+    s->listen_fd = -1;
+  }
+  if (s->listen_fd < 0)
+  {
     delete s;
     return nullptr;
   }
@@ -657,11 +791,11 @@ void namb_link_close(void* srv)
   s->stop.store(true);
   if (s->th.joinable())
     s->th.join();
-  const int fd = s->client_fd.exchange(-1);
+  const Sock fd = s->client_fd.exchange(-1);
   if (fd >= 0)
-    ::close(fd); // the editor sees the link close and quits
-  ::close(s->listen_fd);
-  ::unlink(s->path.c_str());
+    sock_close(fd); // the editor sees the link close and quits
+  sock_close(s->listen_fd);
+  sock_unlink(s->path);
   delete s;
 }
 
@@ -735,6 +869,22 @@ int32_t namb_link_pump(void* srv)
         if (namb_drum_state_apply(reinterpret_cast<const uint8_t*>(d.data()), d.size()) == 0)
           bits |= 2;
       }
+      else if (t == "sy" && m.contains("synth"))
+      {
+        const std::string d = m["synth"].dump();
+        if (namb_synth_state_apply(reinterpret_cast<const uint8_t*>(d.data()), d.size()) == 0)
+          bits |= 3;
+      }
+      else if (t == "sk")
+      {
+        namb_synth_part(int32_t(num(m, "part"))); // the one picked in the editor
+        namb_synth_key(int32_t(num(m, "n")), int32_t(num(m, "v")));
+      }
+      else if (t == "sn")
+      {
+        namb_synth_part(int32_t(num(m, "part")));
+        namb_synth_play_note(int32_t(num(m, "p")));
+      }
       else if (t == "f")
         namb_drum_fill();
       else if (t == "h")
@@ -772,6 +922,25 @@ void namb_link_push_state(void* srv)
   namb_instance_use(was);
 }
 
+// The synth alone, when what was played by hand has gone into its loop.
+void namb_link_push_synth(void* srv)
+{
+  auto* s = static_cast<Server*>(srv);
+  if (s == nullptr || s->client_fd.load() < 0)
+    return;
+  void* was = namb_instance_current();
+  namb_instance_use(s->inst);
+  s->send(synth_line());
+  namb_instance_use(was);
+}
+
+// The plugin is the synth instrument: its editor opens on the synth.
+void namb_link_set_synth(void* srv)
+{
+  if (auto* s = static_cast<Server*>(srv))
+    s->synth = true;
+}
+
 void namb_link_push_param(void* srv, int32_t id, double value)
 {
   auto* s = static_cast<Server*>(srv);
@@ -795,4 +964,3 @@ void namb_link_front(void* srv)
 
 } // extern "C"
 
-#endif // _WIN32

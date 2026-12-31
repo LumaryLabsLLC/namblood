@@ -52,6 +52,7 @@ test "file stems drop folders and the last extension" {
     assert file_stem("cab.v2.wav") == "cab.v2"
     assert file_stem("noext") == "noext"
     assert file_stem(".hidden") == ".hidden"
+    if std.os.windows() { assert file_stem("C:\\Users\\José\\Mein Rig.nbpreset") == "Mein Rig" }
 }
 
 test "one-decimal formatting rounds and signs" {
@@ -1036,4 +1037,58 @@ test "a block knows its TONE3000 tone and who uploaded it" {
     assert block_creator(b) == "amalgamaudio"
     assert block_creator(BlockView { modeled_by: " someone " }) == "someone"
     assert block_creator(BlockView {}) == ""
+}
+
+/// What a window sends for `events`, with nothing carried out:
+/// one after another, noted in a draft that no window here shows.
+priv fn sent(mut s: App, events: Vec<ui.Input>) -> str {
+    let w = ui.Scene.open<Msg>(64, 1220.0, 840.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    s.eq_name_draft = ""
+    for ev in events {
+        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
+            match move m {
+                Msg.OpenPicker { .. } => { note_sent(mut a, "picker") }
+                Msg.TunerWindow { open } => { note_sent(mut a, if open { "tuner" } else { "no tuner" }) }
+                Msg.ShowSettings { .. } => { note_sent(mut a, "settings") }
+                Msg.ZoomStep { by } => { note_sent(mut a, "zoom ${by}") }
+                Msg.Undo => { note_sent(mut a, "undo") }
+                Msg.Redo => { note_sent(mut a, "redo") }
+                Msg.SearchNow => { note_sent(mut a, "search") }
+                Msg.SySave => { note_sent(mut a, "save synth") }
+                Msg.DrumSave => { note_sent(mut a, "save groove") }
+                Msg.EqSave => { note_sent(mut a, "save eq") }
+                _ => {}
+            }
+            c
+        }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    s.eq_name_draft.clone()
+}
+
+priv fn note_sent(mut s: App, what: str) { s.eq_name_draft = "${s.eq_name_draft}${what}, " }
+
+priv fn chord(ch: u32) -> ui.Input { ui.Input.Key { key: .Char { ch }, mods: ui.Mods { cmd: true } } }
+
+test "the shortcuts work before anything was clicked" {
+    let s = App { inputs: ["In"], outputs: ["Out"] }
+    assert sent(mut s, [chord(107u32), chord(116u32), chord(44u32), chord(61u32), chord(45u32), chord(48u32), chord(122u32), ui.Input.Key { key: .Char { ch: 122u32 }, mods: ui.Mods { cmd: true, shift: true } }]) == "picker, tuner, settings, zoom 1, zoom -1, zoom 0, undo, redo, "
+    // The same one closes the tuner again.
+    s.tuner.open = true
+    assert sent(mut s, [chord(116u32)]) == "no tuner, "
+}
+
+test "Enter in a field does what the field is for" {
+    let s = App { inputs: ["In"], outputs: ["Out"], picker: true, slot: .Some(Slot { row: 0, col: 2 }) }
+    assert sent(mut s, [ui.Input.Focus { id: picker_field_id() }, ui.Input.Key { key: .Enter }]) == "search, "
+    let d = App { inputs: ["In"], outputs: ["Out"] }
+    d.drums.open = true
+    d.drums.naming = true
+    assert sent(mut d, [ui.Input.Focus { id: drum_name_field_id() }, ui.Input.Key { key: .Enter }]) == "save groove, "
+    let y = App { inputs: ["In"], outputs: ["Out"] }
+    y.synth.open = true
+    y.synth.naming = true
+    assert sent(mut y, [ui.Input.Focus { id: sy_name_field_id() }, ui.Input.Key { key: .Enter }]) == "save synth, "
 }

@@ -3,7 +3,7 @@
 # (v29, static) is put in the build context's wgpu/ folder from its release zip.
 FROM ubuntu:24.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      clang-19 lld-19 make git pkg-config ca-certificates file zip xz-utils \
+      clang-19 lld-19 make cmake git pkg-config ca-certificates file zip xz-utils \
       libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libx11-dev libxtst-dev \
       libfreetype-dev libharfbuzz-dev libfontconfig-dev libvulkan-dev libdbus-1-dev \
       libasound2-dev libcurl4-openssl-dev libsecret-1-dev libjpeg-turbo8-dev libpng-dev libssl-dev \

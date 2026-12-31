@@ -628,8 +628,8 @@ pub fn draw_eq_window(s: App, mut v: ui.View<Msg>) {
 priv fn draw_eq_presets(s: App, mut v: ui.View<Msg>) {
     if s.eq_naming {
         v.row("name", ui.Box { w: .Fixed { pt: 220.0 } }) { mut v =>
-            v.on_key(.Enter, ui.Mods {}, Msg.EqSave)
             v.field("eq_name", "Preset name", s.eq_name_draft.clone(), ui.FieldSpec { h: .Fixed { pt: 28.0 } }) { move text => Msg.EqNameDraft { text: move text } }
+            v.on_key(.Enter, ui.Mods {}, Msg.EqSave)
         }
         link(mut v, "cancel", "Cancel", c_muted(), Msg.EqNaming { open: false })
         button(mut v, "save", "Save", .Primary, Msg.EqSave)

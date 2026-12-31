@@ -57,19 +57,35 @@ struct Table
   std::atomic<int> preset{-1};     // a preset to load: 0..127 by program, 1000 next, 999 previous
   bool programs = true;            // program change loads the preset with that number
   std::string last;                // what came in last, for people ("CC 20 · 127 · ch 1")
+  std::atomic<uint64_t> mapped[2][16][2] = {}; // a bit for each note and controller something is mapped to
   uint8_t held[2][16][128] = {};   // the last value of each controller, to see a press
   Ring ring;
 };
+
+// The setting of the synth a target is, of any of its parts; or -1. The first part's are its
+// NAMB_P_* ids; the others', which would run into the blocks', are counted from NAMB_MIDI_SYNTH.
+inline int synth_field(int target)
+{
+  const int at = target >= NAMB_MIDI_SYNTH ? target - NAMB_MIDI_SYNTH
+                 : target < NAMB_MIDI_BLOCK ? target - int(NAMB_P_SYNTH) : -1;
+  return at >= 0 && at < NAMB_SY_PARTS * NAMB_SY_STRIDE && at % NAMB_SY_STRIDE < NAMB_SY_FIELDS ? at % NAMB_SY_STRIDE : -1;
+}
+
+// The parameter a target that is no block and no action sets.
+inline int param_of(int target) { return target >= NAMB_MIDI_SYNTH ? target - NAMB_MIDI_SYNTH + int(NAMB_P_SYNTH) : target; }
 
 // Whether a target is a switch (on or off) rather than a value with a range.
 inline bool is_switch(int target)
 {
   if (target >= NAMB_MIDI_BLOCK && target < NAMB_MIDI_BLOCK + 256)
     return true;
+  if (synth_field(target) == NAMB_SY_ON)
+    return true;
   if (target >= NAMB_MIDI_TAP)
     return false;
   return target == NAMB_P_BYPASS || target == NAMB_P_TONE_ON || target == NAMB_P_DRUM_PLAY ||
-         target == NAMB_P_METRO || target == NAMB_P_TUNER;
+         target == NAMB_P_METRO || target == NAMB_P_TUNER || target == int(NAMB_P_SYNTH) + NAMB_SY_PLAY ||
+         target == int(NAMB_P_SYNTH) + NAMB_SY_RECORD;
 }
 
 // Whether a target is an action that fires on a press.
@@ -78,6 +94,12 @@ inline bool is_action(int target) { return target >= NAMB_MIDI_TAP && target <= 
 // A value target's range: the parameter's.
 inline bool range_of(int target, double& lo, double& hi)
 {
+  switch (synth_field(target))
+  {
+    case NAMB_SY_CUTOFF: lo = 40; hi = 18000; return true;
+    case NAMB_SY_VOLUME: lo = -40; hi = 6; return true;
+    default: break;
+  }
   switch (target)
   {
     case NAMB_P_INPUT_DB: lo = -24; hi = 24; return true;
@@ -87,6 +109,7 @@ inline bool range_of(int target, double& lo, double& hi)
     case NAMB_P_MID:
     case NAMB_P_TREBLE: lo = 0; hi = 10; return true;
     case NAMB_P_DRUM_TEMPO: lo = 40; hi = 240; return true;
+    case int(NAMB_P_SYNTH) + NAMB_SY_LEVEL:
     case NAMB_P_DRUM_LEVEL:
     case NAMB_P_METRO_DB: lo = -40; hi = 6; return true;
     default: return false;

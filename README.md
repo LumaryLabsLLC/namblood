@@ -17,6 +17,10 @@ An amp sim for macOS, Windows and Linux that runs [Neural Amp Modeler](https://g
 | ![The drum window: grooves by style on the left, the Classic rock pattern on a 13-lane step grid](docs/images/drums.png) | ![The drum window's Sounds view: each piece of the kit on the built-in sound or the player's own files](docs/images/sounds.png) |
 | **Effects on the drums** | **MIDI control** |
 | ![The drums' own panel under the signal chain, with a plate reverb on it and its knobs open](docs/images/drumfx.png) | ![The MIDI window: four mappings, learning a control for Tap tempo, and the targets that can be mapped](docs/images/midi.png) |
+| **Design a synth sound** | **Draw its loop** |
+| ![The synth window's Sound page: three parts along the top, then the wave, the filter, each note's envelope, movement and effects, each with its picture and knobs, and a keyboard at the bottom](docs/images/synth.png) | ![The synth window's Loop page: four chords drawn as notes on a grid in A minor, how hard each is played below, with the playhead in the second bar](docs/images/synthloop.png) |
+| **Three parts, one set** | **Effects on the synth** |
+| ![The synth window's Sets page: strings, a bass and an arcade lead, each with its loop](docs/images/synthset.png) | ![The synth's own panel under the signal chain, with a plate reverb on it and its knobs open](docs/images/synthfx.png) |
 | **Tuner** | **Parametric EQ** |
 | ![The tuner's needle on A, in tune](docs/images/tuner.png) | ![The parametric EQ editor: twelve bands on a live curve, band 7 selected with its frequency, gain and width knobs, and the Mix ready preset edited](docs/images/eq.png) |
 
@@ -33,12 +37,12 @@ On Linux this puts `namblood` in your PATH and NAM Blood in your app menu. The p
 | System | File | |
 | --- | --- | --- |
 | macOS 15+ (Apple silicon) | `NAM-Blood-X.Y.Z-macOS.dmg` | Open it and drag NAM Blood to Applications. Signed and notarized. |
-| macOS plugins | `NAM-Blood-Plugins-X.Y.Z-macOS.zip` | CLAP, VST3 and Audio Unit; `Install.txt` says where each goes. |
-| Windows 10/11 (x64) | `NAM-Blood-X.Y.Z-Windows-x64.zip` | Unzip anywhere and run `NAM Blood.exe`. It isn't code-signed yet, so SmartScreen may ask: **More info → Run anyway**. |
-| Linux (x86-64) | `NAM-Blood-X.Y.Z-Linux-x64.tar.gz` | Unpack and run `./namblood`, or `./install.sh` to add it to your app menu. Needs Vulkan graphics; built on Ubuntu 24.04, so it runs there and on newer systems. |
+| macOS plugins | `NAM-Blood-Plugins-X.Y.Z-macOS.zip` | VST3, Audio Unit and CLAP; `Install.txt` says where each goes. |
+| Windows 10/11 (x64) | `NAM-Blood-X.Y.Z-Windows-x64.zip` | Unzip anywhere and run `NAM Blood.exe`. It isn't code-signed yet, so SmartScreen may ask: **More info → Run anyway**. `Install plugins.cmd` puts the VST3 and CLAP plugins where DAWs look. |
+| Linux (x86-64) | `NAM-Blood-X.Y.Z-Linux-x64.tar.gz` | Unpack and run `./namblood`, or `./install.sh` to add it to your app menu and its VST3 and CLAP plugins to your DAW. Needs Vulkan graphics; built on Ubuntu 24.04, so it runs there and on newer systems. |
 | Linux (64-bit ARM) | `NAM-Blood-X.Y.Z-Linux-arm64.tar.gz` | For a Raspberry Pi 5 or newer ARM computer, on Raspberry Pi OS based on Debian 13, or Ubuntu 24.04 or newer. Installs like the x86-64 one. |
 
-The Windows and x86-64 Linux builds need a CPU with AVX2 (Intel since 2013, AMD since 2015). The ARM one needs Armv8.2 with dot products, so a Raspberry Pi 4 can't run it. The plugins are macOS-only for now.
+The Windows and x86-64 Linux builds need a CPU with AVX2 (Intel since 2013, AMD since 2015). The ARM one needs Armv8.2 with dot products, so a Raspberry Pi 4 can't run it.
 
 `SHA256SUMS.txt` in each release lists the files' checksums.
 
@@ -50,7 +54,7 @@ From version 0.1.1, NAM Blood updates itself (0.1.0 has to be replaced by hand o
 - A new version shows as **Update to X.Y.Z** in the top bar. **Install and restart** downloads it, checks it, puts it in place of the running copy and opens it again, with your rig as you left it.
 - Before installing, the app checks that `SHA256SUMS.txt` is signed with NAM Blood's release key (ECDSA P-256; the public half is built into the app), and that the download matches its checksum. On macOS the new app must also be signed by the same Developer ID. An update that fails any check is not installed.
 - It installs only where it can replace itself: on macOS from Applications (or another folder you can write to), not from the disk image; on Windows and Linux from the unpacked folder. Otherwise **Download** opens the release page.
-- The plugins don't update this way: get the new `NAM-Blood-Plugins` zip from the release.
+- The plugins your DAW uses don't update this way. On macOS, get the new `NAM-Blood-Plugins` zip from the release; on Windows and Linux, run `Install plugins.cmd` or `./install.sh` from the new package.
 - Releases are signed by `tools/release.sh` with the key in `~/.namblood-release/update-signing-key.pem` (or `UPDATE_KEY`). Without that key no release can update the app, so keep a backup of it.
 
 ## Build and run
@@ -173,12 +177,33 @@ A sampled acoustic kit to play along with, built into the master strip: **play**
 - **In a DAW** the drums follow the transport: they play when the DAW plays, at its tempo, locked to its bars. The play button turns them on for the project, and the tempo shows the DAW's.
 - The kit is [Big Rusty Drums](https://github.com/sfzinstruments/karoryfer.big-rusty-drums) by Karoryfer Samples (CC0), mixed down from its close and overhead mics to 117 stereo 48 kHz samples in `assets/drums/` (12 MB). `make drumkit` rebuilds them from the original files in `third_party/bigrusty/` with `tools/build_drumkit.py` (needs ffmpeg).
 
+## Looping synth
+
+A synth that plays loops to play along with, on its own or with the drums. **SYNTH ▶** in the footer starts it; click the name beside it to open its window. Space plays and stops.
+
+- **Three parts**, say chords, a bass and a melody, each with a sound, a loop, a volume and a place from left to right. They are along the top of the window: click one to work on it, and its number to turn it on or off.
+- **Sets** (9 to start from) are three parts that go together. The page shows their loops side by side, and exports them as a MIDI file, or as a WAV of one time round.
+- **Sound** (40 to start from: pads, keys, basses, leads, plucks and more) is how a part sounds. **Main** has the knobs you turn the most; the other tabs have everything there is:
+  - **Wave:** two waves from sine to square, their blend and tuning, pulse width, 3 to 7 voices spread wide, FM and ring modulation, a sub one or two octaves down, and noise.
+  - **Filter:** low, middle, high, gentle or notch, following the keys and how hard they are played; a sweep on each note; and a drive that is warm, hard, folded or crushed.
+  - **Note:** how a note comes in, settles and dies away, a glide between notes, and chords or one note at a time.
+  - **Movement:** two slow waves in time with the tempo, in five shapes, that move the filter, pitch, volume, pan, pulse, blend or FM.
+  - **Effects:** echo in time, reverb, chorus, phaser, low cut, bass, treble and stereo width.
+
+  Drag the points on the filter and the note's shape, or turn the knobs; click a number to type one. While it plays, the pictures move with it.
+- **Loop** (29 to start from) is what a part plays: 1, 2, 4 or 8 bars on a grid that has only the notes of the key and scale you pick, so nothing sounds wrong (**All notes** has every one). Click to add a note, or on one to take it away; drag it to move it, drag its end to stretch it. **Chord** and **7th** draw whole chords. The bars under the grid set how hard each note is played; click **Hard** there for **Often**, which leaves a note out now and then. The arrows move the loop in time and along the scale. **Arpeggio** plays held notes one after another, with its own rate, octaves and length; **Swing** and **Loose** set the feel. Another key or scale takes the notes along.
+- **Play it:** click the keys at the bottom, then the computer's keys play too (A to L are the white ones, Z and X go an octave down and up). The arrows beside them show other octaves, from C0 to C8, and **−** and **+** show 2 to 7 of them at once. Drag the strip over the keys to make them taller, or click it for tall ones and back. With **MIDI keys** on, a MIDI keyboard plays the part that shows. **Record** puts what you play into its loop, on the nearest sixteenth.
+- **Surprise** makes up a sound or a loop. Undo (⌘Z in the window) takes back anything you did there. **Save as…** keeps a sound, a loop or a set of your own, in `Synth sounds`, `Synth loops` and `Synth sets` in `~/Music/NAM Blood`.
+- **Effects on the synth:** like the drums, the synth has its own chain: a panel below the signal chain with one row of eight slots (the **Synth effects** switch in the chain's header, or **Effects** in the synth's window). Put pedals, captures, IRs or pedals you built on it. The guitar, the drums and the synth each keep their own, and the synth's stays when you load a guitar preset. **Through my rig** instead plays the synth through your captures, pedals and EQ, mixed with the guitar.
+- It keeps the footer's tempo, and starts and stays with the drums' bars. In a DAW it follows the transport, and it is saved in the project.
+
 ## MIDI
 
 **MIDI** in the footer opens the mappings. Pick what a control should do, then move the knob, pedal or switch you want for it: NAM Blood learns its CC or note and channel. You can map:
 
 - **Rig:** input level, gate, bass, middle, treble, EQ on/off, volume, bypass all, the tuner.
 - **Tempo and drums:** tap tempo, tempo (40–240 BPM), metronome on/off and level, drums play/stop, drum fill, drum level.
+- **Synth:** play/stop, level, record, and each part's on/off, volume and filter.
 - **Presets:** next and previous.
 - **Blocks:** turn any block of the chain on or off.
 
@@ -188,20 +213,27 @@ The app listens to every MIDI device that is connected, including ones plugged i
 
 ## In your DAW (VST3, AU, CLAP)
 
-NAM Blood also runs as a plugin. The plugin plays the rig inside the DAW; the full editor is the NAM Blood app, linked to that plugin instance.
+NAM Blood also runs in your DAW, on macOS (VST3, AU, CLAP), Windows and Linux (VST3, CLAP). There are two plugins:
+
+- **NAM Blood** is an effect, for a guitar or bass track: the whole rig, with the drums and the synth.
+- **NAM Blood Synth** is an instrument: put it on an instrument track and play it from the track's MIDI, or let it play its loops with the song. Its editor opens on the synth.
+
+The plugin plays inside the DAW; the full editor is the NAM Blood app, linked to that plugin instance, so install the app too and open it once.
+
+To build and install them on macOS or Linux:
 
 ```sh
-make plugin-install   # builds NAM Blood.vst3, .component and .clap into ~/Library/Audio/Plug-Ins
+make plugin-install   # into ~/Library/Audio/Plug-Ins, or ~/.vst3 and ~/.clap
 ```
 
-The first build fetches the plugin SDKs (`make plugin-deps`: CLAP, clap-wrapper, the VST3 SDK and Apple's AudioUnitSDK) and needs CMake. Restart the DAW or rescan plugins, then add **NAM Blood** to a guitar track (it is an audio effect; the guitar goes in on the first input channel).
+The build needs the plugin SDKs (`make plugin-deps`: CLAP, clap-wrapper, the VST3 SDK and Apple's AudioUnitSDK) and CMake. On Windows `tools\build_windows.ps1` builds the plugins with the app. Restart the DAW or rescan plugins, then add **NAM Blood** to a guitar track (the guitar goes in on the first input channel).
 
 - **Open editor** in the plugin's window opens NAM Blood linked to that instance (one editor per instance, beside the standalone app). The top bar says which DAW it plays in; there is no audio device to pick. Everything you change plays in the DAW at once, and the editor closes when the plugin is removed.
 - The rig is saved in the DAW project.
-- **Automation:** Input, Gate, EQ, Bass, Middle, Treble, Volume and Bypass. Moving them in the DAW moves the knobs in the editor.
+- **Automation:** the rig's levels, gate, EQ and bypass, and the synth's main settings for each part. Moving them in the DAW moves the knobs in the editor.
 - **MIDI:** the plugin has a MIDI input. Route a MIDI track or controller to it and your mappings work in the DAW; **Learn** in the editor learns from what the DAW sends. In Logic, NAM Blood is a MIDI-controlled effect (Audio FX → Audio Units → NAM Blood), so a MIDI track can be sent to it in its sidechain MIDI menu.
 - Captures run at 48 kHz, the rate they are made at. At other project rates the plugin converts and reports the small added latency (75 frames at 44.1 kHz) so the DAW compensates.
-- Checks: `make plugin-test CAPTURE=/path/to/capture.nam` (a test host plays a capture through the built plugin), `make link-test CAPTURE=...` (editor and plugin ends of the link), `auval -v aumf NmBd NmBl`, and Steinberg's VST3 validator.
+- Checks: `make plugin-test CAPTURE=/path/to/capture.nam` (a test host plays a capture through the built plugin), `make link-test CAPTURE=...` (editor and plugin ends of the link), `make plugin-validate` (Steinberg's VST3 validator), `make synth-test`, and `auval -v aumf NmBd NmBl`.
 
 ## Presets
 
@@ -211,8 +243,8 @@ The first build fetches the plugin SDKs (`make plugin-deps`: CLAP, clap-wrapper,
 
 ## Layout
 
-- `src/` — Blood UI (`main.blood`, `drums.blood`, `tuner.blood`, `midi.blood`, `widgets.blood`, `t3k.blood`, `engine.blood`), tests, and `snapshot.blood` (renders the window to PNG: `./build/snapshot out.png [demo|live|picker|split|menu|in|drums|sounds|drumfx|midi|tuner|metro]`; the README's pictures come from it, with made-up data).
-- `native/` — engine (`namb_engine.cpp`, drum machine in `namb_drums.h`, metronome in `namb_metro.h`, MIDI mappings in `namb_midi.h`, pitch detection in `namb_tuner.h`, per-system folders in `namb_paths.h`, Linux file dialogs in `namb_dialog.cpp`, the updater in `namb_update.cpp` with its public key in `namb_update_key.h`, the Lumary Labs wordmark in `namb_logo.h`), TONE3000 client (`t3k.cpp`, with each system's HTTPS, credential store and image decoding in `t3k_plat_mac.mm`, `t3k_plat_win.cpp` and `t3k_plat_linux.cpp`), CLI renderer (`namb_cli.c`: `namb_cli IN.wav OUT.wav BLOCK...`, `--preset`, `--presets`, `--devices`).
+- `src/` — Blood UI (`main.blood`, `drums.blood`, `synth.blood`, `tuner.blood`, `midi.blood`, `widgets.blood`, `t3k.blood`, `engine.blood`), tests, and `snapshot.blood` (renders the window to PNG: `./build/snapshot out.png [demo|live|picker|split|menu|in|drums|sounds|synth|synthloop|synthtall|synthwide|synthset|synthchain|drumfx|midi|tuner|metro]`; the README's pictures come from it, with made-up data).
+- `native/` — engine (`namb_engine.cpp`, drum machine in `namb_drums.h`, looping synth in `namb_synth.h`, metronome in `namb_metro.h`, MIDI mappings in `namb_midi.h`, pitch detection in `namb_tuner.h`, per-system folders in `namb_paths.h`, Linux file dialogs in `namb_dialog.cpp`, the updater in `namb_update.cpp` with its public key in `namb_update_key.h`, the Lumary Labs wordmark in `namb_logo.h`), TONE3000 client (`t3k.cpp`, with each system's HTTPS, credential store and image decoding in `t3k_plat_mac.mm`, `t3k_plat_win.cpp` and `t3k_plat_linux.cpp`), CLI renderer (`namb_cli.c`: `namb_cli IN.wav OUT.wav BLOCK...`, `--preset`, `--presets`, `--devices`).
 - `assets/drums/` — the drum kit's samples and its license.
 - `assets/riffs/` — the guitar, bass and piano samples the pedal designer plays, and their licenses. The electric piano is [Greg Sullivan's Wurlitzer EP200](https://github.com/sfzinstruments/GregSullivan.E-Pianos) (CC BY 3.0); the others are CC0 (`make riffs` builds them).
 - `tools/` — `release.sh` (macOS release), `homebrew.sh` (the Homebrew cask), `build_linux.sh` and `linux/Dockerfile`, `build_windows.ps1`, the drum kit builder and test helpers.

@@ -204,6 +204,8 @@ pub const DD_CHANNEL: u64 = 4
 pub const DD_ZOOM: u64 = 5
 pub const DD_EQ_PRESET: u64 = 6
 pub const DD_EQ_TYPE: u64 = 7
+pub const DD_SY_KEY: u64 = 8
+pub const DD_SY_SCALE: u64 = 9
 
 pub const MENU_TOGGLE: u64 = 0
 pub const MENU_REPLACE: u64 = 1
@@ -280,6 +282,7 @@ pub struct App {
     pub rows: u64 = 1
     /// The drums' chain shows (it also shows whenever it holds a block).
     pub show_drum_chain: bool = false
+    pub show_synth_chain: bool = false
     pub tuner: Tuner = Tuner {}
     /// The open block menu, if any.
     pub menu: Option<BlockMenu> = .None
@@ -308,6 +311,8 @@ pub struct App {
     /// Scrolling over the tempo: what is left over below one BPM.
     pub wheel_acc: f32 = 0.0
     pub midi: Midi = Midi {}
+    /// The looping synth (synth.blood).
+    pub synth: Synth = Synth {}
     /// The pedal designer (pedal.blood).
     pub pd: PedalEditor = PedalEditor {}
     /// Whose samples the pedal designer shows; kept from one pedal to the next.
@@ -517,6 +522,52 @@ pub enum Msg {
     DrumEffects
     /// Shows or hides the drums' chain below the grid.
     ShowDrumChain { open: bool }
+    /// The synth's chain below the grid: its window closes on it, or it shows or hides.
+    SyEffects
+    ShowSynthChain { open: bool }
+    // The looping synth (synth.blood).
+    SyWindow { open: bool }
+    SyPlay
+    /// Shows one of its parts, turns one on or off, or shows a page of one.
+    SyPart { ix: u64 }
+    SyPartOn { ix: u64 }
+    SyOpen { part: u64, page: u64 }
+    /// Shows its sound, its loop or its sets (SY_SOUND ..); what follows is about the page shown.
+    SyPage { ix: u64 }
+    /// Which side of the sound shows.
+    SyView { ix: u64 }
+    SyPick { ix: u64 }
+    SySurprise
+    SyNaming { open: bool }
+    SyNameDraft { text: str }
+    SySave
+    SyDelete
+    SySet { field: u64, value: f32 }
+    SyUndo { forward: bool }
+    SyClear
+    /// The buttons over the grid (`sy_on_edit`), and what a click on it draws.
+    SyEdit { what: u64 }
+    SyStamp { ix: u64 }
+    /// The bars under the grid, and what they show.
+    SyLane { phase: u64, x: f32, up: f32 }
+    SyLaneKind { ix: u64 }
+    /// Writes the loops to a file: 0 MIDI, 1 as they sound.
+    SyExport { kind: u64 }
+    /// Played by hand: on the keys in the window (-1 lets go), with the computer's keys, by MIDI.
+    SyTouch { note: i64, vel: u64 }
+    SyLetter { ch: u32, down: bool }
+    /// The keys on show: from which, and how many octaves; and how high they are, by dragging.
+    SyBoard { low: i64, octaves: u64 }
+    SyBoardDrag { phase: u64, by: f32 }
+    SyMidi
+    SyRecord
+    /// Plays one note.
+    SyHear { pitch: u64 }
+    /// The pointer on the grid (`sy_draw`), and scrolling over it.
+    SyDraw { phase: u64, right: bool, x: f32, row: f32, edge: f32 }
+    SyLouder { x: f32, row: f32, dy: f32, precise: bool }
+    /// The pointer on a graph (`sy_drag`).
+    SyDrag { which: u64, phase: u64, x: f32, up: f32 }
     TunerWindow { open: bool }
     WindowDrag { phase: u8 }
     TunerStyle { ix: u64 }
@@ -620,6 +671,7 @@ pub const IO_OUT: u64 = 2
 pub const IO_B_IN: u64 = 7
 pub const IO_B_OUT: u64 = 8
 pub const IO_DRUMS: u64 = 9
+pub const IO_SYNTH: u64 = 10
 pub const IO_MARK: u64 = 3
 pub fn is_mark(io: u64) -> bool { io >= IO_MARK && io < IO_MARK + 4 }
 /// Gap between grid slots (the cable).
@@ -829,10 +881,10 @@ pub fn chain_drag(mut s: App, ix: u64, phase: u8, dx: f32, dy: f32, w: f32, h: f
         return .None
     }
     let .Some(d) = s.drag else { return .None }
-    // The drums' chain is its own row: a block moves along it, and grid blocks stay in the grid.
-    let to = if d.row == DRUM_ROW { Slot { row: DRUM_ROW, col: grid_step(d.col, dx, d.cell_w, COLS) } } else { grid_target(d.row, d.col, dx, dy, d.cell_w, d.cell_h) }
+    // The drums' chain and the synth's are rows of their own: a block moves along it, and grid blocks stay in the grid.
+    let to = if is_own_row(d.row) { Slot { row: d.row, col: grid_step(d.col, dx, d.cell_w, COLS) } } else { grid_target(d.row, d.col, dx, dy, d.cell_w, d.cell_h) }
     let last = rows_shown(s) - 1
-    if d.row != DRUM_ROW && to.row > last { to.row = last }
+    if !is_own_row(d.row) && to.row > last { to.row = last }
     // Still over its own slot: a little up lifts a block off the cable (off), a little down sets
     // an off one back on it (on).
     let home = to.row == d.row && to.col == d.col
@@ -900,8 +952,18 @@ pub fn balance_label(bal: f32, pair: u64) -> str {
 
 /// "row 2, slot 3", or "the drums' chain, slot 3".
 pub fn slot_name(row: u64, col: u64) -> str {
-    if row == DRUM_ROW { "the drums' chain, slot ${col + 1}" } else { "row ${row + 1}, slot ${col + 1}" }
+    if row == DRUM_ROW { "the drums' chain, slot ${col + 1}" } else if row == SYNTH_ROW { "the synth's chain, slot ${col + 1}" } else { "row ${row + 1}, slot ${col + 1}" }
 }
+
+/// Whether a row is the drums' or the synth's, below the grid.
+pub fn is_own_row(row: u64) -> bool { row == DRUM_ROW || row == SYNTH_ROW }
+
+/// Whether the synth's chain holds a block; it shows then, or when asked for.
+pub fn synth_chain_used(chain: Vec<BlockView>) -> bool {
+    for b in chain { if b.row == SYNTH_ROW { return true } }
+    false
+}
+pub fn shows_synth_chain(s: App) -> bool { s.show_synth_chain || synth_chain_used(s.chain) }
 
 /// Whether the drums' chain holds a block.
 pub fn drum_chain_used(chain: Vec<BlockView>) -> bool {
@@ -999,11 +1061,12 @@ pub fn insert_at(sel: Option<u64>, len: u64) -> u64 {
     if sel is .Some(i) && i < len { i + 1 } else { len }
 }
 
-/// The file name without folders or extension.
+/// The file name without folders or extension. On Windows a backslash parts
+/// folders too.
 pub fn file_stem(path: str) -> str {
     let start = loop (i: u64 = path.len()) {
         if i == 0 { break 0u64 }
-        if path.byte(i - 1) == 47u8 { break i }
+        if path.byte(i - 1) == 47u8 || (path.byte(i - 1) == 92u8 && std.os.windows()) { break i }
         continue(i - 1)
     }
     let name = path[start..path.len()].clone()
@@ -1054,6 +1117,7 @@ pub fn gate_label(db: f32) -> str {
 pub struct Range { pub min: f32, pub max: f32 }
 
 pub fn knob_range(id: u64) -> Range {
+    if is_synth_knob(id) { return sy_range(sy_field(id)) }
     if id >= K_ROW_PAN && id < K_ROW_PAN + ROWS { return Range { min: -1.0, max: 1.0 } }
     if id >= K_ROW_LEVEL && id < K_ROW_LEVEL + ROWS { return Range { min: -60.0, max: 12.0 } }
     if id == K_BALANCE || id == K_BALANCE + 1 { return Range { min: -1.0, max: 1.0 } }
@@ -1126,6 +1190,7 @@ pub fn parse_knob(id: u64, text: str) -> Option<f32> {
     }
     if percent { return .Some(x / 100.0) }
     if is_freq(id) && after.contains("k") { return .Some(x * 1000.0) }
+    if is_synth_knob(id) { return .Some(sy_typed(sy_field(id), x)) }
     .Some(x)
 }
 
@@ -1141,6 +1206,7 @@ pub fn is_eq_knob(id: u64) -> bool { id >= K_EQ && id < K_EQ + EQ_BANDS * EQ_FIE
 
 /// Where `value` sits on knob `id`, 0..1.
 pub fn knob_pos(id: u64, value: f32) -> f32 {
+    if is_synth_knob(id) { return sy_pos(sy_field(id), value) }
     let k = knob_range(id)
     let p = if is_freq(id) { std.f32.ln(std.num.max<f32>(value, k.min) / k.min) / std.f32.ln(k.max / k.min) } else { (value - k.min) / (k.max - k.min) }
     std.num.clamp<f32>(p, 0.0, 1.0)
@@ -1148,6 +1214,7 @@ pub fn knob_pos(id: u64, value: f32) -> f32 {
 
 /// The value at position `pos` (0..1) of knob `id`, rounded to the knob's step.
 pub fn knob_at(id: u64, pos: f32) -> f32 {
+    if is_synth_knob(id) { return sy_at(sy_field(id), pos) }
     let k = knob_range(id)
     let p = std.num.clamp<f32>(pos, 0.0, 1.0)
     if is_freq(id) {
@@ -1727,17 +1794,18 @@ priv fn draw_grid(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-/// The drums' chain: the drum machine through one row of its own, then to the output (after the
-/// guitar's EQ and volume, before the drums' level).
-priv fn draw_drum_row(s: App, mut v: ui.View<Msg>) {
-    v.col("drum_chain", ui.Box { gap: 0.0 }) { mut v =>
-        v.row_ix(DRUM_ROW, ui.Box { align: .Center }) { mut v =>
-            jack(s, mut v, "in", "DRUMS", true, IO_DRUMS)
+/// The drums' chain or the synth's: through one row of its own, then to the output (after the
+/// guitar's EQ and volume, before its own level).
+priv fn draw_own_row(s: App, mut v: ui.View<Msg>, row: u64) {
+    let io = if row == DRUM_ROW { IO_DRUMS } else { IO_SYNTH }
+    v.col(if row == DRUM_ROW { "drum_chain" } else { "synth_chain" }, ui.Box { gap: 0.0 }) { mut v =>
+        v.row_ix(row, ui.Box { align: .Center }) { mut v =>
+            jack(s, mut v, "in", if row == DRUM_ROW { "DRUMS" } else { "SYNTH" }, true, io)
             for k in 0..(COLS + 1) {
-                cable_cell(mut v, DRUM_ROW * 100 + k, Cable { left: true, right: true, live: true })
-                if k < COLS { slot_cell(s, mut v, DRUM_ROW, k, Cable { left: true, right: true, live: true }) }
+                cable_cell(mut v, row * 100 + k, Cable { left: true, right: true, live: true })
+                if k < COLS { slot_cell(s, mut v, row, k, Cable { left: true, right: true, live: true }) }
             }
-            jack(s, mut v, "out", "MIX", true, IO_DRUMS)
+            jack(s, mut v, "out", "MIX", true, io)
         }
     }
 }
@@ -1911,6 +1979,16 @@ priv fn draw_drums_editor(s: App, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_synth_editor(s: App, mut v: ui.View<Msg>) {
+    io_header(mut v, "SY", "Synth", "All of the synth's parts play through this row: never through the guitar's gate, EQ or volume.")
+    v.row("controls", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        let level = sy_get(s.synth, SY_LEVEL)
+        knob_with(mut v, s.kedit, "slevel", "Level", db_label(level), sy_pos(SY_LEVEL, level), K_SYNTH + SY_LEVEL, true, c_soft(), KNOB)
+        button(mut v, "play", if sy_get(s.synth, SY_PLAY) > 0.5 { "Stop" } else { "Play" }, .Secondary, Msg.SyPlay)
+        button(mut v, "open", "Synth…", .Secondary, Msg.SyWindow { open: true })
+    }
+}
+
 priv fn draw_block_editor(s: App, ix: u64, b: BlockView, mut v: ui.View<Msg>) {
     let gear = block_gear(b)
     let role = block_role(b)
@@ -2000,15 +2078,16 @@ priv fn pedal_controls(s: App, b: BlockView, mut v: ui.View<Msg>) {
     }
 }
 
-/// Whether what is picked lives in the drums' panel: their jack, or a block on their row.
-priv fn drum_picked(s: App) -> bool {
-    if s.io == IO_DRUMS { return true }
-    s.io == 0 && s.sel is .Some(i) && i < s.chain.len() && s.chain[i].row == DRUM_ROW
+/// Whether what is picked lives in the drums' panel, or the synth's: its jack, or a block on its row.
+priv fn own_picked(s: App, row: u64) -> bool {
+    if s.io == (if row == DRUM_ROW { IO_DRUMS } else { IO_SYNTH }) { return true }
+    s.io == 0 && s.sel is .Some(i) && i < s.chain.len() && s.chain[i].row == row
 }
 
-/// The drums' own panel: the drum machine through a row of effects of its own, mixed in after
-/// the guitar's volume. Below it, the settings of its picked block or jack.
-priv fn draw_drum_panel(s: App, mut v: ui.View<Msg>) {
+/// The drums' own panel, or the synth's: through a row of effects of its own, mixed in after the
+/// guitar's volume. Below it, the settings of its picked block or jack.
+priv fn draw_own_panel(s: App, mut v: ui.View<Msg>, row: u64) {
+    let drums = row == DRUM_ROW
     let st = v.style(ui.Style {
         bg: .Some(c_plate())
         border_w: 1.0
@@ -2019,20 +2098,25 @@ priv fn draw_drum_panel(s: App, mut v: ui.View<Msg>) {
         fade_enter: true
         enter_dy: -8.0
     })
-    v.col("drum_panel", ui.Box { gap: 16.0, style: st }) { mut v =>
+    v.col(if drums { "drum_panel" } else { "synth_panel" }, ui.Box { gap: 16.0, style: st }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            eyebrow(mut v, "h", "Drum effects", c_soft())
-            txt(mut v, "sub", "The drum machine through effects of its own, mixed in after the guitar's volume.", 12.0, ui.FACE_REGULAR, c_muted())
+            eyebrow(mut v, "h", if drums { "Drum effects" } else { "Synth effects" }, c_soft())
+            let rig = !drums && sy_get(s.synth, SY_ROUTE) > 0.5
+            txt(mut v, "sub", if drums { "The drum machine through effects of its own, mixed in after the guitar's volume." } else if rig { "Not in use: the synth is set to play through your rig." } else { "The synth through effects of its own, mixed in after the guitar's volume." }, 12.0, ui.FACE_REGULAR, if rig { c_warn() } else { c_muted() })
             v.space()
-            button(mut v, "machine", "Drum machine…", .Secondary, Msg.DrumWindow { open: true })
-            if !drum_chain_used(s.chain) { link(mut v, "hide", "Hide", c_soft(), Msg.ShowDrumChain { open: false }) }
+            if drums { button(mut v, "machine", "Drum machine…", .Secondary, Msg.DrumWindow { open: true }) }
+            else { button(mut v, "machine", "Synth…", .Secondary, Msg.SyWindow { open: true }) }
+            if drums && !drum_chain_used(s.chain) { link(mut v, "hide", "Hide", c_soft(), Msg.ShowDrumChain { open: false }) }
+            if !drums && !synth_chain_used(s.chain) { link(mut v, "hide", "Hide", c_soft(), Msg.ShowSynthChain { open: false }) }
         }
-        draw_drum_row(s, mut v)
-        if drum_picked(s) {
+        draw_own_row(s, mut v, row)
+        if own_picked(s, row) {
             let rule = v.style(ui.Style { bg: .Some(c_plate_edge()) })
             v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
             if s.io == IO_DRUMS {
                 draw_drums_editor(s, mut v)
+            } else if s.io == IO_SYNTH {
+                draw_synth_editor(s, mut v)
             } else if s.sel is .Some(i) && i < s.chain.len() {
                 draw_block_editor(s, i, s.chain[i].clone(), mut v)
             }
@@ -2057,6 +2141,9 @@ priv fn draw_chain(s: App, mut v: ui.View<Msg>) {
                 let ctl = v.style(ui.Style { opacity: if hint == "" { 1.0 } else { 0.0 }, animate: true })
                 v.row("ctl", ui.Box { w: .Hug, align: .Center, gap: 10.0, style: ctl }) { mut v =>
                     rows_control(s, mut v)
+                    v.row("sfx", ui.Box { w: .Fixed { pt: 166.0 } }) { mut v =>
+                        ui.kit.switch_compact(mut v, "sfx", "Synth effects", shows_synth_chain(s), Msg.ShowSynthChain { open: !shows_synth_chain(s) }, .Dark)
+                    }
                     v.row("dfx", ui.Box { w: .Fixed { pt: 166.0 } }) { mut v =>
                         ui.kit.switch_compact(mut v, "dfx", "Drum effects", shows_drum_chain(s), Msg.ShowDrumChain { open: !shows_drum_chain(s) }, .Dark)
                     }
@@ -2073,7 +2160,7 @@ priv fn draw_chain(s: App, mut v: ui.View<Msg>) {
         let rule = v.style(ui.Style { bg: .Some(c_plate_edge()) })
         // Below the grid: the settings of whatever is picked (a block, a jack, a marker), and
         // nothing when nothing is.
-        let picked = !drum_picked(s) && (s.io != 0 || (s.sel is .Some(i) && i < s.chain.len()))
+        let picked = !own_picked(s, DRUM_ROW) && !own_picked(s, SYNTH_ROW) && (s.io != 0 || (s.sel is .Some(i) && i < s.chain.len()))
         if picked { v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule }) }
         if is_mark(s.io) {
             let code = s.io - IO_MARK
@@ -2828,6 +2915,12 @@ pub fn dropdown_options(s: App, which: u64) -> (Vec<str>, Option<u64>) {
             names.push(eq_type_name(kinds[i]))
             if kinds[i] == k { at = .Some(i) }
         }
+    } else if which == DD_SY_KEY {
+        names = sy_key_names()
+        at = .Some(sy_get(s.synth, SY_KEY).to_u64())
+    } else if which == DD_SY_SCALE {
+        for sc in s.synth.scales { names.push(sc.name.clone()) }
+        at = .Some(sy_get(s.synth, SY_SCALE).to_u64())
     } else if which == DD_ZOOM {
         let levels = zoom_levels()
         for i in 0..levels.len() {
@@ -2849,7 +2942,7 @@ pub fn dropdown_label(s: App, which: u64) -> str {
 }
 
 /// A settings dropdown's button: its list floats over the page (`draw_dropdown`).
-priv fn dropdown(s: App, mut v: ui.View<Msg>, which: u64, w: f32) {
+pub fn dropdown(s: App, mut v: ui.View<Msg>, which: u64, w: f32) {
     let open = s.dd is .Some(d) && d.which == which
     let st = v.style(ui.Style {
         bg: .Some(if open { c_raised() } else { c_bg() })
@@ -2938,25 +3031,25 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
     v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
     v.col("app", ui.Box { h: .Fill }) { mut v =>
         // Cmd+, opens settings, as in every Mac app; Escape closes them.
-        v.on_key(.Char { ch: 44u32 }, ui.Mods { cmd: true }, Msg.ShowSettings { open: !s.settings })
-        v.on_key(.Char { ch: 116u32 }, ui.Mods { cmd: true }, Msg.TunerWindow { open: !s.tuner.open })
-        if s.settings { v.on_key(.Escape, ui.Mods {}, Msg.ShowSettings { open: false }) }
+        v.key(.Char { ch: 44u32 }, ui.Mods { cmd: true }, Msg.ShowSettings { open: !s.settings })
+        v.key(.Char { ch: 116u32 }, ui.Mods { cmd: true }, Msg.TunerWindow { open: !s.tuner.open })
+        if s.settings { v.key(.Escape, ui.Mods {}, Msg.ShowSettings { open: false }) }
         // Cmd+Z undoes, Shift+Cmd+Z redoes; Cmd+K searches for a block to add.
-        if !s.settings && !s.drums.open && !s.pd.open {
-            v.on_key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.OpenPicker { replace: false })
+        if !s.settings && !s.drums.open && !s.pd.open && !s.synth.open {
+            v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.OpenPicker { replace: false })
         }
         // Cmd + and Cmd - zoom the interface; Cmd 0 puts it back to 100%.
-        v.on_key(.Char { ch: 61u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: 1 })
-        v.on_key(.Char { ch: 43u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: 1 })
-        v.on_key(.Char { ch: 43u32 }, ui.Mods { cmd: true, shift: true }, Msg.ZoomStep { by: 1 })
-        v.on_key(.Char { ch: 45u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: -1 })
-        v.on_key(.Char { ch: 48u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: 0 })
-        if !s.settings && !s.pd.open {
-            v.on_key(.Char { ch: 122u32 }, ui.Mods { cmd: true }, Msg.Undo)
-            v.on_key(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, Msg.Redo)
+        v.key(.Char { ch: 61u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: 1 })
+        v.key(.Char { ch: 43u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: 1 })
+        v.key(.Char { ch: 43u32 }, ui.Mods { cmd: true, shift: true }, Msg.ZoomStep { by: 1 })
+        v.key(.Char { ch: 45u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: -1 })
+        v.key(.Char { ch: 48u32 }, ui.Mods { cmd: true }, Msg.ZoomStep { by: 0 })
+        if !s.settings && !s.pd.open && !s.synth.open {
+            v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true }, Msg.Undo)
+            v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, Msg.Redo)
         }
         // With a block selected: Backspace removes it and B bypasses it (as in Cortex Control).
-        if !s.settings && !s.picker && !s.drums.open && !s.pd.open && s.menu.is_none() && s.kedit.id == NO_KNOB && s.sel is .Some(i) && i < s.chain.len() {
+        if !s.settings && !s.picker && !s.drums.open && !s.pd.open && !s.synth.open && s.menu.is_none() && s.kedit.id == NO_KNOB && s.sel is .Some(i) && i < s.chain.len() {
             v.key(.Backspace, ui.Mods {}, Msg.RemoveBlock)
             v.key(.Delete, ui.Mods {}, Msg.RemoveBlock)
             v.key(.Char { ch: 98u32 }, ui.Mods {}, Msg.ToggleBlock { ix: i })
@@ -2968,7 +3061,8 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
             } else {
             v.scroll("main", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.all(18.0) }) { mut v =>
                 draw_chain(s, mut v)
-                if shows_drum_chain(s) { draw_drum_panel(s, mut v) }
+                if shows_drum_chain(s) { draw_own_panel(s, mut v, DRUM_ROW) }
+                if shows_synth_chain(s) { draw_own_panel(s, mut v, SYNTH_ROW) }
             }
             }
         }
@@ -2977,9 +3071,10 @@ pub fn draw(s: App, mut v: ui.View<Msg>) {
     }
         if s.picker && !s.settings { draw_picker(s, mut v) }
         if s.drums.open && !s.settings { draw_drums(s, mut v) }
+        if s.synth.open && !s.settings { draw_synth(s, mut v) }
         if s.tuner.open && !s.settings { draw_tuner(s, mut v) }
         if s.eq_open && !s.settings { draw_eq_window(s, mut v) }
-        if s.dd is .Some(d) && (s.settings || s.eq_open) { draw_dropdown(s, d, mut v) }
+        if s.dd is .Some(d) && (s.settings || s.eq_open || s.synth.open) { draw_dropdown(s, d, mut v) }
         if s.midi.open && !s.settings { draw_midi(s, mut v) }
         if (s.pd.open || s.pd.chooser) && !s.settings { draw_pedal_window(s, mut v) }
         if s.menu is .Some(m) && m.ix < s.chain.len() && !s.settings { draw_block_menu(s, m.clone(), mut v) }
@@ -3059,7 +3154,6 @@ priv fn creator_chip(s: App, mut v: ui.View<Msg>) {
 
 priv fn picker_search(s: App, mut v: ui.View<Msg>) {
     v.row("search", ui.Box { align: .Center, gap: 10.0, h: .Fixed { pt: 56.0 }, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
-        v.on_key(.Enter, ui.Mods {}, Msg.SearchNow)
         sf_icon(mut v, "glass", "magnifyingglass", 20.0, 16.0, 5u8, .Color { color: c_muted() })
         let where = if s.pick_replace { "this block" } else if s.slot is .Some(sl) { slot_name(sl.row, sl.col) } else { "the chain" }
         let bare = v.style(ui.Style {
@@ -3072,6 +3166,8 @@ priv fn picker_search(s: App, mut v: ui.View<Msg>) {
             pad: ui.Insets.xy(2.0, 0.0)
         })
         v.field("q", "Search amps, pedals, cabs for ${where}…", s.lib.query_draft, ui.FieldSpec { h: .Fixed { pt: 24.0 }, style: bare }) { move text => Msg.SearchDraft { text: move text } }
+        // (On the field: it hears of a key only while it has the focus.)
+        v.on_key(.Enter, ui.Mods {}, Msg.SearchNow)
         if s.lib.job == Job.List { ui.kit.spinner(mut v, "spin", 14.0, c_muted()) }
         if !s.lib.query_draft.is_empty() { link(mut v, "clear", "✕", c_muted(), Msg.ClearSearch) }
     }
@@ -3309,7 +3405,16 @@ priv fn link_poll(mut s: App, mut cmds: ui.Cmds<Msg>) needs { Namb } {
         s.preset_name = preset_name_text()
     }
     if (bits & 4i32) != 0i32 { Namb.window_front() }
-    if s.link_host.is_empty() { s.link_host = link_host_text() }
+    // What was recorded into its loop, in the plugin.
+    if (bits & 8i32) != 0i32 {
+        read_synth(mut s)
+        if s.synth.open { sy_examine(mut s) }
+    }
+    // The first word from the plugin: who it is in, and whether it is the synth, which opens on it.
+    if s.link_host.is_empty() {
+        s.link_host = link_host_text()
+        if !s.link_host.is_empty() && Namb.link_wants_synth() != 0i32 { sy_on_window(mut s, true) }
+    }
     if (bits & 2i32) != 0i32 { cmds.quit() }
 }
 
@@ -3441,6 +3546,7 @@ pub fn typable(id: u64, text: str) -> bool {
 
 /// A knob's value as a bare number to type over: percent for mix and pan, whole Hz and ms.
 pub fn edit_text(id: u64, value: f32) -> str {
+    if is_synth_knob(id) { return sy_edit(sy_field(id), value) }
     let pan = (id >= K_ROW_PAN && id < K_ROW_PAN + ROWS) || id == K_BALANCE || id == K_BALANCE + 1
     if pan || id == K_BLOCK_MIX { return "${std.f32.round(value * 100.0).to_i64()}" }
     if is_freq(id) || id == K_BLOCK_PREDELAY || id == P_DRUM_TEMPO || id == P_DRUM_SWING { return "${std.f32.round(value).to_i64()}" }
@@ -3577,6 +3683,23 @@ priv fn records_step(m: Msg) -> bool {
         Msg.Knob { id, dy, phase } => phase == 2u8
         Msg.BlockDrag { ix, phase, dx, dy, w, h } => phase == 2u8
         Msg.MarkDrag { pair, join, phase, dx, stride } => false
+        // So has the synth.
+        Msg.SyWindow { open } => false
+        Msg.SyPlay => false
+        Msg.SyPage { ix } => false
+        Msg.SyPick { ix } => false
+        Msg.SySurprise => false
+        Msg.SyNaming { open } => false
+        Msg.SyNameDraft { text } => false
+        Msg.SySave => false
+        Msg.SyDelete => false
+        Msg.SySet { field, value } => false
+        Msg.SyUndo { forward } => false
+        Msg.SyClear => false
+        Msg.SyHear { pitch } => false
+        Msg.SyDraw { phase, right, x, row, edge } => false
+        Msg.SyLouder { x, row, dy, precise } => false
+        Msg.SyDrag { which, phase, x, up } => false
         // Building a pedal has its own undo; what it comes to is one step, when it is done.
         Msg.PdNew => false
         Msg.PdChoose => false
@@ -3630,6 +3753,7 @@ priv fn after_history(mut s: App, note: str) needs { Namb } {
     refresh_chain(mut s)
     refresh_rig(mut s)
     read_drums(mut s)
+    read_synth(mut s)
     s.drag = .None
     s.mark = .None
     if s.sel is .Some(i) && i >= s.chain.len() { s.sel = .None }
@@ -3908,6 +4032,7 @@ priv fn finish_one(mut s: App, job: Job, state: i32, mut cmds: ui.Cmds<Msg>) nee
 
 /// A knob's value: a rig setting, or a setting of the selected block.
 priv fn knob_value(s: App, id: u64) -> f32 {
+    if is_synth_knob(id) { return sy_part_get(s.synth, sy_part_of(id), sy_field(id)) }
     if id >= K_ROW_PAN && id < K_ROW_PAN + ROWS { return s.route.pan[id - K_ROW_PAN] }
     if id >= K_ROW_LEVEL && id < K_ROW_LEVEL + ROWS { return s.route.level[id - K_ROW_LEVEL] }
     if id == K_BALANCE || id == K_BALANCE + 1 { return s.route.balance[id - K_BALANCE] }
@@ -3924,6 +4049,10 @@ priv fn knob_value(s: App, id: u64) -> f32 {
 }
 
 priv fn knob_set(mut s: App, id: u64, value: f32) needs { Namb } {
+    if is_synth_knob(id) {
+        sy_set_part(mut s, sy_part_of(id), sy_field(id), value)
+        return
+    }
     if id >= K_ROW_PAN && id < K_ROW_PAN + ROWS {
         s.route.pan[id - K_ROW_PAN] = value
         Namb.route_set((R_PAN + id - K_ROW_PAN).to_i32(), value.to_f64())
@@ -3981,7 +4110,9 @@ priv fn read_folders(mut s: App) needs { T3k } {
 
 pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, T3k, ui.desktop.Host } {
     let step = records_step(msg)
+    let finishes = s.synth.open && sy_finishes(msg)
     handle(mut s, move msg, mut cmds)
+    if finishes && s.synth.open { sy_examine(mut s) }
     // Each finished change becomes one undo step (the engine skips it when nothing changed).
     if step {
         // While a pedal is on the board, a turned knob changes the drawing, not the history.
@@ -4276,6 +4407,12 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             if s.running {
                 s.meters = read_meters()
                 read_drum_meters(mut s.drums)
+                read_synth_meters(mut s.synth)
+                if !std.os.macos() && !std.os.windows() { sy_typed_tick(mut s) }
+                if !s.linked && Namb.synth_take() != 0i32 {
+                    read_synth(mut s)
+                    if s.synth.open { sy_examine(mut s) }
+                }
             }
             pd_watch(mut s)
             midi_poll(mut s, mut cmds)
@@ -4292,6 +4429,8 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             }
         }
         Msg.KnobField { id, change: edit } => {
+            // One of a few things has no number to type: it is turned.
+            if is_synth_knob(id) && sy_is_choice(sy_field(id)) { return }
             let change = edit.change
             if s.kedit.id != id {
                 // A click on a value: finish the one being typed, then hold this knob's number,
@@ -4322,6 +4461,145 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             let note = if !on { "Drums stopped." } else if s.drums.host || s.linked { "Drums on: they play when the DAW plays." } else { "Drums: ${s.drums.name} at ${tempo_label(s.drums.tempo)}." }
             say(mut s, note)
         }
+        Msg.SyWindow { open } => {
+            commit_knob(mut s)
+            s.dd = .None
+            sy_on_window(mut s, open)
+        }
+        Msg.SyPlay => {
+            let on = sy_get(s.synth, SY_PLAY) < 0.5
+            if on && !s.running && !s.linked {
+                start_audio(mut s, mut cmds)
+                if !s.running { return }
+            }
+            sy_set(mut s, SY_PLAY, bool_param(on))
+            if on { ensure_tick(mut s, mut cmds) }
+            say(mut s, if !on { "Synth stopped." } else if s.drums.host || s.linked { "Synth on: it plays when the DAW plays." } else { "Synth: ${sy_name(s.synth)}." })
+        }
+        Msg.SyPart { ix } => {
+            commit_knob(mut s)
+            if s.synth.page == SY_SET { s.synth.page = SY_SOUND }
+            sy_on_part(mut s, ix)
+        }
+        Msg.SyPartOn { ix } => sy_set_part(mut s, ix, SY_ON, bool_param(sy_part_get(s.synth, ix, SY_ON) < 0.5))
+        Msg.SyOpen { part, page } => {
+            commit_knob(mut s)
+            sy_on_part(mut s, part)
+            s.synth.page = page
+            s.synth.naming = false
+        }
+        Msg.SyView { ix } => {
+            commit_knob(mut s)
+            s.synth.view = ix
+        }
+        Msg.SyEdit { what } => sy_on_edit(mut s, what)
+        Msg.SyStamp { ix } => { s.synth.stamp = ix }
+        Msg.SyLane { phase, x, up } => sy_on_lane(mut s, phase, x, up)
+        Msg.SyBoard { low, octaves } => {
+            sy_hands_off(mut s)
+            sy_set_board(mut s.synth, low, octaves)
+            sy_keep_board(s.synth)
+            // The computer's keys go on playing it.
+            cmds.focus(sy_keys_id())
+        }
+        Msg.SyBoardDrag { phase, by } => {
+            sy_on_board_drag(mut s, phase, by)
+            if phase >= 2 {
+                sy_keep_board(s.synth)
+                cmds.focus(sy_keys_id())
+            }
+        }
+        Msg.SyLaneKind { ix } => { s.synth.lane = ix }
+        Msg.SyTouch { note, vel } => {
+            if note >= 0 && !s.running && !s.linked { start_audio(mut s, mut cmds) }
+            if s.running || s.linked { sy_on_touch(mut s, note, vel) }
+            if note >= 0 {
+                // The computer's keys play it from now on.
+                cmds.focus(sy_keys_id())
+                ensure_tick(mut s, mut cmds)
+            }
+        }
+        Msg.SyLetter { ch, down } => {
+            // 0: the keyboard isn't being typed on any more.
+            if ch == 0u32 {
+                sy_hands_off(mut s)
+                return
+            }
+            if down && !s.running && !s.linked { start_audio(mut s, mut cmds) }
+            if s.running || s.linked { sy_on_letter(mut s, ch, down) }
+            if down { ensure_tick(mut s, mut cmds) }
+        }
+        Msg.SyMidi => {
+            let on = sy_get(s.synth, SY_KEYS) < 0.5
+            sy_set(mut s, SY_KEYS, if on { s.synth.part.to_f32() + 1.0 } else { 0.0 })
+            if on && !s.running && !s.linked { start_audio(mut s, mut cmds) }
+            say(mut s, if on { "Your MIDI keyboard plays the part that shows." } else { "Your MIDI keyboard no longer plays the synth." })
+        }
+        Msg.SyRecord => {
+            let on = sy_get(s.synth, SY_RECORD) < 0.5
+            if on && !s.running && !s.linked {
+                start_audio(mut s, mut cmds)
+                if !s.running { return }
+            }
+            sy_set(mut s, SY_RECORD, bool_param(on))
+            if on {
+                if sy_get(s.synth, SY_KEYS) < 0.5 { sy_set(mut s, SY_KEYS, s.synth.part.to_f32() + 1.0) }
+                sy_set(mut s, SY_ON, 1.0)
+                sy_set(mut s, SY_PLAY, 1.0)
+                ensure_tick(mut s, mut cmds)
+            }
+            say(mut s, if on { "Recording: what you play goes into the loop." } else { "Recording stopped." })
+        }
+        Msg.SyExport { kind } => {
+            commit_knob(mut s)
+            let name = "${if s.synth.set_name.is_empty() { "Loop" } else { s.synth.set_name.clone() }}.${if kind == 0 { "mid" } else { "wav" }}"
+            let picked = if kind == 0 { pick_save("Export the loops as MIDI", name, "", ["mid"]) } else { pick_save("Export the loops as audio", name, "", ["wav"]) }
+            let .Some(path) = picked else { return }
+            if Namb.synth_export(kind.to_i32(), std.bytes.of_str(path)) == 0i32 { say(mut s, "Exported ${name_of_path(path)}.") } else { complain(mut s, engine_error()) }
+        }
+        Msg.SyPage { ix } => {
+            commit_knob(mut s)
+            s.synth.page = ix
+            s.synth.naming = false
+        }
+        Msg.SyPick { ix } => sy_on_pick(mut s, ix)
+        Msg.SySurprise => sy_on_surprise(mut s)
+        Msg.SyNaming { open } => {
+            commit_knob(mut s)
+            s.synth.naming = open
+            if open {
+                s.synth.name_draft = if sy_picked(s.synth) is .Some(it) && it.user { it.name.clone() } else { "" }
+                cmds.focus(sy_name_field_id())
+            }
+        }
+        Msg.SyNameDraft { text } => { s.synth.name_draft = text }
+        Msg.SySave => {
+            let bad = sy_on_save(mut s)
+            if bad.is_empty() { say(mut s, "Saved (in Music/NAM Blood).") } else { complain(mut s, bad) }
+        }
+        Msg.SyDelete => {
+            let gone = sy_on_delete(mut s)
+            if !gone.is_empty() { say(mut s, "Deleted ${gone}. It stays as it is until you pick another.") }
+        }
+        Msg.SySet { field, value } => sy_set(mut s, field, value)
+        Msg.SyUndo { forward } => {
+            commit_knob(mut s)
+            sy_on_undo(mut s, forward)
+        }
+        Msg.SyClear => sy_on_clear(mut s)
+        Msg.SyHear { pitch } => {
+            if !s.running && !s.linked { start_audio(mut s, mut cmds) }
+            if s.running {
+                Namb.synth_play_note(pitch.to_i32())
+                ensure_tick(mut s, mut cmds)
+            }
+        }
+        Msg.SyDraw { phase, right, x, row, edge } => {
+            let hear = sy_on_draw(mut s, phase, right, x, row, edge)
+            if hear >= 0 && s.running { Namb.synth_play_note(hear.to_i32()) }
+        }
+        Msg.SyLouder { x, row, dy, precise } => sy_on_louder(mut s, x, row, dy, precise)
+        Msg.SyDrag { which, phase, x, up } => sy_on_drag(mut s, which, phase, x, up)
         Msg.DrumFill => {
             if !s.drums.play {
                 say(mut s, "Play the drums first; the fill comes in the next bar.")
@@ -4404,6 +4682,28 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
             s.sel = .None
             s.io = 0
             say(mut s, "The drums' chain: click a slot to add a capture or an IR to the drums.")
+        }
+        Msg.SyEffects => {
+            commit_knob(mut s)
+            sy_on_window(mut s, false)
+            s.dd = .None
+            s.show_synth_chain = true
+            s.sel = .None
+            s.io = 0
+            if sy_get(s.synth, SY_ROUTE) > 0.5 {
+                sy_set(mut s, SY_ROUTE, 0.0)
+                say(mut s, "The synth plays on its own now, through this chain. Click a slot to add a pedal or a capture.")
+            } else {
+                say(mut s, "The synth's chain: click a slot to add a pedal or a capture to the synth.")
+            }
+        }
+        Msg.ShowSynthChain { open } => {
+            if !open && synth_chain_used(s.chain) {
+                complain(mut s, "Move or remove the synth effects first.")
+                return
+            }
+            s.show_synth_chain = open
+            if !open && s.slot is .Some(sl) && sl.row == SYNTH_ROW { s.slot = .None }
         }
         Msg.ShowDrumChain { open } => {
             if !open && drum_chain_used(s.chain) {
@@ -4826,6 +5126,10 @@ priv fn handle(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Namb, 
                         eq_set(mut s, s.eq_sel, EQ_Q, 0.71)
                     }
                 }
+            } else if which == DD_SY_KEY {
+                sy_set(mut s, SY_KEY, ix.to_f32())
+            } else if which == DD_SY_SCALE {
+                sy_set(mut s, SY_SCALE, ix.to_f32())
             } else if which == DD_ZOOM {
                 if zoom_levels().get_cloned(ix) is .Some(pct) { set_zoom(mut s, pct) }
             }
@@ -5110,6 +5414,7 @@ pub fn initial_state() -> App needs { Namb, T3k } {
     s.audio_rate = std.num.max<i32>(Namb.audio_pref_rate(), 0i32).to_u64()
     s.audio_frames = std.num.max<i32>(Namb.audio_pref_frames(), 16i32).to_u64()
     s.zoom = std.num.min<u64>(Namb.ui_zoom().to_u64(), zoom_max())
+    sy_read_board(mut s)
     let link = link_arg_text()
     if !link.is_empty() {
         if Namb.link_connect(std.bytes.of_str(link)) == 0i32 {
@@ -5121,10 +5426,12 @@ pub fn initial_state() -> App needs { Namb, T3k } {
     }
     sync_rig(s.rig)
     read_drums(mut s)
+    read_synth(mut s)
     // Back from an update's restart: the rig as it was.
     if !s.linked && Namb.resume_load() == 1i32 { after_history(mut s, "Updated to NAM Blood ${APP_VERSION}.") }
     s.upd_auto = Namb.update_auto() != 0i32
     if !s.linked {
+        Namb.note_app()
         let _ = Namb.update_check(std.bytes.of_str(APP_VERSION), 0)
         s.upd = read_update()
     }
@@ -5401,6 +5708,9 @@ priv fn draw_footer(s: App, mut v: ui.View<Msg>) {
         metro_button(s, mut v)
         beat_lights(s, mut v)
         if s.metro { foot_value(s, mut v, "mlevel", P_METRO_DB, "${fixed1(s.metro_db)} dB", 62.0) }
+        foot_rule(mut v, "r4")
+        foot_button(mut v, "synth", "Synth", s.synth.open, Msg.SyWindow { open: true })
+        draw_synth_foot(s, mut v)
         v.space()
         if !s.status.is_empty() && s.status_bad {
             txt(mut v, "problem", s.status, 12.0, ui.FACE_REGULAR, c_blood())
@@ -5447,10 +5757,12 @@ priv fn foot_value(s: App, mut v: ui.View<Msg>, key: str, id: u64, shown: str, w
         pad: ui.Insets.xy(2.0, 0.0)
     })
     v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 } }) { mut v =>
-        v.on_key(.Enter, ui.Mods {}, Msg.CommitKnob)
-        v.on_key(.Escape, ui.Mods {}, Msg.CancelKnob)
         let f = if editing { s.kedit.field.clone() } else { ui.TextField { value: shown.clone() } }
         v.text_field("value", shown, f, ui.FieldSpec { h: .Fixed { pt: 22.0 }, style: fst }) { move change => Msg.KnobField { id, change: FieldEdit { change: move change } } }
+        if editing {
+            v.on_key(.Enter, ui.Mods {}, Msg.CommitKnob)
+            v.on_key(.Escape, ui.Mods {}, Msg.CancelKnob)
+        }
     }
 }
 

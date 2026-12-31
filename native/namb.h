@@ -41,7 +41,98 @@ enum {
   // The output EQ's two modes (NAMB_P_TONE_ON switches whichever is in use).
   NAMB_P_EQ_MODE = 22,         // 0 bass, middle and treble; 1 the parametric EQ
   NAMB_P_EQ_BAND = 23,         // the parametric bands: NAMB_EQ_PARAM(band, field)
-  NAMB_P_COUNT = 23 + 20 * 5
+  // The looping synth (not part of tone presets): three parts, each with a sound and a loop:
+  // NAMB_P_SYNTH + part * NAMB_SY_STRIDE + NAMB_SY_*.
+  NAMB_P_SYNTH = 23 + 20 * 5,
+  NAMB_P_COUNT = NAMB_P_SYNTH + 3 * 100
+};
+#define NAMB_SY_PARTS 3
+#define NAMB_SY_STRIDE 100
+
+/* The synth's settings. Shared by the parts (the first part's are the ones that count): play, level,
+   route, key, scale, keys and record. The loop's: bars, the arpeggio, swing and feel. The part's:
+   volume, pan and on. The rest are the sound's. */
+enum {
+  NAMB_SY_PLAY = 0,     // 1 plays (in a DAW: plays while the DAW plays)
+  NAMB_SY_LEVEL = 1,    // dB, -40..+6
+  NAMB_SY_ROUTE = 2,    // 0 through a chain of its own, as the drums; 1 through the guitar's rig
+  NAMB_SY_KEY = 3,      // 0 (C) .. 11 (B)
+  NAMB_SY_SCALE = 4,    // namb_synth_scales; the notes move along when it changes
+  NAMB_SY_BARS = 5,     // 1, 2, 4 or 8
+  NAMB_SY_ARP = 6,      // 0 off, 1 up, 2 down, 3 up and down, 4 random, 5 the whole chord
+  NAMB_SY_ARP_RATE = 7, // 0 a beat, 1 an eighth, 2 an eighth triplet, 3 a sixteenth
+  NAMB_SY_OCTAVE = 8,   // -2..2
+  NAMB_SY_SHAPE = 9,    // the first oscillator: 0 sine, 1 triangle, 2 saw, 3 square, or between
+  NAMB_SY_SHAPE2 = 10,  // the second's
+  NAMB_SY_MIX2 = 11,    // how much of the second, 0..1
+  NAMB_SY_TUNE2 = 12,   // its tuning, semitones, -24..24
+  NAMB_SY_SPREAD = 13,  // the first doubled out of tune and out to the sides, 0..1
+  NAMB_SY_SUB = 14,     // a sine an octave below, 0..1
+  NAMB_SY_NOISE = 15,   // 0..1
+  NAMB_SY_FILTER = 16,  // 0 low-pass, 1 band-pass, 2 high-pass, 3 gentle low-pass, 4 notch
+  NAMB_SY_CUTOFF = 17,  // Hz, 40..18000
+  NAMB_SY_RESO = 18,    // 0..1
+  NAMB_SY_SWEEP = 19,   // how far each note opens (or closes) the filter, -1..1 (five octaves)
+  NAMB_SY_SWEEP_TIME = 20, // and how long that takes to settle, seconds, 0.02..4
+  NAMB_SY_DRIVE = 21,   // 0..1
+  NAMB_SY_ATTACK = 22,  // seconds, 0.001..3
+  NAMB_SY_DECAY = 23,   // seconds, 0.02..4
+  NAMB_SY_SUSTAIN = 24, // 0..1
+  NAMB_SY_RELEASE = 25, // seconds, 0.01..5
+  NAMB_SY_MONO = 26,    // 1 plays one note at a time
+  NAMB_SY_GLIDE = 27,   // seconds from one note to the next, 0..0.5
+  NAMB_SY_MOVE_RATE = 28, // the slow wave's length: 0 four bars, 2 bars, 1 bar, 1/2, 1/4, 1/8, 1/8 triplet, 7 1/16
+  NAMB_SY_MOVE_FILTER = 29, // how much it moves the filter, 0..1
+  NAMB_SY_MOVE_PITCH = 30,  // the pitch
+  NAMB_SY_MOVE_VOLUME = 31, // the volume
+  NAMB_SY_CHORUS = 32,  // 0..1
+  NAMB_SY_DELAY = 33,   // 0..1
+  NAMB_SY_DELAY_TIME = 34, // 0 1/16, 1/8, 1/8 dotted, 1/4, 4 1/2
+  NAMB_SY_REVERB = 35,  // 0..1
+  NAMB_SY_TRIM = 36,    // dB, evens out how loud the sounds are, -24..24
+  NAMB_SY_FINE2 = 37,   // the second oscillator's fine tuning, cents, -50..50
+  NAMB_SY_WIDTH = 38,   // the square's width, 0.05..0.95 (0.5 is a true square)
+  NAMB_SY_FM = 39,      // the second bends the first's phase, 0..1
+  NAMB_SY_RING = 40,    // the first times the second, 0..1
+  NAMB_SY_VOICES = 41,  // how many copies NAMB_SY_SPREAD makes: 3, 5 or 7
+  NAMB_SY_SUB_OCT = 42, // how many octaves below the sub is: 1 or 2
+  NAMB_SY_TRACK = 43,   // how much the filter follows the pitch, 0..1
+  NAMB_SY_VEL_FILTER = 44, // how much a harder note opens the filter, 0..1
+  NAMB_SY_SWEEP_ATTACK = 45, // the filter envelope's rise, seconds, 0.001..3
+  NAMB_SY_SWEEP_SUSTAIN = 46, // and where it settles, 0..1
+  NAMB_SY_MOVE_SHAPE = 47, // the slow wave: 0 sine, 1 triangle, 2 saw, 3 square, 4 random steps
+  NAMB_SY_MOVE_FADE = 48, // it fades in over each note, seconds, 0..4
+  NAMB_SY_MOVE_PAN = 49, // from side to side, 0..1
+  NAMB_SY_MOVE_WIDTH = 50, // the square's width, 0..1
+  NAMB_SY_MOVE2_RATE = 51, // a second slow wave: as NAMB_SY_MOVE_RATE
+  NAMB_SY_MOVE2_SHAPE = 52,
+  NAMB_SY_MOVE2_TO = 53, // 0 filter, 1 pitch, 2 volume, 3 pan, 4 width, 5 second oscillator, 6 FM
+  NAMB_SY_MOVE2_AMOUNT = 54, // -1..1
+  NAMB_SY_VEL_VOLUME = 55, // how much louder a harder note is, 0..1
+  NAMB_SY_DRIVE_TYPE = 56, // 0 warm, 1 hard, 2 fold, 3 crush
+  NAMB_SY_CHORUS_RATE = 57, // Hz, 0.05..5
+  NAMB_SY_CHORUS_DEPTH = 58, // 0..1
+  NAMB_SY_FEEDBACK = 59, // the echo's, 0..0.95
+  NAMB_SY_DELAY_TONE = 60, // 0 dark .. 1 bright
+  NAMB_SY_DELAY_WIDTH = 61, // 0 in the middle .. 1 from side to side
+  NAMB_SY_REVERB_SIZE = 62, // 0..1
+  NAMB_SY_REVERB_TONE = 63, // 0 dark .. 1 bright
+  NAMB_SY_LOW_CUT = 64, // Hz, 20 (off)..1000
+  NAMB_SY_BASS = 65,    // dB, -12..12
+  NAMB_SY_TREBLE = 66,  // dB, -12..12
+  NAMB_SY_STEREO = 67,  // 0 mono, 1 as it is, 2 twice as wide
+  NAMB_SY_PHASER = 68,  // 0..1
+  NAMB_SY_PHASER_RATE = 69, // Hz, 0.05..5
+  NAMB_SY_SWING = 70,   // percent, 50..75; 49 is as the drums'
+  NAMB_SY_GATE = 71,    // how long the arpeggio's notes are, of the time between them, 0.1..1
+  NAMB_SY_ARP_OCT = 72, // how many octaves it climbs, 1..4
+  NAMB_SY_HUMAN = 73,   // how loosely it plays, 0..1
+  NAMB_SY_VOLUME = 74,  // the part's, dB, -40..+6
+  NAMB_SY_PAN = 75,     // -1..1
+  NAMB_SY_ON = 76,      // 1 the part plays
+  NAMB_SY_KEYS = 77,    // the part a MIDI keyboard plays, 1..3; 0 none
+  NAMB_SY_RECORD = 78,  // 1 what is played by hand goes into that part's loop
+  NAMB_SY_FIELDS = 79
 };
 
 /* The parametric EQ: up to NAMB_EQ_BANDS bands, each with five parameters: on (0/1), frequency
@@ -77,6 +168,12 @@ enum {
   NAMB_M_TUNER_DB = 13,  // the input level the tuner hears, dBFS
   NAMB_M_METRO_BEAT = 14, // the beat of the bar (0..3) the metronome last clicked; -1 when off
   NAMB_M_MIDI_VERSION = 15, // bumped each time the MIDI mappings change (a plugin's editor reloads them)
+  // The synth's parts, four each: NAMB_M_SYNTH_POS + part * 4.
+  NAMB_M_SYNTH_POS = 16,   // where its loop is, in sixteenths; -1 stopped
+  NAMB_M_SYNTH_LEVEL = 17, // how loud it is, 0..1
+  NAMB_M_SYNTH_CUTOFF = 18, // the newest note's filter, Hz; 0 with none
+  NAMB_M_SYNTH_ENV = 19,   // and its volume envelope, 0..1
+  NAMB_M_COUNT = 28
 };
 
 // Lifecycle.
@@ -97,11 +194,13 @@ uint64_t namb_last_error(uint8_t* buf, size_t cap);
 //
 // Below the grid, row NAMB_DRUM_ROW is the drums' own chain: the drum machine plays through
 // its blocks in stereo, without the guitar's gate, EQ or volume. Presets leave it alone (a
-// preset is a guitar rig), but the plugin's state and undo keep it.
+// preset is a guitar rig), but the plugin's state and undo keep it. Row NAMB_SYNTH_ROW is the same
+// for the looping synth.
 #define NAMB_ROWS 4
 #define NAMB_COLS 8
 #define NAMB_DRUM_ROW 4
-#define NAMB_MAX_BLOCKS ((NAMB_ROWS + 1) * NAMB_COLS)
+#define NAMB_SYNTH_ROW 5
+#define NAMB_MAX_BLOCKS ((NAMB_ROWS + 2) * NAMB_COLS)
 
 // Routing ids for namb_route_set / namb_route_get.
 enum {
@@ -306,6 +405,34 @@ int32_t namb_drum_state_apply(const uint8_t* text, size_t len);
 // Plugin: the host's transport for the block about to render. state -1 none, 0 stopped, 1 playing.
 void namb_host_transport(void* inst, int32_t state, double beats, double bpm);
 
+// ---------------------------------------------------------------------------
+// The looping synth: three parts that play together, each with a sound and a loop. Its settings are
+// NAMB_P_SYNTH + part * NAMB_SY_STRIDE + NAMB_SY_*. The calls below act on the part picked with
+// namb_synth_part. Notes travel as text, "start,length,pitch,velocity,chance;..." (sixteenths;
+// semitones over the key, 0..24; tenths). Sounds, loops and whole sets (all three parts) are picked,
+// saved and deleted apart (`which`: 0 a sound, 1 a loop, 2 a set); the player's own go to
+// ~/Music/NAM Blood/Synth sounds, Synth loops and Synth sets.
+int32_t namb_synth_part(int32_t part);         // 0..2, or -1 to ask; the part picked now
+uint64_t namb_synth_notes(uint8_t* buf, size_t cap);
+void namb_synth_set_notes(const uint8_t* text, size_t len);
+uint64_t namb_synth_scales(uint8_t* buf, size_t cap); // a line each: "name\t0,2,4,5,7,9,11"
+uint64_t namb_synth_list(int32_t which, uint8_t* buf, size_t cap); // a line each: "group\tname\tuser(0|1)"
+int32_t namb_synth_current(int32_t which);     // the one playing, or -1
+uint64_t namb_synth_name(int32_t which, uint8_t* buf, size_t cap);
+int32_t namb_synth_edited(int32_t which);      // 1 when changed since picked or saved
+int32_t namb_synth_pick(int32_t which, int32_t index); // 0 or -1
+int32_t namb_synth_save(int32_t which, const uint8_t* name, size_t len); // its index, or -1
+int32_t namb_synth_delete(int32_t which, int32_t index); // the player's own only; 0 or -1
+void namb_synth_surprise(int32_t which);       // a new sound, or new notes in this scale
+void namb_synth_play_note(int32_t pitch);      // plays one short note now, 0..24
+void namb_synth_key(int32_t note, int32_t vel); // a key of the part's, as a MIDI note: down, or up at vel 0
+// Main thread, often: puts what was recorded into the loop. 1 when notes were added.
+int32_t namb_synth_take(void);
+// The loops as a file: 0 MIDI, 1 WAV (one time round, as it sounds). 0, or -1 with namb_last_error.
+int32_t namb_synth_export(int32_t kind, const uint8_t* path, size_t len);
+uint64_t namb_synth_state(uint8_t* buf, size_t cap); // all of it but whether it plays, JSON
+int32_t namb_synth_state_apply(const uint8_t* text, size_t len);
+
 // Fixes the window's size (no resize, no zoom). Main thread. Returns the windows locked.
 // ---------------------------------------------------------------------------
 // Plugin hosting. Each plugin instance owns an engine; namb_instance_use picks the engine the
@@ -334,13 +461,14 @@ void namb_history_reset(void);
 enum { NAMB_LINK_PARAM = 1, NAMB_LINK_BLOCK = 2, NAMB_LINK_ROUTE = 3, NAMB_LINK_STATE = 4,
        NAMB_LINK_DRUMS = 5, NAMB_LINK_DRUM_FILL = 6, NAMB_LINK_DRUM_HIT = 7, NAMB_LINK_MIDI = 8,
        NAMB_LINK_MIDI_LEARN = 9, NAMB_LINK_SOUNDS = 10, NAMB_LINK_RIFF = 11, NAMB_LINK_PEDAL = 12,
-       NAMB_LINK_WATCH = 13 };
+       NAMB_LINK_WATCH = 13, NAMB_LINK_SYNTH = 14, NAMB_LINK_SYNTH_NOTE = 15,
+       NAMB_LINK_SYNTH_KEY = 16 };
 int32_t namb_link_connect(const uint8_t* path, size_t len); // 0 linked
 int32_t namb_linked(void);
 uint64_t namb_link_arg(uint8_t* buf, size_t cap); // the --link path the app was opened with
 void namb_window_front(void);                      // activate the app and raise its window
 // Main thread, often: applies what the plugin sent. Bits: 1 the rig changed, 2 the link closed,
-// 4 bring the window to the front.
+// 4 bring the window to the front, 8 the synth's notes or settings changed there.
 int32_t namb_link_poll(void);
 // Sends the plugin the whole rig now, for a change that is no step in the history yet (a pedal on
 // the board). Models it has loaded are kept.
@@ -348,6 +476,7 @@ void namb_link_sync(void);
 void namb_link_note(int32_t kind, int32_t a, int32_t b, double value); // engine hook
 int32_t namb_link_remote_meter(int32_t id, double* out);
 int64_t namb_link_remote_live(uint8_t* buf, size_t cap); // -1 when there is no plugin
+int32_t namb_link_wants_synth(void);               // 1 when the plugin is the synth instrument: open on it
 uint64_t namb_link_host(uint8_t* buf, size_t cap); // the DAW's name, as the plugin reports it
 
 // Plugin side: one server per instance. `wake` is called (from the link thread) when messages
@@ -360,6 +489,8 @@ int32_t namb_link_clients(void* srv);
 // parameter changed, 2 the rig changed.
 int32_t namb_link_pump(void* srv);
 void namb_link_push_state(void* srv);                 // main thread: the whole rig to the editor
+void namb_link_push_synth(void* srv);                 // main thread: the synth alone, after its notes were recorded
+void namb_link_set_synth(void* srv);                  // this plugin is the synth's: its editor opens on it
 void namb_link_push_param(void* srv, int32_t id, double value);
 void namb_link_push_preset(void* srv, int32_t preset); // a preset MIDI asked for, for the editor to load
 void namb_link_front(void* srv);                      // ask the editor to come forward
@@ -391,6 +522,8 @@ enum { NAMB_UPDATE_IDLE = 0, NAMB_UPDATE_CHECKING = 1, NAMB_UPDATE_CURRENT = 2, 
        NAMB_UPDATE_DOWNLOADING = 4, NAMB_UPDATE_READY = 5, NAMB_UPDATE_FAILED = 6 };
 int32_t namb_update_auto(void);
 void namb_update_set_auto(int32_t on);
+// Remembers where this copy of the app is, for the plugin to open as its editor.
+void namb_note_app(void);
 int32_t namb_update_check(const uint8_t* version, size_t len, int32_t force);
 int32_t namb_update_state(void);
 uint64_t namb_update_info(uint8_t* buf, size_t cap);
@@ -428,6 +561,10 @@ uint64_t namb_audio_buffer_sizes(int32_t out_index, uint8_t* buf, size_t cap);
 int32_t namb_audio_device_rate(int32_t out_index);
 int32_t namb_ui_zoom(void);
 void namb_set_ui_zoom(int32_t pct);
+/* The synth window's keyboard, kept across launches: how many octaves (0), its lowest key's MIDI
+   number (1) and its height in points (2; 0 for as the window has room). */
+int32_t namb_synth_board(int32_t which);
+void namb_set_synth_board(int32_t octaves, int32_t low, int32_t height);
 
 // ---------------------------------------------------------------------------
 // MIDI control. A mapping ties a controller (a CC or a note, on one channel or any) to a target:
@@ -442,6 +579,7 @@ void namb_set_ui_zoom(int32_t pct);
 #define NAMB_MIDI_FILL 513
 #define NAMB_MIDI_PRESET_NEXT 514
 #define NAMB_MIDI_PRESET_PREV 515
+#define NAMB_MIDI_SYNTH 1000 // + part * NAMB_SY_STRIDE + NAMB_SY_*, for the synth's second and third parts
 
 int32_t namb_midi_open(void);              // the app: listens to every MIDI source (CoreMIDI); 0 or -1
 uint64_t namb_midi_sources(uint8_t* buf, size_t cap); // the sources heard, one name a line

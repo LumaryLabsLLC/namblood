@@ -68,6 +68,54 @@ pub fn main() -> u8 {
         if mode == "split" { s.io = namblood.IO_MARK; s.sel = .None; s.route.split_type = [1.0, 0.0] }
         if mode == "join" { s.io = namblood.IO_MARK + 1; s.sel = .None }
         if mode == "picker" { s.picker = true; s.sel = .None; s.slot = .Some(namblood.Slot { row: 0, col: 3 }); s.lib.query_draft = "marshall"; s.lib.signed_in = true }
+        if mode.starts_with("synth") {
+            let _ = namblood.Namb.init()
+            namblood.sy_on_window(mut s, true)
+            if mode == "synthloop" || mode == "syntharp" || mode == "synthall" { s.synth.page = 1 }
+            if mode == "synthall" { namblood.sy_set(mut s, namblood.SY_SCALE, 8.0) }
+            if mode == "syntharp" { namblood.sy_set(mut s, namblood.SY_ARP, 1.0); namblood.sy_set(mut s, namblood.SY_BARS, 1.0) }
+            if mode == "synth" || mode == "synthloop" {
+                namblood.sy_set(mut s, namblood.SY_PLAY, 1.0)
+                s.synth.pos = 21.4
+                s.synth.env = 0.93
+                s.synth.env_was = 0.95
+                s.synth.cut = 2300.0
+            }
+            if mode == "synthname" { s.synth.naming = true }
+            if mode == "synthtall" || mode == "synthwide" {
+                s.synth.page = 1
+                namblood.sy_set_board(mut s.synth, 12, if mode == "synthwide" { 7 } else { 3 })
+                if mode == "synthtall" { s.synth.board_h = 210.0 }
+            }
+            for i in 1..6 { if mode == "synth${i}" { s.synth.view = i } }
+            // The sets, playing, the second part shown behind them.
+            if mode == "synthset" || mode == "synthrec" {
+                let _ = namblood.Namb.synth_pick(2i32, 1i32)
+                namblood.read_synth(mut s)
+                s.synth.page = 2
+                namblood.sy_set(mut s, namblood.SY_PLAY, 1.0)
+                for k in 0..3 {
+                    s.synth.parts[k].pos = 9.4
+                    s.synth.parts[k].loud = 0.2
+                }
+                s.synth.pos = 9.4
+            }
+            if mode == "synthrec" {
+                s.synth.page = 1
+                s.synth.lane = 1
+                s.synth.touch = 64
+                namblood.sy_set(mut s, namblood.SY_KEYS, 1.0)
+                namblood.sy_set(mut s, namblood.SY_RECORD, 1.0)
+            }
+            // Its own chain, under the grid.
+            if mode == "synthchain" {
+                namblood.sy_on_window(mut s, false)
+                s.show_synth_chain = true
+                s.chain[3].row = namblood.SYNTH_ROW
+                s.chain[3].col = 2
+                s.sel = .Some(3)
+            }
+        }
         if mode == "drums" || mode == "drumzoom" { s.drums.open = true }
         if mode == "in" { s.io = namblood.IO_IN; s.sel = .None }
         if mode == "out" { s.io = namblood.IO_OUT; s.sel = .None }
@@ -117,7 +165,8 @@ pub fn main() -> u8 {
         // its diode picked, `boardN` starter N, `boardempty`, `boardwire` a wire on its way,
         // `pedalblock` the finished pedal in the chain.
         if mode.starts_with("build") || mode.starts_with("easy") || mode.starts_with("board") || mode == "pedalblock" || mode == "blockfull" {
-            s = namblood.App { running: true }
+            let shown = demo_state()
+            s = namblood.App { running: true, meters: shown.meters, lib: shown.lib }
             s.slot = .Some(namblood.Slot { row: 0, col: 1 })
             namblood.pd_new(mut s)
             s.pd.easy_list = mode == "build" || mode == "buildmine" || mode.starts_with("easy")

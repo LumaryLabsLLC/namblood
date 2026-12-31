@@ -2,24 +2,24 @@
 //   make plugin-test CAPTURE=/path/to/capture.nam
 // Loads the .clap, plays a guitar-like tone through a rig at 44.1 kHz (so the rate conversion
 // runs), moves a parameter as automation, saves and restores the project state, and talks to
-// the instance over its link socket as the editor would.
+// the instance over its link socket as the editor would. Then the instrument: played from MIDI.
 
 #include <clap/clap.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
-#include <dlfcn.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
+#include "../native/namb.h"
+#include "../native/namb_paths.h"
+#include "test_sys.h"
 
 namespace
 {
@@ -110,27 +110,20 @@ double rms(const std::vector<float>& v)
   return std::sqrt(e / std::max<size_t>(1, v.size()));
 }
 
-std::string read_line(int fd, int timeout_ms)
+std::string read_line(test::Sock fd, int timeout_ms)
 {
   std::string line;
   char c;
-  while (true)
-  {
-    pollfd p{fd, POLLIN, 0};
-    if (::poll(&p, 1, timeout_ms) <= 0)
-      return line;
-    if (::read(fd, &c, 1) != 1)
-      return line;
-    if (c == '\n')
-      return line;
+  while (test::readable(fd, timeout_ms) && test::read(fd, &c, 1) == 1 && c != '\n')
     line.push_back(c);
-  }
+  return line;
 }
 
 // Reads lines until one starts with `prefix`, answering main-thread callbacks meanwhile.
-std::string wait_for(int fd, const clap_plugin_t* p, const char* prefix)
+std::string wait_for(test::Sock fd, const clap_plugin_t* p, const char* prefix)
 {
-  for (int i = 0; i < 200; ++i)
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  while (std::chrono::steady_clock::now() < until)
   {
     if (callback_requested.exchange(false))
       p->on_main_thread(p);
@@ -139,6 +132,283 @@ std::string wait_for(int fd, const clap_plugin_t* p, const char* prefix)
       return l;
   }
   return "";
+}
+
+// A while of the host's main thread.
+void idle(const clap_plugin_t* p, int ms)
+{
+  for (int i = 0; i < ms; i += 10)
+  {
+    if (callback_requested.exchange(false))
+      p->on_main_thread(p);
+    test::sleep_ms(10);
+  }
+}
+
+// An instance with stereo buffers, run a block at a time with whatever events are waiting.
+struct Player
+{
+  const clap_plugin_t* p;
+  uint32_t block;
+  std::vector<float> l, r;
+  std::vector<clap_event_note_t> notes;
+  std::vector<clap_event_midi_t> midis;
+  std::vector<clap_event_param_value_t> params;
+  std::vector<const clap_event_header_t*> order;
+  const clap_event_transport_t* transport = nullptr;
+
+  Player(const clap_plugin_t* plugin, uint32_t frames)
+  : p(plugin)
+  , block(frames)
+  , l(frames)
+  , r(frames)
+  {
+  }
+  static uint32_t size(const clap_input_events_t* e) { return uint32_t(static_cast<Player*>(e->ctx)->order.size()); }
+  static const clap_event_header_t* get(const clap_input_events_t* e, uint32_t i) { return static_cast<Player*>(e->ctx)->order[i]; }
+
+  void note(uint16_t type, uint32_t time, int key, double velocity)
+  {
+    clap_event_note_t n{};
+    n.header = {sizeof(n), time, CLAP_CORE_EVENT_SPACE_ID, type, 0};
+    n.note_id = -1;
+    n.key = int16_t(key);
+    n.velocity = velocity;
+    notes.push_back(n);
+  }
+  void param(clap_id id, double value)
+  {
+    clap_event_param_value_t e{};
+    e.header = {sizeof(e), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0};
+    e.param_id = id;
+    e.value = value;
+    params.push_back(e);
+  }
+
+  // Left and right added up, `blocks` long.
+  std::vector<float> run(int blocks)
+  {
+    std::vector<float> all;
+    for (int b = 0; b < blocks; ++b)
+    {
+      order.clear();
+      for (const auto& e : params)
+        order.push_back(&e.header);
+      for (const auto& e : notes)
+        order.push_back(&e.header);
+      for (const auto& e : midis)
+        order.push_back(&e.header);
+      std::stable_sort(order.begin(), order.end(), [](auto* a, auto* c) { return a->time < c->time; });
+      clap_input_events_t ev{this, size, get};
+      clap_output_events_t oev{nullptr, out_push};
+      float* outs[2] = {l.data(), r.data()};
+      clap_audio_buffer_t aout{outs, nullptr, 2, 0, 0};
+      clap_process_t proc{};
+      proc.frames_count = block;
+      proc.audio_outputs = &aout;
+      proc.audio_outputs_count = 1;
+      proc.in_events = &ev;
+      proc.out_events = &oev;
+      proc.transport = transport;
+      p->process(p, &proc);
+      params.clear();
+      notes.clear();
+      midis.clear();
+      for (uint32_t i = 0; i < block; ++i)
+        all.push_back(l[i] + r[i]);
+      if (callback_requested.exchange(false))
+        p->on_main_thread(p);
+    }
+    return all;
+  }
+};
+
+// The first sample louder than `level`, or -1.
+long first_over(const std::vector<float>& v, double level)
+{
+  for (size_t i = 0; i < v.size(); ++i)
+    if (std::fabs(v[i]) > level)
+      return long(i);
+  return -1;
+}
+
+std::string saved(const clap_plugin_t* p)
+{
+  Stream s;
+  clap_ostream_t os{&s, s_write};
+  static_cast<const clap_plugin_state_t*>(p->get_extension(p, CLAP_EXT_STATE))->save(p, &os);
+  return s.data;
+}
+
+std::string text_of(const clap_plugin_t* p, clap_id id, double v)
+{
+  char buf[64] = {};
+  static_cast<const clap_plugin_params_t*>(p->get_extension(p, CLAP_EXT_PARAMS))->value_to_text(p, id, v, buf, sizeof buf);
+  return buf;
+}
+
+constexpr clap_id synth_id(int part, int what) { return clap_id(int(NAMB_P_SYNTH) + part * NAMB_SY_STRIDE + what); }
+
+// The synth as a plugin of its own: MIDI in, stereo out. `instance` counts those made so far.
+void instrument(const clap_plugin_factory_t* factory, const std::string& sockets, int instance)
+{
+  std::printf("the instrument\n");
+  const auto* desc = factory->get_plugin_descriptor(factory, 1);
+  CHECK(desc && std::string(desc->id) == "org.namblood.synth" && std::string(desc->features[0]) == CLAP_PLUGIN_FEATURE_INSTRUMENT,
+        "the second plugin is an instrument");
+  const clap_plugin_t* p = factory->create_plugin(factory, &host, "org.namblood.synth");
+  CHECK(p && p->init(p), "it initializes");
+  auto* ports = static_cast<const clap_plugin_audio_ports_t*>(p->get_extension(p, CLAP_EXT_AUDIO_PORTS));
+  auto* notes = static_cast<const clap_plugin_note_ports_t*>(p->get_extension(p, CLAP_EXT_NOTE_PORTS));
+  auto* params = static_cast<const clap_plugin_params_t*>(p->get_extension(p, CLAP_EXT_PARAMS));
+  auto* latency = static_cast<const clap_plugin_latency_t*>(p->get_extension(p, CLAP_EXT_LATENCY));
+  CHECK(ports->count(p, true) == 0 && ports->count(p, false) == 1 && notes->count(p, true) == 1, "no audio in, stereo out, notes in");
+  clap_param_info_t info{};
+  CHECK(params->count(p) == 50 && params->get_info(p, 0, &info) && info.id == synth_id(0, NAMB_SY_PLAY), "its parameters start with the synth's (%u)",
+        params->count(p));
+
+  for (const double rate : {48000.0, 44100.0, 96000.0})
+  {
+    const uint32_t block = 512;
+    const auto blocks = [&](double secs) { return int(rate * secs / block); };
+    p->activate(p, rate, 1, block);
+    p->start_processing(p);
+    const double delay = latency->get(p);
+    Player play(p, block);
+    // At once and dry, to see where a note starts and ends.
+    for (const int what : {NAMB_SY_ATTACK, NAMB_SY_CHORUS, NAMB_SY_DELAY, NAMB_SY_REVERB})
+      play.param(synth_id(0, what), 0.0);
+    play.param(synth_id(0, NAMB_SY_RELEASE), 0.3);
+    CHECK(rms(play.run(blocks(0.3))) < 1e-5, "silent until a note comes (%.0f Hz)", rate);
+    play.note(CLAP_EVENT_NOTE_ON, 301, 57, 0.9);
+    const auto on = play.run(blocks(0.5));
+    const long at = first_over(on, 1e-4);
+    // (The rate conversion works in small pieces: half a millisecond either way.)
+    CHECK(at >= 301 + long(delay) - long(rate * 0.0005) && at < 301 + long(delay) + long(rate * 0.004), "a note sounds where it falls in the block (sample %ld, asked for 301 with %.0f of latency)",
+          at, delay);
+    CHECK(rms(on) > 1e-3, "and is heard (rms %.4f)", rms(on));
+    play.note(CLAP_EVENT_NOTE_OFF, 100, 57, 0);
+    play.run(blocks(2));
+    double quiet = rms(play.run(blocks(0.5)));
+    CHECK(quiet < 1e-4, "letting go ends it (rms %.6f)", quiet);
+    play.midis.push_back(midi(0x90, 60, 100));
+    CHECK(rms(play.run(blocks(0.5))) > 1e-3, "MIDI notes play it too");
+    play.midis.push_back(midi(0xB0, 123, 0));
+    play.run(blocks(2));
+    CHECK(rms(play.run(blocks(0.3))) < 1e-4, "until all notes off");
+    play.note(CLAP_EVENT_NOTE_ON, 0, 60, 0.8);
+    CHECK(rms(play.run(blocks(0.3))) > 1e-3, "another note");
+    play.note(CLAP_EVENT_NOTE_CHOKE, 0, -1, 0);
+    play.run(blocks(2));
+    CHECK(rms(play.run(blocks(0.3))) < 1e-4, "ends when the host chokes everything");
+    // Many notes a few samples apart, in blocks of an odd size.
+    Player odd(p, 97);
+    for (int k = 0; k < 40; ++k)
+    {
+      for (int i = 0; i < 12; ++i)
+        odd.note(i % 2 ? CLAP_EVENT_NOTE_OFF : CLAP_EVENT_NOTE_ON, uint32_t(i * 8), 48 + i / 2, 0.7);
+      odd.run(1);
+    }
+    const auto rest = odd.run(int(rate * 2 / 97));
+    bool finite = true;
+    for (float x : rest)
+      finite = finite && std::isfinite(x);
+    CHECK(finite && std::fabs(rest.back()) < 1e-4, "a flurry of notes ends cleanly");
+    p->stop_processing(p);
+    p->deactivate(p);
+  }
+
+  // Automation, in the DAW's terms, and what it reads like.
+  {
+    const clap_id cutoff = synth_id(0, NAMB_SY_CUTOFF), volume2 = synth_id(1, NAMB_SY_VOLUME), release = synth_id(0, NAMB_SY_RELEASE);
+    p->activate(p, 48000, 1, 512);
+    Player play(p, 512);
+    double v = 0, back = 0;
+    play.param(cutoff, 0.25);
+    play.param(volume2, -12.0);
+    play.run(1);
+    CHECK(params->get_value(p, cutoff, &v) && std::fabs(v - 0.25) < 1e-9, "automation moves the cutoff");
+    CHECK(params->get_value(p, volume2, &v) && std::fabs(v + 12.0) < 1e-9, "and the second part's volume");
+    CHECK(text_of(p, cutoff, 0.0) == "40 Hz" && text_of(p, cutoff, 1.0) == "18.0 kHz", "a cutoff reads %s to %s", text_of(p, cutoff, 0.0).c_str(),
+          text_of(p, cutoff, 1.0).c_str());
+    CHECK(params->text_to_value(p, cutoff, "1.2 kHz", &back) && text_of(p, cutoff, back) == "1.20 kHz", "1.2 kHz is read and written");
+    CHECK(params->text_to_value(p, release, "350 ms", &back) && text_of(p, release, back) == "350 ms", "so is 350 ms");
+    CHECK(text_of(p, synth_id(0, NAMB_SY_LEVEL), -6.0) == "-6.0 dB", "and -6.0 dB");
+    CHECK(params->text_to_value(p, synth_id(0, NAMB_SY_PAN), "30 L", &back) && std::fabs(back + 0.3) < 1e-9, "and a pan");
+    std::string bad;
+    for (uint32_t i = 0; i < params->count(p); ++i)
+    {
+      params->get_info(p, i, &info);
+      const double some = info.flags & CLAP_PARAM_IS_STEPPED ? info.max_value : info.min_value + 0.37 * (info.max_value - info.min_value);
+      const std::string text = text_of(p, info.id, some);
+      if (info.default_value < info.min_value || info.default_value > info.max_value || !params->text_to_value(p, info.id, text.c_str(), &back) ||
+          text_of(p, info.id, back) != text)
+        bad += std::string(" ") + info.name + " (" + text + ")";
+    }
+    CHECK(bad.empty(), "every value's text reads back%s", bad.c_str());
+    p->deactivate(p);
+  }
+
+  // A project, restored into another instance: also one that says no MIDI.
+  {
+    std::string rig = saved(p);
+    const clap_plugin_t* q = factory->create_plugin(factory, &host, "org.namblood.synth");
+    q->init(q);
+    Stream in{rig};
+    clap_istream_t is{&in, s_read};
+    auto* state = static_cast<const clap_plugin_state_t*>(q->get_extension(q, CLAP_EXT_STATE));
+    double v = 0;
+    CHECK(state->load(q, &is) && params->get_value(q, synth_id(1, NAMB_SY_VOLUME), &v) && std::fabs(v + 12.0) < 1e-6, "a project brings its settings back");
+    CHECK(saved(q) == rig, "and saves the same again");
+    q->destroy(q);
+  }
+
+  // The editor's side.
+  {
+    p->activate(p, 48000, 1, 512);
+    Player play(p, 512);
+    bool ok = false;
+    const test::Sock fd = test::link(sockets + "namblood-" + std::to_string(test::pid()) + "-" + std::to_string(instance) + ".sock", ok);
+    CHECK(ok, "an editor links to it");
+    const std::string hi = wait_for(fd, p, "{\"host\"");
+    CHECK(hi.find("\"synth\":1") != std::string::npos, "and is told it is the synth (%s)", hi.c_str());
+    wait_for(fd, p, "{\"t\":\"state\"");
+    const std::string meters = wait_for(fd, p, "{\"block\"");
+    const size_t sm = meters.find("\"sm\":[");
+    CHECK(sm != std::string::npos && std::count(meters.begin() + long(sm), meters.begin() + long(meters.find(']', sm)), ',') == 4 * NAMB_SY_PARTS - 1,
+          "with meters for its three parts");
+    play.run(100);
+    test::write(fd, "{\"t\":\"sk\",\"n\":64,\"v\":100,\"part\":0}\n");
+    idle(p, 200);
+    CHECK(rms(play.run(30)) > 1e-3, "a key pressed in the editor plays");
+    test::write(fd, "{\"t\":\"sk\",\"n\":64,\"v\":0,\"part\":0}\n");
+    idle(p, 200);
+    play.run(200);
+    CHECK(rms(play.run(30)) < 1e-4, "until it is let go");
+    // Played into the loop while the DAW plays: the editor gets the new loop.
+    clap_event_transport_t tr{};
+    tr.header = {sizeof(tr), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT, 0};
+    tr.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_IS_PLAYING;
+    tr.tempo = 120.0;
+    play.transport = &tr;
+    play.param(synth_id(0, NAMB_SY_PLAY), 1.0);
+    test::write(fd, "{\"id\":" + std::to_string(synth_id(0, NAMB_SY_RECORD)) + ",\"t\":\"p\",\"v\":1}\n");
+    idle(p, 200);
+    for (int b = 0; b < 200; ++b)
+    {
+      tr.song_pos_beats = clap_beattime(std::llround(b * 512 / 48000.0 * 2.0 * double(CLAP_BEATTIME_FACTOR)));
+      if (b == 40)
+        play.note(CLAP_EVENT_NOTE_ON, 0, 60, 0.8);
+      if (b == 70)
+        play.note(CLAP_EVENT_NOTE_OFF, 0, 60, 0.0);
+      play.run(1);
+    }
+    const std::string sy = wait_for(fd, p, "{\"t\":\"sy\"");
+    CHECK(!sy.empty(), "what is played with recording on reaches the editor as a loop (%.80s)", sy.c_str());
+    test::close(fd);
+    p->deactivate(p);
+  }
+  p->destroy(p);
 }
 } // namespace
 
@@ -149,19 +419,29 @@ int main(int argc, char** argv)
     std::fprintf(stderr, "usage: test_host <NAM Blood.clap> <capture.nam>\n");
     return 2;
   }
-  const std::string bundle = argv[1];
-  const std::string capture = argv[2];
-  const std::string bin = bundle + "/Contents/MacOS/NAM Blood";
-  void* lib = dlopen(bin.c_str(), RTLD_NOW | RTLD_LOCAL);
+  const std::vector<std::string> args = test::args(argc, argv);
+  const std::string bundle = args[1];
+  std::string capture = args[2];
+  const bool hold = argc > 4 && std::strcmp(argv[3], "--hold") == 0;
+  const std::string sockets = test::temp();
+  std::unique_ptr<test::OwnHome> home;
+  if (!hold)
+  {
+    home = std::make_unique<test::OwnHome>("namblood-host-test");
+    capture = home->copy(capture);
+  }
+  // On macOS a plugin is a folder.
+  const std::string bin = std::filesystem::is_directory(namb_paths::to_path(bundle)) ? bundle + "/Contents/MacOS/NAM Blood" : bundle;
+  void* lib = test::load(bin);
   if (!lib)
   {
-    std::printf("could not load %s: %s\n", bin.c_str(), dlerror());
+    std::printf("could not load %s: %s\n", bin.c_str(), test::load_error().c_str());
     return 1;
   }
-  auto* entry = static_cast<const clap_plugin_entry_t*>(dlsym(lib, "clap_entry"));
+  auto* entry = static_cast<const clap_plugin_entry_t*>(test::symbol(lib, "clap_entry"));
   CHECK(entry && entry->init(bundle.c_str()), "the bundle exports a CLAP entry");
   auto* factory = static_cast<const clap_plugin_factory_t*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
-  CHECK(factory && factory->get_plugin_count(factory) == 1, "one plugin in the factory");
+  CHECK(factory && factory->get_plugin_count(factory) == 2, "two plugins in the factory");
   const clap_plugin_t* p = factory->create_plugin(factory, &host, "org.namblood.plugin");
   CHECK(p && p->init(p), "the plugin initializes");
 
@@ -170,10 +450,22 @@ int main(int argc, char** argv)
   auto* latency = static_cast<const clap_plugin_latency_t*>(p->get_extension(p, CLAP_EXT_LATENCY));
   auto* gui = static_cast<const clap_plugin_gui_t*>(p->get_extension(p, CLAP_EXT_GUI));
   CHECK(params && state && latency && gui, "params, state, latency and gui are offered");
-  CHECK(params->count(p) == 8, "eight automatable parameters (%u)", params->count(p));
+  CHECK(params->count(p) == 52, "52 automatable parameters (%u)", params->count(p));
+  {
+    // Projects from before the synth's came find the first eight where they were.
+    const clap_id first[] = {NAMB_P_INPUT_DB, NAMB_P_GATE_DB, NAMB_P_TONE_ON, NAMB_P_BASS, NAMB_P_MID, NAMB_P_TREBLE, NAMB_P_OUTPUT_DB, NAMB_P_BYPASS};
+    bool same = true;
+    clap_param_info_t info{};
+    for (uint32_t i = 0; i < 8; ++i)
+      same = same && params->get_info(p, i, &info) && info.id == first[i];
+    CHECK(same, "the first eight in their old places");
+  }
 
   // A rig with one capture, as a DAW project would restore it.
-  std::string rig = std::string("{\"format\":\"namblood-preset\",\"name\":\"Test rig\",\"blocks\":[{\"file\":\"") + capture +
+  std::string shown = capture; // as JSON writes it
+  for (size_t at = 0; (at = shown.find('\\', at)) != std::string::npos; at += 2)
+    shown.insert(at, 1, '\\');
+  std::string rig = std::string("{\"format\":\"namblood-preset\",\"name\":\"Test rig\",\"blocks\":[{\"file\":\"") + shown +
                     "\",\"row\":0,\"col\":0}]}";
   Stream in_state{rig};
   clap_istream_t is{&in_state, s_read};
@@ -244,36 +536,28 @@ int main(int argc, char** argv)
   // The project state holds the rig.
   Stream out_state;
   clap_ostream_t os{&out_state, s_write};
-  CHECK(state->save(p, &os) && out_state.data.find(capture) != std::string::npos, "the saved state holds the capture");
+  CHECK(state->save(p, &os) && out_state.data.find(shown) != std::string::npos, "the saved state holds the capture");
   CHECK(out_state.data.find("Test rig") != std::string::npos, "and the rig's name");
 
   // The editor's side of the link.
-  char path[256];
-  const char* tmp = std::getenv("TMPDIR");
-  std::string dir = tmp && *tmp ? tmp : "/tmp/";
-  if (dir.back() != '/')
-    dir.push_back('/');
-  std::snprintf(path, sizeof(path), "%snamblood-%d-0.sock", dir.c_str(), int(getpid()));
-  int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
-  CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "an editor can connect to the instance");
+  bool linked = false;
+  const test::Sock fd = test::link(sockets + "namblood-" + std::to_string(test::pid()) + "-0.sock", linked);
+  CHECK(linked, "an editor can connect to the instance");
   const std::string hi = wait_for(fd, p, "{\"host\"");
   CHECK(hi.find("NAM Blood test host") != std::string::npos, "the plugin says which DAW it is in");
   const std::string st = wait_for(fd, p, "{\"t\":\"state\"");
-  CHECK(st.find(capture) != std::string::npos, "and sends the editor its rig (%.120s)", st.c_str());
+  CHECK(st.find(shown) != std::string::npos, "and sends the editor its rig (%.120s)", st.c_str());
   const std::string meters = wait_for(fd, p, "{\"block\"");
   CHECK(!meters.empty(), "and meters");
 
   // The editor turns the volume to -6 dB.
   const std::string msg = "{\"t\":\"p\",\"id\":1,\"v\":-6.0}\n";
-  CHECK(::write(fd, msg.data(), msg.size()) == ssize_t(msg.size()), "the editor sends a change");
+  CHECK(test::write(fd, msg), "the editor sends a change");
   for (int i = 0; i < 100 && !(params->get_value(p, 1, &v) && std::fabs(v + 6.0) < 1e-6); ++i)
   {
     if (callback_requested.exchange(false))
       p->on_main_thread(p);
-    usleep(10000);
+    test::sleep_ms(10);
   }
   CHECK(std::fabs(v + 6.0) < 1e-6, "which plays in the plugin (volume %.1f dB)", v);
 
@@ -284,17 +568,13 @@ int main(int argc, char** argv)
     clap_note_port_info_t info{};
     CHECK(notes && notes->count(p, true) == 1 && notes->get(p, 0, true, &info) && (info.supported_dialects & CLAP_NOTE_DIALECT_MIDI),
           "the plugin takes MIDI in");
-    const char* was_home = std::getenv("HOME");
-    const std::string home_saved = was_home ? was_home : "";
-    const std::string midi_home = dir + "namblood-midi-test-" + std::to_string(getpid());
-    setenv("HOME", midi_home.c_str(), 1);
     const std::string learn = "{\"t\":\"ml\",\"target\":1}\n";
-    ::write(fd, learn.data(), learn.size());
+    test::write(fd, learn);
     for (int i = 0; i < 20; ++i)
     {
       if (callback_requested.exchange(false))
         p->on_main_thread(p);
-      usleep(10000);
+      test::sleep_ms(10);
     }
     MidiEvents mev;
     clap_input_events_t miev{&mev, MidiEvents::size, MidiEvents::get};
@@ -305,7 +585,7 @@ int main(int argc, char** argv)
       p->process(p, &proc);
       mev.evs.clear();
       for (int i = 0; i < 20 && !callback_requested.load(); ++i)
-        usleep(5000);
+        test::sleep_ms(5);
       if (callback_requested.exchange(false))
         p->on_main_thread(p);
     };
@@ -319,27 +599,24 @@ int main(int argc, char** argv)
     send({midi(0xC0, 4, 0)});
     const std::string pc_line = wait_for(fd, p, "{\"t\":\"pc\"");
     CHECK(pc_line.find("\"v\":4") != std::string::npos, "a program change asks the editor for preset 5");
-    std::error_code ec;
-    CHECK(std::filesystem::exists(midi_home + "/Library/Application Support/NAM Blood/midi.json"), "the mapping is kept");
-    std::filesystem::remove_all(midi_home, ec);
-    setenv("HOME", home_saved.c_str(), 1);
+    CHECK(std::filesystem::exists(namb_paths::to_path(namb_paths::config() + "/midi.json")), "the mapping is kept");
     proc.in_events = &iev;
     params->get_value(p, 1, &v);
   }
 
   // The editor replaces the rig: an empty one.
   const std::string empty = "{\"t\":\"state\",\"rig\":{\"format\":\"namblood-preset\",\"name\":\"Empty\",\"blocks\":[]}}\n";
-  ::write(fd, empty.data(), empty.size());
+  test::write(fd, empty);
   for (int i = 0; i < 50; ++i)
   {
     if (callback_requested.exchange(false))
       p->on_main_thread(p);
-    usleep(10000);
+    test::sleep_ms(10);
   }
   Stream after;
   clap_ostream_t os2{&after, s_write};
   state->save(p, &os2);
-  CHECK(after.data.find(capture) == std::string::npos && after.data.find("\"Empty\"") != std::string::npos,
+  CHECK(after.data.find(shown) == std::string::npos && after.data.find("\"Empty\"") != std::string::npos,
         "a rig from the editor replaces the plugin's");
   std::vector<float> dry;
   run(8, dry);
@@ -353,7 +630,7 @@ int main(int argc, char** argv)
   const std::string drums =
       "{\"t\":\"d\",\"drums\":{\"format\":\"namblood-groove\",\"name\":\"Test\",\"style\":\"Mine\",\"steps\":16,"
       "\"tempo\":90,\"swing\":50,\"main\":{\"K\":\"X...X...X...X...\"},\"fill\":{},\"level\":0,\"play\":1}}\n";
-  CHECK(::write(fd, drums.data(), drums.size()) == ssize_t(drums.size()), "the editor turns the drums on");
+  CHECK(test::write(fd, drums), "the editor turns the drums on");
   std::fill(inl.begin(), inl.end(), 0.0f);
   std::fill(inr.begin(), inr.end(), 0.0f);
   clap_event_transport_t tr{};
@@ -369,7 +646,7 @@ int main(int argc, char** argv)
       p->on_main_thread(p);
     p->process(p, &proc);
     stopped.insert(stopped.end(), outl.begin(), outl.end());
-    usleep(10000);
+    test::sleep_ms(10);
   }
   // (The first half second still carries the dry test's tail through the rate converter.)
   const std::vector<float> still(stopped.begin() + long(rate / 2), stopped.end());
@@ -419,7 +696,7 @@ int main(int argc, char** argv)
   // The tuner, turned on by the editor: the plugin hears the low E, reports its pitch back, and
   // mutes the guitar meanwhile.
   const std::string tune = "{\"t\":\"p\",\"id\":12,\"v\":0}\n{\"t\":\"p\",\"id\":18,\"v\":1}\n{\"t\":\"p\",\"id\":17,\"v\":1}\n";
-  CHECK(::write(fd, tune.data(), tune.size()) == ssize_t(tune.size()), "the editor turns the tuner on");
+  CHECK(test::write(fd, tune), "the editor turns the tuner on");
   std::vector<float> tuning;
   double heard = 0.0;
   for (int i = 0; i < 150 && heard <= 0.0; ++i)
@@ -427,7 +704,7 @@ int main(int argc, char** argv)
     if (callback_requested.exchange(false))
       p->on_main_thread(p);
     run(1, tuning);
-    usleep(5000);
+    test::sleep_ms(5);
     for (std::string l = read_line(fd, 0); !l.empty(); l = read_line(fd, 0))
       if (l.rfind("{\"t\":\"m\"", 0) == 0 || l.find("\"t\":\"m\"") != std::string::npos)
       {
@@ -449,38 +726,63 @@ int main(int argc, char** argv)
   p->deactivate(p);
   p->destroy(p);
   char c;
-  pollfd pf{fd, POLLIN, 0};
   bool closed = false;
   // Meters may still be queued ahead of the close.
-  for (int i = 0; i < 100000 && !closed; ++i)
-  {
-    if (::poll(&pf, 1, 50) <= 0)
-      break;
-    closed = ::read(fd, &c, 1) == 0;
-  }
+  for (int i = 0; i < 100000 && !closed && test::readable(fd, 50); ++i)
+    closed = test::read(fd, &c, 1) <= 0;
   CHECK(closed, "removing the plugin closes the editor's link");
-  ::close(fd);
+  test::close(fd);
 
-  // --hold SECONDS: keep one instance running, like a DAW, for an editor to link to by hand.
-  if (argc > 4 && std::strcmp(argv[3], "--hold") == 0)
+  if (!hold)
+    instrument(factory, sockets, 1);
+
+  // --hold SECONDS [synth]: keep one instance running, like a DAW, for an editor to link to by hand.
+  if (hold)
   {
-    const clap_plugin_t* q = factory->create_plugin(factory, &host, "org.namblood.plugin");
+    const bool synth = argc > 5 && std::strcmp(argv[5], "synth") == 0;
+    const clap_plugin_t* q = factory->create_plugin(factory, &host, synth ? "org.namblood.synth" : "org.namblood.plugin");
     q->init(q);
     Stream again{rig};
     clap_istream_t is2{&again, s_read};
-    state->load(q, &is2);
+    if (!synth) // (the synth starts as a DAW adds it, so that all there is to hear is what is played)
+      state->load(q, &is2);
     q->activate(q, rate, 1, block);
     q->start_processing(q);
-    std::printf("holding: link %snamblood-%d-1.sock\n", dir.c_str(), int(getpid()));
+    std::printf("holding: link %snamblood-%d-1.sock\n", sockets.c_str(), test::pid());
     std::fflush(stdout);
     std::string last;
     const int seconds = std::atoi(argv[4]);
-    for (int i = 0; i < seconds * 100; ++i)
+    float loudest = 0.0f;
+    int quiet = 0;
+    bool sounding = false;
+    // As a sound card would ask for them: by the clock, since a short sleep is long on Windows.
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto passed = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    for (int i = 0; passed() < seconds; ++i)
     {
       if (callback_requested.exchange(false))
         q->on_main_thread(q);
       proc.frames_count = block;
       q->process(q, &proc);
+      // When it starts and stops sounding, for whoever plays it from the editor.
+      float peak = 0.0f;
+      for (uint32_t k = 0; k < block; ++k)
+        peak = std::max({peak, std::fabs(outl[k]), std::fabs(outr[k])});
+      loudest = std::max(loudest, peak);
+      quiet = peak < 0.0005f ? quiet + 1 : 0;
+      if (peak >= 0.0005f && !sounding)
+      {
+        std::printf("%.2f s: sound\n", passed());
+        std::fflush(stdout);
+        sounding = true;
+        loudest = peak;
+      }
+      else if (sounding && quiet == 10)
+      {
+        std::printf("%.2f s: silence (it reached %.3f)\n", passed() - 9 * block / rate, double(loudest));
+        std::fflush(stdout);
+        sounding = false;
+      }
       if (i % 50 == 0)
       {
         Stream now;
@@ -495,7 +797,8 @@ int main(int argc, char** argv)
           last = now.data;
         }
       }
-      usleep(10000);
+      while (passed() < (i + 1) * block / rate)
+        test::sleep_ms(1);
     }
     q->stop_processing(q);
     q->deactivate(q);

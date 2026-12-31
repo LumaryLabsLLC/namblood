@@ -7,6 +7,8 @@ namespace namblood
 
 pub const MIDI_BLOCK: i64 = 256
 pub const MIDI_TAP: i64 = 512
+/// + SY_STRIDE for each part + a setting: the synth's second and third parts.
+pub const MIDI_SYNTH: i64 = 1000
 pub const MIDI_FILL: i64 = 513
 pub const MIDI_NEXT: i64 = 514
 pub const MIDI_PREV: i64 = 515
@@ -43,9 +45,9 @@ pub struct MidiTarget {
     pub name: str = ""
 }
 
-/// What can be mapped, in groups: the amp and output, the drums and tempo, presets, and the
-/// blocks of the chain.
-pub fn midi_groups(s: App) -> Vec<str> { ["Rig", "Tempo and drums", "Presets", "Blocks"] }
+/// What can be mapped, in groups: the amp and output, the tempo and drums, the synth, presets, and
+/// the blocks of the chain.
+pub fn midi_groups(s: App) -> Vec<str> { ["Rig", "Tempo and drums", "Synth", "Presets", "Blocks"] }
 
 pub fn midi_targets(s: App, group: u64) -> Vec<MidiTarget> {
     if group == 0 {
@@ -66,6 +68,18 @@ pub fn midi_targets(s: App, group: u64) -> Vec<MidiTarget> {
         ]
     }
     if group == 2 {
+        let out: Vec<MidiTarget> = [
+            MidiTarget { id: (P_SYNTH + SY_PLAY).to_i64(), name: "Synth play/stop" }, MidiTarget { id: (P_SYNTH + SY_LEVEL).to_i64(), name: "Synth level" }
+            MidiTarget { id: (P_SYNTH + SY_RECORD).to_i64(), name: "Synth record" }
+        ]
+        for k in 0..SY_PARTS {
+            out.push(MidiTarget { id: midi_synth_target(k, SY_ON), name: "Synth part ${k + 1} on/off" })
+            out.push(MidiTarget { id: midi_synth_target(k, SY_VOLUME), name: "Synth part ${k + 1} volume" })
+            out.push(MidiTarget { id: midi_synth_target(k, SY_CUTOFF), name: "Synth part ${k + 1} filter" })
+        }
+        return out
+    }
+    if group == 3 {
         return [MidiTarget { id: MIDI_NEXT, name: "Next preset" }, MidiTarget { id: MIDI_PREV, name: "Previous preset" }]
     }
     let out: Vec<MidiTarget> = []
@@ -82,7 +96,7 @@ pub fn midi_target_name(s: App, id: i64) -> str {
         if ix < s.chain.len() { return "Block ${ix + 1}: ${shorten(block_label(s.chain[ix].clone()), 20)}" }
         return "Block ${ix + 1} (empty)"
     }
-    for g in 0..3 {
+    for g in 0..4 {
         for t in midi_targets(s, g) { if t.id == id { return t.name.clone() } }
     }
     "Control ${id}"
@@ -91,7 +105,18 @@ pub fn midi_target_name(s: App, id: i64) -> str {
 /// Whether a target turns on and off (rather than sweeping a range or firing once).
 pub fn midi_is_switch(id: i64) -> bool {
     if id >= MIDI_BLOCK && id < MIDI_TAP { return true }
-    id == P_BYPASS.to_i64() || id == P_TONE_ON.to_i64() || id == P_DRUM_PLAY.to_i64() || id == P_METRO.to_i64() || id == P_TUNER.to_i64()
+    id == P_BYPASS.to_i64() || id == P_TONE_ON.to_i64() || id == P_DRUM_PLAY.to_i64() || id == P_METRO.to_i64() || id == P_TUNER.to_i64() || midi_is_synth_switch(id)
+}
+
+/// The target for a setting of a part. The first one's are its settings' own numbers.
+pub fn midi_synth_target(part: u64, f: u64) -> i64 {
+    if part == 0 { (P_SYNTH + f).to_i64() } else { MIDI_SYNTH + (part * SY_STRIDE + f).to_i64() }
+}
+
+priv fn midi_is_synth_switch(id: i64) -> bool {
+    if id == (P_SYNTH + SY_PLAY).to_i64() || id == (P_SYNTH + SY_RECORD).to_i64() { return true }
+    for k in 0..SY_PARTS { if id == midi_synth_target(k, SY_ON) { return true } }
+    false
 }
 
 priv fn note_text(n: i64) -> str {

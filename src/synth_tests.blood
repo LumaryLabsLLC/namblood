@@ -1,0 +1,506 @@
+namespace namblood
+
+/// A loop of one bar in A minor, with nothing in it.
+priv fn blank() -> Synth {
+    let at = Vec.filled<f32>(SY_FIELDS, 0.0f32)
+    at[SY_KEY] = 9.0
+    at[SY_SCALE] = 0.0
+    at[SY_BARS] = 1.0
+    at[SY_CUTOFF] = 1000.0
+    at[SY_ATTACK] = 0.05
+    at[SY_DECAY] = 0.4
+    at[SY_SUSTAIN] = 0.6
+    at[SY_RELEASE] = 0.3
+    Synth { at, scales: [SyScale { name: "Minor", tones: [0, 2, 3, 5, 7, 8, 10] }] }
+}
+
+/// Goes down at a place on the grid, through the others, and up at the last.
+priv fn stroke(mut y: Synth, path: Vec<(f32, f32)>) {
+    let (x0, r0) = path[0]
+    let _ = sy_draw(mut y, 0, false, x0, r0, 0.25)
+    for k in 1..path.len() {
+        let (x, r) = path[k]
+        let _ = sy_draw(mut y, 1, false, x, r, 0.25)
+    }
+    let (x1, r1) = path[path.len() - 1]
+    let _ = sy_draw(mut y, 2, false, x1, r1, 0.25)
+}
+
+test "the grid has the scale's notes, the key at the top, the middle and the bottom" {
+    let y = blank()
+    let rows = sy_rows(y)
+    assert rows.len() == 15
+    assert rows[0] == 24 && rows[7] == 12 && rows[14] == 0
+    assert sy_note_name(y, 0) == "A3" && sy_note_name(y, 3) == "C4" && sy_note_name(y, 24) == "A5"
+    y.at[SY_OCTAVE] = -2.0
+    assert sy_note_name(y, 0) == "A1"
+}
+
+test "notes are drawn, stretched, moved and taken away on the grid" {
+    let y = blank()
+    // A click: a note as long as the last one.
+    stroke(mut y, [(4.4, 14.5)])
+    assert y.notes == [SyNote { start: 4, len: 2, pitch: 0, vel: 100 }]
+    // Drawn along: as long as the stroke. The next click makes another of that length.
+    stroke(mut y, [(8.1, 7.5), (9.0, 7.5), (13.2, 7.4)])
+    assert y.notes[1] == SyNote { start: 8, len: 6, pitch: 12, vel: 100 }
+    stroke(mut y, [(0.5, 0.5)])
+    assert y.notes[2] == SyNote { start: 0, len: 6, pitch: 24, vel: 100 }
+    // Never past the end of the loop.
+    stroke(mut y, [(14.5, 0.5)])
+    assert y.notes[3] == SyNote { start: 14, len: 2, pitch: 24, vel: 100 }
+    // A click on it takes it away; a wobble within the step is still a click.
+    stroke(mut y, [(14.4, 0.5), (14.6, 0.6)])
+    assert y.notes.len() == 3
+    // Dragged by its middle it moves, in time and in pitch, and keeps its length.
+    stroke(mut y, [(10.0, 7.5), (8.0, 8.5), (6.0, 9.5)])
+    let n = y.notes[2]
+    assert n == SyNote { start: 4, len: 6, pitch: 8, vel: 100 }
+    // By its end it stretches and shrinks, never to nothing.
+    stroke(mut y, [(9.9, 9.5), (12.5, 9.5)])
+    assert y.notes[2] == SyNote { start: 4, len: 9, pitch: 8, vel: 100 }
+    stroke(mut y, [(12.9, 9.5), (1.0, 9.5)])
+    assert y.notes[2] == SyNote { start: 4, len: 1, pitch: 8, vel: 100 }
+    // Dragged off the edges it stays inside.
+    stroke(mut y, [(4.3, 9.5), (40.0, 40.0)])
+    assert y.notes[2] == SyNote { start: 15, len: 1, pitch: 0, vel: 100 }
+    // The other button takes away at once.
+    let did = sy_draw(mut y, 0, true, 15.5, 14.5, 0.25)
+    assert did.changed && y.notes.len() == 2 && y.doing == SY_IDLE
+    assert !sy_draw(mut y, 0, true, 15.5, 14.5, 0.25).changed
+}
+
+test "notes and lists are read as the engine writes them" {
+    let notes = sy_parse_notes("0,4,0,100;4,4,7,90")
+    assert notes == [SyNote { start: 0, len: 4, pitch: 0, vel: 100 }, SyNote { start: 4, len: 4, pitch: 7, vel: 90 }]
+    assert sy_parse_notes(sy_notes_text(notes)) == notes
+    assert sy_parse_notes("").is_empty() && sy_parse_notes("x;1,2").is_empty()
+    let l = sy_parse_list("Mine\tMy pad\t1\nPads\tWarm pad\t0\n")
+    assert l.len() == 2 && l[0].user && !l[1].user && l[1].name == "Warm pad"
+    let sc = sy_parse_scales("Major\t0,2,4,5,7,9,11\nBlues\t0,3,5,6,7,10\n")
+    // How often is written when it isn't always.
+    assert sy_parse_notes("0,1,3,90,4")[0].chance == 4 && notes[0].chance == 10
+    assert sy_notes_text(sy_parse_notes("0,1,3,90,4;2,1,3,90")) == "0,1,3,90,4;2,1,3,90;"
+    assert sc.len() == 2 && sc[1].name == "Blues" && sc[1].tones == [0, 3, 5, 6, 7, 10]
+}
+
+test "every knob of the synth goes from end to end, and its number can be typed" {
+    for f in 0..SY_FIELDS {
+        let id = K_SYNTH + f
+        let r = knob_range(id)
+        assert std.f32.abs(knob_at(id, 0.0) - r.min) < 0.00001 && std.f32.abs(knob_at(id, 1.0) - r.max) < 0.00001
+        for k in 0..21u64 {
+            let v = knob_at(id, k.to_f32() / 20.0)
+            assert v >= r.min && v <= r.max
+            // Where it is put is where it stays.
+            assert std.f32.abs(knob_at(id, knob_pos(id, v)) - v) < 0.0001 + std.f32.abs(v) * 0.0001
+            if f < SY_OCTAVE || sy_is_choice(f) || sy_is_loop(f) { continue }
+            // What is shown to type over reads back as (nearly) the same value.
+            let text = edit_text(id, v)
+            assert typable(id, text)
+            assert parse_knob(id, text) is .Some(x) && std.f32.abs(x - v) < 0.051 + std.f32.abs(v) * 0.001
+        }
+    }
+    assert sy_text(SY_PAN, -0.2) == "20 L" && sy_text(SY_PAN, 0.0) == "Center" && sy_text(SY_SWING, 49.0) == "Drums'" && sy_text(SY_LOW_CUT, 20.0) == "Off"
+    // The other parts' knobs are theirs.
+    let third = K_SYNTH + 2 * SY_STRIDE + SY_VOLUME
+    assert is_synth_knob(third) && sy_part_of(third) == 2 && sy_field(third) == SY_VOLUME && !is_synth_knob(K_SYNTH + SY_FIELDS)
+    assert sy_text(SY_ATTACK, 0.25) == "250 ms" && sy_text(SY_DECAY, 1.5) == "1.5 s"
+    assert sy_text(SY_CUTOFF, 1100.0) == "1.1k" && sy_text(SY_CUTOFF, 480.0) == "480 Hz"
+    assert sy_text(SY_SHAPE, 2.0) == "Saw" && sy_text(SY_SHAPE, 2.5) == "Saw·Sqr"
+    assert sy_text(SY_MOVE_RATE, 7.0) == "1/16" && sy_text(SY_DELAY_TIME, 4.0) == "1/2" && sy_text(SY_TUNE2, 12.0) == "+12"
+    // Typed as it is shown: percent and milliseconds.
+    assert parse_knob(K_SYNTH + SY_SUSTAIN, "80") == .Some(0.8)
+    assert parse_knob(K_SYNTH + SY_ATTACK, "250") == .Some(0.25)
+}
+
+test "the envelope's points are dragged, and a note is found on its picture" {
+    let y = blank()
+    let (a, d, h, r) = sy_env_marks(y)
+    assert a < d && d < h && h < r && r < 1.0
+    assert sy_env_at(y, 0.0) == 0.0 && sy_env_at(y, a) > 0.99 && std.f32.abs(sy_env_at(y, d) - 0.6) < 0.01 && sy_env_at(y, 0.999) < 0.01
+    // The middle point: down lowers the hold, right makes the decay longer; the grab itself moves nothing.
+    assert sy_drag(mut y, SY_ON_ATTACK, 0, d + 0.01, 0.62).is_empty()
+    assert y.grip == SY_ON_DECAY
+    for c in sy_drag(mut y, SY_ON_ATTACK, 1, d + 0.06, 0.32) { let (f, v) = c; y.at[f] = v }
+    assert y.at[SY_DECAY] > 0.45 && std.f32.abs(y.at[SY_SUSTAIN] - 0.3) < 0.011
+    let _ = sy_drag(mut y, SY_ON_ATTACK, 2, 0.5, 0.5)
+    assert y.grip == 0
+    // The peak, all the way to the left.
+    let _ = sy_drag(mut y, SY_ON_ATTACK, 0, a, 1.0)
+    assert y.grip == SY_ON_ATTACK
+    for c in sy_drag(mut y, SY_ON_ATTACK, 1, -0.4, 1.0) { let (f, v) = c; y.at[f] = v }
+    assert y.at[SY_ATTACK] == 0.001
+    let _ = sy_drag(mut y, SY_ON_ATTACK, 2, 0.0, 0.0)
+    // On the way up, settling, held and dying away.
+    let y2 = blank()
+    y2.env_was = 0.2
+    y2.env = 0.5
+    assert sy_env_spot(y2) is .Some(x) && x > 0.0 && x < a && std.f32.abs(sy_env_at(y2, x) - 0.5) < 0.02
+    y2.env_was = 0.9
+    y2.env = 0.8
+    assert sy_env_spot(y2) is .Some(x) && x > a && x < d && std.f32.abs(sy_env_at(y2, x) - 0.8) < 0.02
+    y2.env_was = 0.6
+    y2.env = 0.6
+    assert sy_env_spot(y2) is .Some(x) && x > d && x < h
+    y2.env = 0.2
+    assert sy_env_spot(y2) is .Some(x) && x > h && x < r
+    y2.env = 0.0
+    assert sy_env_spot(y2) is .None
+}
+
+test "the filter's picture is the filter's" {
+    let y = blank()
+    // Low: lets the lows by, and falls four times as fast as a single one, 24 dB an octave.
+    assert std.f32.abs(sy_filter_db(y, 1000.0, 50.0)) < 0.2
+    let fall = sy_filter_db(y, 1000.0, 8000.0) - sy_filter_db(y, 1000.0, 16000.0)
+    assert fall > 23.0 && fall < 25.0
+    let flat = sy_filter_db(y, 1000.0, 1000.0)
+    y.at[SY_RESO] = 0.8
+    assert sy_filter_db(y, 1000.0, 1000.0) > flat + 9.0
+    y.at[SY_FILTER] = 2.0
+    assert sy_filter_db(y, 1000.0, 100.0) < -35.0 && std.f32.abs(sy_filter_db(y, 1000.0, 16000.0)) < 0.2
+    y.at[SY_FILTER] = 1.0
+    assert sy_filter_db(y, 1000.0, 100.0) < -10.0 && sy_filter_db(y, 1000.0, 10000.0) < -10.0
+    // Its point follows the pointer.
+    let c = sy_drag(mut y, SY_ON_FILTER, 0, sy_hz_x(4000.0), 0.5)
+    let (f, v) = c[0]
+    assert f == SY_CUTOFF && std.f32.abs(v - 4000.0) < 30.0
+}
+
+test "the wave's picture is in range for any setting" {
+    let y = blank()
+    for k in 0..40u64 {
+        for f in SY_SHAPE..(SY_NOISE + 1) { y.at[f] = sy_at(f, ((k * 7 + f * 13) % 21).to_f32() / 20.0) }
+        y.turn = k.to_f32() * 0.37
+        for x in sy_wave_points(y) { assert x >= 0.0 && x <= 1.0 }
+    }
+}
+
+test "chords, and notes the scale hasn't, on the grid" {
+    let y = blank()
+    assert sy_chord(y, 0, 0).is_empty() && sy_chord(y, 0, 1) == [3, 7] && sy_chord(y, 0, 2) == [3, 7, 10]
+    // As far as there is room.
+    assert sy_chord(y, 22, 2).is_empty()
+    y.stamp = 1
+    stroke(mut y, [(4.4, 14.5)])
+    assert y.notes.len() == 3 && y.notes[1] == SyNote { start: 4, len: 2, pitch: 3, vel: 100 } && y.notes[2].pitch == 7
+    // Moved by one of its notes, only that moves.
+    stroke(mut y, [(4.9, 14.5), (8.9, 14.5)])
+    assert y.notes.len() == 3 && y.notes[2] == SyNote { start: 8, len: 2, pitch: 0, vel: 100 }
+    // A note played off the scale has a row of its own.
+    y.notes = [SyNote { start: 0, len: 4, pitch: 6, vel: 100 }]
+    sy_find_extra(mut y)
+    let rows = sy_rows(y)
+    assert rows.len() == 16 && rows.contains(6)
+    y.notes = []
+    sy_find_extra(mut y)
+    assert sy_rows(y).len() == 15
+}
+
+test "a loop is moved round, up and down the scale, and its bars drawn over" {
+    let y = blank()
+    y.notes = [SyNote { start: 0, len: 2, pitch: 0, vel: 100 }, SyNote { start: 15, len: 1, pitch: 3, vel: 90 }]
+    let late = sy_shifted(y, 1)
+    assert late[0].start == 1 && late[1].start == 0
+    y.notes = late
+    assert sy_shifted(y, -1)[1].start == 15
+    let up = sy_lifted(y, true)
+    assert up[0].pitch == 2 && up[1].pitch == 5
+    // Down has no room for the lowest: nothing moves.
+    assert sy_lifted(y, false) == y.notes
+    assert sy_lane_set(mut y, 1.5, 0.5) && y.notes[0].vel == 64 && y.notes[1].vel == 90
+    y.lane = 1
+    assert sy_lane_set(mut y, 0.1, 0.31) && y.notes[1].chance == 3 && y.notes[0].chance == 10
+    assert !sy_lane_set(mut y, 7.0, 0.5)
+}
+
+test "the keyboard's keys are where they are drawn" {
+    let y = Synth { board_low: 48, board_octaves: 3 }
+    // The first C, its black key and the next white one; the last C.
+    assert sy_key_at(y, 0.01, 0.9) == 48 && sy_key_at(y, 1.0 / 22.0, 0.2) == 49 && sy_key_at(y, 1.0 / 22.0 + 0.01, 0.9) == 50
+    assert sy_key_at(y, 0.999, 0.1) == 84 && sy_key_at(y, 3.0 / 22.0 + 0.01, 0.1) == 53
+    // Down low every white key once, in order.
+    let whites: Vec<i64> = []
+    for i in 0..22u64 { whites.push(sy_key_at(y, (i.to_f32() + 0.5) / 22.0, 0.95)) }
+    assert whites[0..8] == [48, 50, 52, 53, 55, 57, 59, 60] && whites[21] == 84
+    assert sy_letter(97u32) == .Some(0) && sy_letter(65u32) == .Some(0) && sy_letter(119u32) == .Some(1) && sy_letter(107u32) == .Some(12) && sy_letter(113u32).is_none()
+    // With any number of octaves, from any C, both ends are there.
+    for o in SY_FEWEST..SY_MOST + 1 {
+        for low in 0..12i64 {
+            sy_set_board(mut y, low * 12, o)
+            assert y.board_low >= SY_BOTTOM && y.board_low + 12 * o.to_i64() <= SY_HIGHEST && y.board_low % 12 == 0
+            assert sy_key_at(y, 0.001, 0.9) == y.board_low && sy_key_at(y, 0.999, 0.9) == y.board_low + 12 * o.to_i64()
+            assert y.typed_at >= y.board_low && y.typed_at + 12 <= y.board_low + 12 * o.to_i64()
+        }
+    }
+}
+
+test "more octaves grow around the middle, and the height has bounds" {
+    let y = Synth {}
+    assert y.board_low == 36 && y.board_octaves == 4
+    // Out to the most there are, and back to where it was.
+    for n in 0..3 {
+        let (low, octaves) = sy_more_keys(y, true)
+        sy_set_board(mut y, low, octaves)
+    }
+    assert y.board_octaves == 7 && y.board_low == 12
+    for n in 0..3 {
+        let (low, octaves) = sy_more_keys(y, false)
+        sy_set_board(mut y, low, octaves)
+    }
+    assert y.board_octaves == 4 && y.board_low == 36
+    // By itself: high where there is room, lower in a low window; asked for, never over half of it.
+    assert sy_keys_h(y, 844.0) == 124.0 && sy_keys_h(y, 664.0) < 70.0
+    y.board_h = 300.0
+    assert sy_keys_h(y, 844.0) == 300.0 && sy_keys_h(y, 664.0) == sy_board_max(664.0) && sy_board_max(664.0) < 332.0
+}
+
+test "the synth's settings have the engine's ranges" {
+    provide { Namb } {
+        let _ = Namb.init()
+        for f in SY_PLAY..SY_FIELDS {
+            let id = (P_SYNTH + SY_STRIDE + f).to_i32()
+            if sy_is_shared(f) || f == SY_RECORD { continue }
+            let was = Namb.get_param(id)
+            Namb.set_param(id, 1000000000.0)
+            let top = Namb.get_param(id).to_f32()
+            Namb.set_param(id, -1000000000.0)
+            let low = Namb.get_param(id).to_f32()
+            Namb.set_param(id, was)
+            let r = sy_range(f)
+            assert std.f32.abs(top - r.max) < 0.001 && std.f32.abs(low - r.min) < 0.001
+        }
+    }
+}
+
+test "the parts of the synth, each with its own sound, loop and place" {
+    provide { Namb } {
+        let _ = Namb.init()
+        let s = App { inputs: ["In"], outputs: ["Out"] }
+        sy_on_window(mut s, true)
+        assert s.synth.parts.len() == 3 && s.synth.sets.len() == 9
+        s.synth.page = SY_SET
+        let neon = sy_index(s.synth.sets, "Neon")
+        sy_on_pick(mut s, neon.to_u64())
+        sy_examine(mut s)
+        assert s.synth.set_name == "Neon" && !s.synth.set_edited && s.synth.parts[1].sound == "Reese" && sy_name(s.synth) == "Neon"
+        assert sy_part_get(s.synth, 2, SY_ON) == 1.0 && sy_part_get(s.synth, 2, SY_VOLUME) < -5.0
+        // Turned from its strip while the first part shows.
+        sy_set_part(mut s, 2, SY_PAN, -0.5)
+        assert sy_part_get(s.synth, 2, SY_PAN) == -0.5 && sy_get(s.synth, SY_PAN) == 0.0 && s.synth.set_edited
+        let ix = (P_SYNTH + 2 * SY_STRIDE + SY_PAN).to_i32()
+        assert Namb.get_param(ix) == -0.5
+        // Looking at another part changes nothing there is to undo.
+        sy_examine(mut s)
+        let steps = s.synth.undo.len()
+        sy_on_part(mut s, 1)
+        sy_examine(mut s)
+        assert s.synth.sound == "Reese" && s.synth.undo.len() == steps
+        // Its loop is changed and undone; the others stay.
+        let first = s.synth.parts[0].notes.clone()
+        let had = s.synth.notes.len()
+        sy_on_edit(mut s, 4)
+        sy_examine(mut s)
+        assert s.synth.notes.len() == 2 * had && sy_get(s.synth, SY_BARS) == 8.0 && s.synth.parts[0].notes == first
+        sy_on_undo(mut s, false)
+        assert s.synth.notes.len() == had && sy_get(s.synth, SY_BARS) == 4.0
+        // The key is all the parts'.
+        sy_set(mut s, SY_KEY, 2.0)
+        assert sy_part_get(s.synth, 0, SY_KEY) == 2.0 && sy_part_get(s.synth, 2, SY_KEY) == 2.0
+        sy_set(mut s, SY_KEY, 9.0)
+        sy_on_part(mut s, 0)
+        sy_on_window(mut s, false)
+    }
+}
+
+/// Real presses on the window.
+priv fn sy_press(mut w: ui.Scene<Msg>, mut s: App, path: Vec<(f32, f32)>) needs { Namb } {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let (x0, y0) = path[0]
+    let evs: Vec<ui.Input> = [ui.Input.Move { x: x0, y: y0 }, ui.Input.Down { x: x0, y: y0 }]
+    for k in 1..path.len() {
+        let (x, y) = path[k]
+        evs.push(ui.Input.Move { x, y })
+    }
+    let (x1, y1) = path[path.len() - 1]
+    evs.push(ui.Input.Up { x: x1, y: y1 })
+    for ev in evs {
+        w.input_with(mut s, ev, draw) { mut a, move m, move c =>
+            let ends = sy_finishes(m)
+            match move m {
+                Msg.SyDraw { phase, right, x, row, edge } => { let _ = sy_on_draw(mut a, phase, right, x, row, edge) }
+                Msg.SyDrag { which, phase, x, up } => { sy_on_drag(mut a, which, phase, x, up) }
+                Msg.SyPage { ix } => { a.synth.page = ix }
+                Msg.SyView { ix } => { a.synth.view = ix }
+                Msg.SyPart { ix } => { sy_on_part(mut a, ix) }
+                Msg.SyPartOn { ix } => { sy_set_part(mut a, ix, SY_ON, bool_param(sy_part_get(a.synth, ix, SY_ON) < 0.5)) }
+                Msg.SyLane { phase, x, up } => { sy_on_lane(mut a, phase, x, up) }
+                Msg.SyTouch { note, vel } => {
+                    a.synth.typed_at = if note >= 0 { note } else { a.synth.typed_at }
+                    sy_on_touch(mut a, note, vel)
+                }
+                Msg.SyPick { ix } => { sy_on_pick(mut a, ix) }
+                Msg.SyUndo { forward } => { sy_on_undo(mut a, forward) }
+                Msg.SyClear => { sy_on_clear(mut a) }
+                Msg.SyBoard { low, octaves } => { sy_set_board(mut a.synth, low, octaves) }
+                Msg.SyBoardDrag { phase, by } => { sy_on_board_drag(mut a, phase, by) }
+                Msg.SySurprise => { sy_on_surprise(mut a) }
+                Msg.SySet { field, value } => { sy_set(mut a, field, value) }
+                Msg.SyWindow { open } => { sy_on_window(mut a, open) }
+                _ => {}
+            }
+            if ends && a.synth.open { sy_examine(mut a) }
+            c
+        }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+test "the synth's window: notes on the grid, undo, picking, and a dragged filter" {
+    provide { Namb } {
+        let _ = Namb.init()
+        let s = App { inputs: ["In"], outputs: ["Out"] }
+        // Whatever this computer's synth was left at.
+        let _ = Namb.synth_pick(2i32, 0i32)
+        let _ = Namb.synth_pick(0i32, 0i32)
+        sy_on_window(mut s, true)
+        assert s.synth.at.len() == SY_FIELDS && s.synth.scales.len() == 9 && s.synth.sounds.len() >= 40 && s.synth.tunes.len() >= 29
+        let w = ui.Scene.open<Msg>(64, 1280.0, 900.0)
+        w.prefer(.Instant)
+        // To the loop's page, to the second loop, then clear it. Each is one step back.
+        sy_press(mut w, mut s, [(120.0, 201.0)])
+        assert s.synth.page == 1 && s.synth.undo.is_empty()
+        sy_press(mut w, mut s, [(64.0, 297.0)])
+        assert s.synth.tune == "Pop song" && !s.synth.tune_edited && s.synth.undo.len() == 1
+        sy_press(mut w, mut s, [(966.0, 202.0)])
+        assert s.synth.notes.is_empty() && s.synth.tune_edited && s.synth.undo.len() == 2
+        // The grid is 956 wide from x = 289, 64 steps, and starts at y = 244.
+        let col = 956.0f32 / 64.0
+        sy_press(mut w, mut s, [(289.0 + 8.5 * col, 500.0)])
+        assert s.synth.notes.len() == 1 && s.synth.notes[0].start == 8 && s.synth.undo.len() == 3
+        sy_press(mut w, mut s, [(289.0 + 20.5 * col, 400.0), (289.0 + 24.0 * col, 400.0), (289.0 + 27.5 * col, 402.0)])
+        assert s.synth.notes.len() == 2 && s.synth.undo.len() == 4
+        assert s.synth.notes[1].start == 20 && s.synth.notes[1].len == 8
+        assert synth_notes_text() == sy_notes_text(s.synth.notes)[0..synth_notes_text().len()]
+        // The bars under the grid: over the second note, half as hard.
+        sy_press(mut w, mut s, [(289.0 + 20.5 * col, 667.0)])
+        assert s.synth.notes[1].vel > 50 && s.synth.notes[1].vel < 75 && s.synth.notes[0].vel == 100 && s.synth.undo.len() == 5
+        sy_on_undo(mut s, false)
+        assert s.synth.notes[1].vel == 100
+        // A click on a note takes it away; undo brings it back, then takes both away.
+        sy_press(mut w, mut s, [(289.0 + 22.5 * col, 400.0)])
+        assert s.synth.notes.len() == 1
+        sy_on_undo(mut s, false)
+        assert s.synth.notes.len() == 2 && s.synth.redo.len() == 1
+        sy_on_undo(mut s, false)
+        sy_on_undo(mut s, false)
+        assert s.synth.notes.is_empty()
+        sy_on_undo(mut s, true)
+        assert s.synth.notes.len() == 1
+        // The sound's page: drag the filter's point; it is one step.
+        sy_press(mut w, mut s, [(60.0, 201.0)])
+        assert s.synth.page == 0
+        let steps = s.synth.undo.len()
+        sy_press(mut w, mut s, [(900.0, 340.0), (1000.0, 330.0), (1100.0, 320.0)])
+        assert sy_get(s.synth, SY_CUTOFF) > 3000.0 && s.synth.undo.len() == steps + 1 && s.synth.sound_edited
+        assert std.f32.abs(Namb.get_param((P_SYNTH + SY_CUTOFF).to_i32()).to_f32() - sy_get(s.synth, SY_CUTOFF)) < 0.1
+        sy_on_undo(mut s, false)
+        assert !s.synth.sound_edited
+        // The second part: shown, and turned on; then a view of the sound, and a key that lets go.
+        sy_press(mut w, mut s, [(520.0, 136.0)])
+        assert s.synth.part == 1 && s.synth.sound == s.synth.parts[1].sound
+        let was_on = sy_get(s.synth, SY_ON)
+        sy_press(mut w, mut s, [(459.0, 143.0)])
+        assert sy_get(s.synth, SY_ON) != was_on
+        sy_press(mut w, mut s, [(459.0, 143.0)])
+        sy_press(mut w, mut s, [(360.0, 202.0)])
+        assert s.synth.view == 1
+        sy_press(mut w, mut s, [(249.0, 868.0)])
+        assert s.synth.typed_at == 36 && s.synth.touch == -1
+        // The keys: an octave down, one more, dragged taller, then a click for as they were.
+        sy_press(mut w, mut s, [(42.0, 813.0)])
+        assert s.synth.board_low == 24 && s.synth.board_octaves == 4
+        sy_press(mut w, mut s, [(130.0, 844.0)])
+        assert s.synth.board_low == 12 && s.synth.board_octaves == 5
+        sy_press(mut w, mut s, [(640.0, 754.0), (640.0, 720.0), (640.0, 654.0)])
+        assert std.f32.abs(s.synth.board_h - 224.0) < 1.5
+        sy_press(mut w, mut s, [(640.0, 654.0)])
+        assert s.synth.board_h == 0.0
+        // X past the last key on show moves them along.
+        s.synth.typed_at = 60
+        sy_on_letter(mut s, 120u32, true)
+        assert s.synth.typed_at == 72 && s.synth.board_low == 24
+        sy_set_board(mut s.synth, 36, 4)
+        sy_press(mut w, mut s, [(249.0, 868.0)])
+        // It has the computer's keys now: D plays the E, with the pointer nowhere near.
+        s.synth.typed_at = 60
+        let sh = ui.FakeShell {}
+        w.input_with(mut s, ui.Input.Commit { text: "d" }, draw) { mut a, move m, move c =>
+            match move m {
+                Msg.SyLetter { ch, down } => { sy_on_letter(mut a, ch, down) }
+                _ => {}
+            }
+            c
+        }
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert s.synth.typed == [64] && sy_lit_keys(s.synth).contains(64)
+        // Held, it repeats; when that stops, the note ends (where keys don't say they came up).
+        for i in 0..4 {
+            sy_typed_tick(mut s)
+            sy_on_letter(mut s, 100u32, true)
+        }
+        sy_on_letter(mut s, 119u32, true)
+        assert s.synth.typed == [64, 61]
+        for i in 0..5 { sy_typed_tick(mut s) }
+        assert s.synth.typed == [61]
+        for i in 0..15 { sy_typed_tick(mut s) }
+        assert s.synth.typed.is_empty() && s.synth.typed_left.is_empty()
+        // A chord rings while its last key repeats; keys tapped before it end on their own.
+        sy_on_letter(mut s, 97u32, true)
+        for i in 0..10 { sy_typed_tick(mut s) }
+        sy_on_letter(mut s, 100u32, true)
+        for i in 0..2 { sy_typed_tick(mut s) }
+        sy_on_letter(mut s, 103u32, true)
+        for i in 0..15 { sy_typed_tick(mut s) }
+        assert s.synth.typed == [64, 67]
+        for i in 0..20 {
+            sy_on_letter(mut s, 103u32, true)
+            sy_typed_tick(mut s)
+        }
+        assert s.synth.typed == [64, 67]
+        for i in 0..5 { sy_typed_tick(mut s) }
+        assert s.synth.typed.is_empty()
+        // Or it is let go.
+        sy_on_letter(mut s, 100u32, true)
+        sy_on_letter(mut s, 100u32, false)
+        assert s.synth.typed.is_empty()
+        // Space plays and stops.
+        w.input_with(mut s, ui.Input.Key { key: .Space }, draw) { mut a, move m, move c =>
+            match move m {
+                Msg.SyPlay => { sy_set(mut a, SY_PLAY, bool_param(sy_get(a.synth, SY_PLAY) < 0.5)) }
+                _ => {}
+            }
+            c
+        }
+        assert sy_get(s.synth, SY_PLAY) == 1.0
+        sy_set(mut s, SY_PLAY, 0.0)
+        assert sy_first("dé") == 100u32 && sy_first("é") == 0u32 && sy_first("") == 0u32
+        sy_on_part(mut s, 0)
+        for i in 0..20 {
+            sy_on_surprise(mut s)
+            assert !s.synth.sound.is_empty()
+        }
+        let _ = Namb.synth_pick(0i32, sy_index(s.synth.sounds, "Warm pad"))
+        let _ = Namb.synth_pick(1i32, sy_index(s.synth.tunes, "Four chords"))
+        sy_on_window(mut s, false)
+    }
+}
+
+priv fn sy_index(list: Vec<GrooveRef>, name: str) -> i32 {
+    for i in 0..list.len() { if list[i].name == name { return i.to_i32() } }
+    -1i32
+}

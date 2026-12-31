@@ -1,0 +1,2491 @@
+/// The looping synth: its state as the window shows it, its place in the bar at the bottom, and
+/// its window. It plays up to three parts, each a sound with a loop. The window shows one of them
+/// at a time, as its sound (graphs and knobs) or its loop (a grid to draw notes on), or all three.
+namespace namblood
+
+// ---------------------------------------------------------------------------
+// The settings, as NAMB_SY_* in `namb.h`
+
+pub const SY_PLAY: u64 = 0
+pub const SY_LEVEL: u64 = 1
+pub const SY_ROUTE: u64 = 2
+pub const SY_KEY: u64 = 3
+pub const SY_SCALE: u64 = 4
+pub const SY_BARS: u64 = 5
+pub const SY_ARP: u64 = 6
+pub const SY_ARP_RATE: u64 = 7
+/// From here to SY_PHASER_RATE they are the sound's.
+pub const SY_OCTAVE: u64 = 8
+pub const SY_SHAPE: u64 = 9
+pub const SY_SHAPE2: u64 = 10
+pub const SY_MIX2: u64 = 11
+pub const SY_TUNE2: u64 = 12
+pub const SY_SPREAD: u64 = 13
+pub const SY_SUB: u64 = 14
+pub const SY_NOISE: u64 = 15
+pub const SY_FILTER: u64 = 16
+pub const SY_CUTOFF: u64 = 17
+pub const SY_RESO: u64 = 18
+pub const SY_SWEEP: u64 = 19
+pub const SY_SWEEP_TIME: u64 = 20
+pub const SY_DRIVE: u64 = 21
+pub const SY_ATTACK: u64 = 22
+pub const SY_DECAY: u64 = 23
+pub const SY_SUSTAIN: u64 = 24
+pub const SY_RELEASE: u64 = 25
+pub const SY_MONO: u64 = 26
+pub const SY_GLIDE: u64 = 27
+pub const SY_MOVE_RATE: u64 = 28
+pub const SY_MOVE_FILTER: u64 = 29
+pub const SY_MOVE_PITCH: u64 = 30
+pub const SY_MOVE_VOLUME: u64 = 31
+pub const SY_CHORUS: u64 = 32
+pub const SY_DELAY: u64 = 33
+pub const SY_DELAY_TIME: u64 = 34
+pub const SY_REVERB: u64 = 35
+pub const SY_TRIM: u64 = 36
+pub const SY_FINE2: u64 = 37
+pub const SY_WIDTH: u64 = 38
+pub const SY_FM: u64 = 39
+pub const SY_RING: u64 = 40
+pub const SY_VOICES: u64 = 41
+pub const SY_SUB_OCT: u64 = 42
+pub const SY_TRACK: u64 = 43
+pub const SY_VEL_FILTER: u64 = 44
+pub const SY_SWEEP_ATTACK: u64 = 45
+pub const SY_SWEEP_SUSTAIN: u64 = 46
+pub const SY_MOVE_SHAPE: u64 = 47
+pub const SY_MOVE_FADE: u64 = 48
+pub const SY_MOVE_PAN: u64 = 49
+pub const SY_MOVE_WIDTH: u64 = 50
+pub const SY_MOVE2_RATE: u64 = 51
+pub const SY_MOVE2_SHAPE: u64 = 52
+pub const SY_MOVE2_TO: u64 = 53
+pub const SY_MOVE2_AMOUNT: u64 = 54
+pub const SY_VEL_VOLUME: u64 = 55
+pub const SY_DRIVE_TYPE: u64 = 56
+pub const SY_CHORUS_RATE: u64 = 57
+pub const SY_CHORUS_DEPTH: u64 = 58
+pub const SY_FEEDBACK: u64 = 59
+pub const SY_DELAY_TONE: u64 = 60
+pub const SY_DELAY_WIDTH: u64 = 61
+pub const SY_REVERB_SIZE: u64 = 62
+pub const SY_REVERB_TONE: u64 = 63
+pub const SY_LOW_CUT: u64 = 64
+pub const SY_BASS: u64 = 65
+pub const SY_TREBLE: u64 = 66
+pub const SY_STEREO: u64 = 67
+pub const SY_PHASER: u64 = 68
+pub const SY_PHASER_RATE: u64 = 69
+/// The loop's: how it is played.
+pub const SY_SWING: u64 = 70
+pub const SY_GATE: u64 = 71
+pub const SY_ARP_OCT: u64 = 72
+pub const SY_HUMAN: u64 = 73
+/// Where the part stands beside the others.
+pub const SY_VOLUME: u64 = 74
+pub const SY_PAN: u64 = 75
+pub const SY_ON: u64 = 76
+/// All the parts': which one a MIDI keyboard plays (0 none, 1..3), and whether that is recorded.
+pub const SY_KEYS: u64 = 77
+pub const SY_RECORD: u64 = 78
+pub const SY_FIELDS: u64 = 79
+
+/// The parts, and how far apart their settings are.
+pub const SY_PARTS: u64 = 3
+pub const SY_STRIDE: u64 = 100
+
+/// The synth's knobs: K_SYNTH + SY_STRIDE for each part + a setting.
+pub const K_SYNTH: u64 = 1000
+/// A note's highest pitch, in semitones over the key.
+pub const SY_TOP: u64 = 24
+
+pub fn is_synth_knob(id: u64) -> bool { id >= K_SYNTH && id < K_SYNTH + SY_PARTS * SY_STRIDE && (id - K_SYNTH) % SY_STRIDE < SY_FIELDS }
+/// The setting, and the part, a synth knob is for.
+pub fn sy_field(id: u64) -> u64 { (id - K_SYNTH) % SY_STRIDE }
+pub fn sy_part_of(id: u64) -> u64 { (id - K_SYNTH) / SY_STRIDE }
+
+/// Settings all the parts have in common; the ones kept with a loop; and where a part stands
+/// beside the others. The rest are the sound's.
+pub fn sy_is_shared(f: u64) -> bool { f <= SY_SCALE || f == SY_KEYS || f == SY_RECORD }
+pub fn sy_is_loop(f: u64) -> bool { (f >= SY_BARS && f <= SY_ARP_RATE) || (f >= SY_SWING && f <= SY_HUMAN) }
+pub fn sy_is_mix(f: u64) -> bool { f >= SY_VOLUME && f <= SY_ON }
+pub fn sy_is_sound(f: u64) -> bool { f < SY_FIELDS && !sy_is_shared(f) && !sy_is_loop(f) && !sy_is_mix(f) }
+
+/// One note of the loop: where it starts and how long it is, in sixteenths; its pitch over the
+/// key; how hard it is played, 1..127; and how often, in tenths of the times round.
+@derive(Copy, Eq, Show)
+pub struct SyNote {
+    pub start: u64 = 0
+    pub len: u64 = 1
+    pub pitch: u64 = 0
+    pub vel: u64 = 100
+    pub chance: u64 = 10
+}
+
+/// What the pointer is doing on the grid.
+pub const SY_IDLE: u64 = 0
+pub const SY_MOVING: u64 = 1
+pub const SY_SIZING: u64 = 2
+
+/// The graphs a pointer can hold.
+pub const SY_ON_FILTER: u64 = 1
+pub const SY_ON_ATTACK: u64 = 2
+pub const SY_ON_DECAY: u64 = 3
+pub const SY_ON_RELEASE: u64 = 4
+
+/// The window's pages.
+pub const SY_SOUND: u64 = 0
+pub const SY_LOOP: u64 = 1
+pub const SY_SET: u64 = 2
+
+/// One part, as the strips show it.
+pub struct SyPart {
+    pub at: Vec<f32> = []
+    pub notes: Vec<SyNote> = []
+    pub sound: str = ""
+    pub tune: str = ""
+    pub pos: f32 = -1.0
+    pub loud: f32 = 0.0
+}
+
+pub struct Synth {
+    /// The part the window shows, and all of them. `at`, `notes` and the names below are its.
+    pub part: u64 = 0
+    pub parts: Vec<SyPart> = []
+    pub set_name: str = "New set"
+    pub set_edited: bool = false
+    pub sets: Vec<GrooveRef> = []
+    pub set_ix: i64 = -1
+    /// The settings, by SY_*.
+    pub at: Vec<f32> = []
+    pub notes: Vec<SyNote> = []
+    pub sound: str = "Warm pad"
+    pub tune: str = "Four chords"
+    pub sound_edited: bool = false
+    pub tune_edited: bool = false
+    pub sounds: Vec<GrooveRef> = []
+    pub tunes: Vec<GrooveRef> = []
+    pub sound_ix: i64 = -1
+    pub tune_ix: i64 = -1
+    pub scales: Vec<SyScale> = []
+    /// From the engine while audio runs: where the loop is, in sixteenths (-1 stopped), how loud
+    /// it is, the newest note's filter (Hz) and envelope, and the envelope a moment before.
+    pub pos: f32 = -1.0
+    pub loud: f32 = 0.0
+    pub cut: f32 = 0.0
+    pub env: f32 = 0.0
+    pub env_was: f32 = 0.0
+    /// Turns while the synth sounds, to move the wave's picture.
+    pub turn: f32 = 0.0
+    /// The window, its page (SY_SOUND, SY_LOOP or SY_SET), and which side of the sound shows: 0
+    /// the main knobs of all of it, then each piece on its own with everything there is.
+    pub open: bool = false
+    pub page: u64 = 0
+    pub view: u64 = 0
+    pub naming: bool = false
+    pub name_draft: str = ""
+    /// The whole synth as text, after the last finished change, and the ones to go back to.
+    pub now: str = ""
+    pub undo: Vec<str> = []
+    pub redo: Vec<str> = []
+    /// Drawing on the grid: what is being done to `held`, with the other notes in `rest`; where
+    /// the pointer took hold, the step the note began on, whether the pointer has left the step it
+    /// went down on, and whether the note has changed.
+    pub doing: u64 = SY_IDLE
+    pub held: SyNote = SyNote {}
+    pub rest: Vec<SyNote> = []
+    pub grab_x: f32 = 0.0
+    pub grab_y: f32 = 0.0
+    pub from: u64 = 0
+    pub left: bool = false
+    pub moved: bool = false
+    /// How long a new note is: as the last one drawn.
+    pub len: u64 = 2
+    /// What a click draws (0 a note, 1 a chord, 2 one with a seventh), and the chord's other notes
+    /// while they are drawn.
+    pub stamp: u64 = 0
+    pub also: Vec<u64> = []
+    /// Pitches in use that the scale hasn't, which have rows of their own on the grid.
+    pub extra: Vec<u64> = []
+    /// What the bars under the grid show (0 how hard, 1 how often), and whether one is held.
+    pub lane: u64 = 0
+    pub lane_on: bool = false
+    /// Notes held down by hand, as MIDI numbers: under the pointer (-1 none), and on the computer's
+    /// keys, with the note its A plays.
+    pub touch: i64 = -1
+    pub typed: Vec<i64> = []
+    /// How many ticks each of those has left, where no word comes of a key let go.
+    pub typed_left: Vec<i64> = []
+    pub typed_at: i64 = 60
+    /// The keys on show: the lowest one's MIDI number (a C), how many octaves, and how high they are
+    /// (0 as the window has room), with the height a drag began at.
+    pub board_low: i64 = 36
+    pub board_octaves: u64 = 4
+    pub board_h: f32 = 0.0
+    pub board_h0: f32 = 0.0
+    /// The part of a graph being dragged (SY_ON_*), and its value when that began.
+    pub grip: u64 = 0
+    pub grip_v: f32 = 0.0
+}
+
+/// A scale's name and the semitones it uses.
+pub struct SyScale {
+    pub name: str = ""
+    pub tones: Vec<u64> = []
+}
+
+pub fn sy_get(y: Synth, f: u64) -> f32 { if f < y.at.len() { y.at[f] } else { 0.0 } }
+
+/// A setting of any part.
+pub fn sy_part_get(y: Synth, part: u64, f: u64) -> f32 {
+    if part == y.part || part >= y.parts.len() { return sy_get(y, f) }
+    if f < y.parts[part].at.len() { y.parts[part].at[f] } else { 0.0 }
+}
+
+pub fn sy_range(f: u64) -> Range {
+    if f == SY_LEVEL { return Range { min: -40.0, max: 6.0 } }
+    if f == SY_KEY { return Range { min: 0.0, max: 11.0 } }
+    if f == SY_SCALE { return Range { min: 0.0, max: 8.0 } }
+    if f == SY_BARS { return Range { min: 1.0, max: 8.0 } }
+    if f == SY_ARP { return Range { min: 0.0, max: 5.0 } }
+    if f == SY_ARP_RATE { return Range { min: 0.0, max: 3.0 } }
+    if f == SY_OCTAVE { return Range { min: -2.0, max: 2.0 } }
+    if f == SY_SHAPE || f == SY_SHAPE2 { return Range { min: 0.0, max: 3.0 } }
+    if f == SY_TUNE2 || f == SY_TRIM { return Range { min: -24.0, max: 24.0 } }
+    if f == SY_FILTER || f == SY_MOVE_SHAPE || f == SY_MOVE2_SHAPE { return Range { min: 0.0, max: 4.0 } }
+    if f == SY_CUTOFF { return Range { min: 40.0, max: 18000.0 } }
+    if f == SY_SWEEP || f == SY_MOVE2_AMOUNT || f == SY_PAN { return Range { min: -1.0, max: 1.0 } }
+    if f == SY_SWEEP_TIME || f == SY_DECAY { return Range { min: 0.02, max: 4.0 } }
+    if f == SY_ATTACK || f == SY_SWEEP_ATTACK { return Range { min: 0.001, max: 3.0 } }
+    if f == SY_RELEASE { return Range { min: 0.01, max: 5.0 } }
+    if f == SY_GLIDE { return Range { min: 0.0, max: 0.5 } }
+    if f == SY_MOVE_RATE || f == SY_MOVE2_RATE { return Range { min: 0.0, max: 7.0 } }
+    if f == SY_DELAY_TIME || f == SY_MOVE_FADE { return Range { min: 0.0, max: 4.0 } }
+    if f == SY_FINE2 { return Range { min: -50.0, max: 50.0 } }
+    if f == SY_WIDTH { return Range { min: 0.05, max: 0.95 } }
+    if f == SY_VOICES { return Range { min: 3.0, max: 7.0 } }
+    if f == SY_SUB_OCT { return Range { min: 1.0, max: 2.0 } }
+    if f == SY_MOVE2_TO { return Range { min: 0.0, max: 6.0 } }
+    if f == SY_DRIVE_TYPE || f == SY_KEYS { return Range { min: 0.0, max: 3.0 } }
+    if f == SY_CHORUS_RATE || f == SY_PHASER_RATE { return Range { min: 0.05, max: 5.0 } }
+    if f == SY_FEEDBACK { return Range { min: 0.0, max: 0.95 } }
+    if f == SY_LOW_CUT { return Range { min: 20.0, max: 1000.0 } }
+    if f == SY_BASS || f == SY_TREBLE { return Range { min: -12.0, max: 12.0 } }
+    if f == SY_STEREO { return Range { min: 0.0, max: 2.0 } }
+    if f == SY_SWING { return Range { min: 49.0, max: 75.0 } }
+    if f == SY_GATE { return Range { min: 0.1, max: 1.0 } }
+    if f == SY_ARP_OCT { return Range { min: 1.0, max: 4.0 } }
+    if f == SY_VOLUME { return Range { min: -40.0, max: 6.0 } }
+    Range { min: 0.0, max: 1.0 }
+}
+
+/// Settings in seconds that turn on a log scale.
+pub fn sy_is_time(f: u64) -> bool { f == SY_ATTACK || f == SY_DECAY || f == SY_RELEASE || f == SY_SWEEP_TIME || f == SY_SWEEP_ATTACK }
+/// Ones that can be nothing at all.
+priv fn sy_is_wait(f: u64) -> bool { f == SY_GLIDE || f == SY_MOVE_FADE }
+priv fn sy_is_hz(f: u64) -> bool { f == SY_CUTOFF || f == SY_LOW_CUT }
+priv fn sy_is_slow(f: u64) -> bool { f == SY_CHORUS_RATE || f == SY_PHASER_RATE }
+priv fn sy_is_log(f: u64) -> bool { sy_is_hz(f) || sy_is_time(f) || sy_is_slow(f) }
+priv fn sy_is_db(f: u64) -> bool { f == SY_LEVEL || f == SY_VOLUME || f == SY_TRIM || f == SY_BASS || f == SY_TREBLE }
+
+/// Settings that are one of a few things rather than an amount.
+pub fn sy_is_choice(f: u64) -> bool { f == SY_MOVE_RATE || f == SY_MOVE2_RATE || f == SY_DELAY_TIME || f == SY_VOICES || f == SY_SUB_OCT || f == SY_MOVE_SHAPE || f == SY_MOVE2_SHAPE || f == SY_MOVE2_TO || f == SY_DRIVE_TYPE || f == SY_ARP_OCT || f == SY_ON || f == SY_KEYS || f == SY_RECORD }
+
+priv fn sy_is_percent(f: u64) -> bool {
+    let r = sy_range(f)
+    !sy_is_choice(f) && (r.max <= 1.0 || f == SY_STEREO) && r.max > 0.6
+}
+
+/// Where a value sits on its knob, 0..1.
+pub fn sy_pos(f: u64, value: f32) -> f32 {
+    let r = sy_range(f)
+    // Off, then what there is.
+    if f == SY_SWING { return if value < 50.0 { 0.0 } else { 0.1 + 0.9 * std.num.min<f32>((value - 50.0) / 25.0, 1.0) } }
+    let p = if sy_is_log(f) { std.f32.ln(std.num.max<f32>(value, r.min) / r.min) / std.f32.ln(r.max / r.min) } else { (value - r.min) / (r.max - r.min) }
+    std.num.clamp<f32>(p, 0.0, 1.0)
+}
+
+/// The value at a place on the knob, 0..1, rounded as it is shown.
+pub fn sy_at(f: u64, pos: f32) -> f32 {
+    let r = sy_range(f)
+    let p = std.num.clamp<f32>(pos, 0.0, 1.0)
+    if f == SY_SWING { return if p < 0.05 { 49.0 } else { std.num.clamp<f32>(std.f32.round(50.0 + (p - 0.1) / 0.9 * 25.0), 50.0, 75.0) } }
+    let v = if sy_is_log(f) { r.min * std.f32.exp(p * std.f32.ln(r.max / r.min)) } else { r.min + p * (r.max - r.min) }
+    let step: f32 = if sy_is_hz(f) { if v >= 1000.0 { 50.0 } else if v >= 200.0 { 5.0 } else { 1.0 } }
+                    else if sy_is_time(f) { if v >= 1.0 { 0.05 } else if v >= 0.1 { 0.01 } else { 0.001 } }
+                    else if f == SY_TUNE2 || f == SY_FINE2 || sy_is_choice(f) { 1.0 }
+                    else if f == SY_SHAPE || f == SY_SHAPE2 { 0.05 }
+                    else if sy_is_db(f) { 0.5 }
+                    else { 0.01 }
+    std.num.clamp<f32>(std.f32.round(v / step) * step, r.min, r.max)
+}
+
+/// A bare number typed for a knob, in the unit it shows.
+pub fn sy_typed(f: u64, x: f32) -> f32 {
+    if sy_is_percent(f) { return x / 100.0 }
+    if sy_is_time(f) || sy_is_wait(f) { return x / 1000.0 }
+    x
+}
+
+/// The number to type over: percent, or milliseconds.
+pub fn sy_edit(f: u64, value: f32) -> str {
+    if sy_is_percent(f) { return "${std.f32.round(value * 100.0).to_i64()}" }
+    if sy_is_time(f) || sy_is_wait(f) { return "${std.f32.round(value * 1000.0).to_i64()}" }
+    if sy_is_hz(f) || f == SY_TUNE2 || f == SY_FINE2 || f == SY_SWING { return "${std.f32.round(value).to_i64()}" }
+    if sy_is_slow(f) { return sy_two(value) }
+    fixed1(value)
+}
+
+/// To a hundredth.
+priv fn sy_two(x: f32) -> str {
+    let n = std.f32.round(x * 100.0).to_u64()
+    "${n / 100}.${n / 10 % 10}${n % 10}"
+}
+
+priv fn sy_shape_text(x: f32) -> str {
+    let names: Vec<str> = ["Sine", "Tri", "Saw", "Square"]
+    let near = std.f32.round(x)
+    if std.f32.abs(x - near) < 0.08 { return names[near.to_u64()].clone() }
+    let both: Vec<str> = ["Sin·Tri", "Tri·Saw", "Saw·Sqr"]
+    both[std.num.min<u64>(x.to_u64(), 2)].clone()
+}
+
+priv fn sy_signed(n: i64, unit: str) -> str { if n > 0 { "+${n}${unit}" } else { "${n}${unit}" } }
+
+/// A setting as its knob shows it.
+pub fn sy_text(f: u64, value: f32) -> str {
+    if f == SY_LEVEL || f == SY_VOLUME { return db_label(value) }
+    if sy_is_db(f) { return if value > 0.0 { "+${fixed1(value)}" } else { fixed1(value) } }
+    if f == SY_SHAPE || f == SY_SHAPE2 { return sy_shape_text(value) }
+    if f == SY_LOW_CUT && value < 20.5 { return "Off" }
+    if sy_is_hz(f) { return if value >= 1000.0 { "${fixed1(value / 1000.0)}k" } else { "${std.f32.round(value).to_i64()} Hz" } }
+    if sy_is_slow(f) { return "${sy_two(value)} Hz" }
+    if f == SY_TUNE2 { return sy_signed(std.f32.round(value).to_i64(), "") }
+    if f == SY_FINE2 { return sy_signed(std.f32.round(value).to_i64(), " ct") }
+    if f == SY_SWEEP || f == SY_MOVE2_AMOUNT { return sy_signed(std.f32.round(value * 100.0).to_i64(), "%") }
+    if f == SY_PAN {
+        let n = std.f32.round(value * 100.0).to_i64()
+        return if n == 0 { "Center" } else if n < 0 { "${0 - n} L" } else { "${n} R" }
+    }
+    if f == SY_SWING { return if value < 50.0 { "Drums'" } else { "${std.f32.round(value).to_i64()}%" } }
+    if sy_is_wait(f) && value < 0.001 { return "Off" }
+    if sy_is_time(f) || sy_is_wait(f) {
+        let ms = std.f32.round(value * 1000.0).to_i64()
+        return if ms >= 1000 { "${fixed1(value)} s" } else { "${ms} ms" }
+    }
+    if f == SY_MOVE_RATE || f == SY_MOVE2_RATE { return sy_rate_names()[std.num.min<u64>(std.f32.round(value).to_u64(), 7)].clone() }
+    if f == SY_DELAY_TIME { return sy_delay_names()[std.num.min<u64>(std.f32.round(value).to_u64(), 4)].clone() }
+    if sy_is_choice(f) { return "${std.f32.round(value).to_i64()}" }
+    percent(value)
+}
+
+/// How long the slow wave is, and how far apart the echoes are.
+pub fn sy_rate_names() -> Vec<str> { ["4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/8", "1/8 T", "1/16"] }
+pub fn sy_delay_names() -> Vec<str> { ["1/16", "1/8", "1/8 dot", "1/4", "1/2"] }
+/// In beats, for the pictures.
+priv fn sy_rate_beats(ix: u64) -> f32 {
+    let b: Vec<f32> = [16.0, 8.0, 4.0, 2.0, 1.0, 0.5, 0.33333, 0.25]
+    b[std.num.min<u64>(ix, 7)]
+}
+priv fn sy_delay_beats(ix: u64) -> f32 {
+    let b: Vec<f32> = [0.25, 0.5, 0.75, 1.0, 2.0]
+    b[std.num.min<u64>(ix, 4)]
+}
+
+pub fn sy_key_names() -> Vec<str> { ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"] }
+
+/// The name of the note `pitch` semitones over the key, with its octave.
+pub fn sy_note_name(y: Synth, pitch: u64) -> str {
+    let midi = 48 + sy_get(y, SY_KEY).to_i64() + 12 * std.f32.round(sy_get(y, SY_OCTAVE)).to_i64() + pitch.to_i64()
+    "${sy_key_names()[(midi % 12).to_u64()]}${midi / 12 - 1}"
+}
+
+/// "name\t0,2,4,...", a line each.
+pub fn sy_parse_scales(text: str) -> Vec<SyScale> {
+    let out: Vec<SyScale> = []
+    for line in text.split("\n") {
+        let f = line.split("\t")
+        if f.len() < 2 { continue }
+        let tones: Vec<u64> = []
+        for t in f[1].split(",") { tones.push(std.num.parse_u64(t) ?? 0) }
+        out.push(SyScale { name: f[0].clone(), tones })
+    }
+    out
+}
+
+/// "group\tname\tuser", a line each.
+pub fn sy_parse_list(text: str) -> Vec<GrooveRef> {
+    let out: Vec<GrooveRef> = []
+    for line in text.split("\n") {
+        let f = line.split("\t")
+        if f.len() >= 3 { out.push(GrooveRef { style: f[0].clone(), name: f[1].clone(), user: f[2] == "1" }) }
+    }
+    out
+}
+
+/// "start,length,pitch,velocity;...", with how often after it when that isn't always.
+pub fn sy_parse_notes(text: str) -> Vec<SyNote> {
+    let out: Vec<SyNote> = []
+    for one in text.split(";") {
+        let f = one.split(",")
+        if f.len() < 4 { continue }
+        out.push(SyNote { start: std.num.parse_u64(f[0]) ?? 0, len: std.num.max<u64>(std.num.parse_u64(f[1]) ?? 1, 1), pitch: std.num.min<u64>(std.num.parse_u64(f[2]) ?? 0, SY_TOP), vel: std.num.parse_u64(f[3]) ?? 100, chance: if f.len() > 4 { std.num.clamp<u64>(std.num.parse_u64(f[4]) ?? 10, 1, 10) } else { 10 } })
+    }
+    out
+}
+
+pub fn sy_notes_text(notes: Vec<SyNote>) -> str {
+    let out = ""
+    for n in notes { out = "${out}${n.start},${n.len},${n.pitch},${n.vel}${if n.chance < 10 { ",${n.chance}" } else { "" }};" }
+    out
+}
+
+/// The scale's steps, in semitones over the key.
+priv fn sy_tones(y: Synth) -> Vec<u64> {
+    let ix = sy_get(y, SY_SCALE).to_u64()
+    if ix < y.scales.len() { y.scales[ix].tones.clone() } else { [0, 2, 3, 5, 7, 8, 10] }
+}
+
+/// The scale's notes over two octaves and the key once more, from the bottom.
+priv fn sy_ladder(y: Synth) -> Vec<u64> {
+    let tones = sy_tones(y)
+    let up: Vec<u64> = []
+    for p in 0..(SY_TOP + 1) {
+        for t in tones { if p % 12 == t { up.push(p) } }
+    }
+    up
+}
+
+/// The grid's rows from the top: the scale's notes, and any other a note is on.
+pub fn sy_rows(y: Synth) -> Vec<u64> {
+    let in_scale = sy_ladder(y)
+    let down: Vec<u64> = []
+    for i in 0..(SY_TOP + 1) {
+        let p = SY_TOP - i
+        if in_scale.contains(p) || y.extra.contains(p) { down.push(p) }
+    }
+    down
+}
+
+/// Gives the notes that are off the scale their rows, unless one is being drawn: the grid stands
+/// still under the pointer.
+pub fn sy_find_extra(mut y: Synth) {
+    if y.doing != SY_IDLE { return }
+    let in_scale = sy_ladder(y)
+    let extra: Vec<u64> = []
+    for n in y.notes { if !in_scale.contains(n.pitch) && !extra.contains(n.pitch) { extra.push(n.pitch) } }
+    y.extra = extra
+}
+
+/// The other notes of a chord on `pitch`: every second step of the scale above it (or a major
+/// chord's when it has all twelve notes). `count` 1 a chord, 2 one with a seventh.
+pub fn sy_chord(y: Synth, pitch: u64, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if count == 0 { return out }
+    let up = sy_ladder(y)
+    if sy_tones(y).len() == 12 {
+        for by in [4u64, 7u64, 11u64] { if out.len() <= count && pitch + by <= SY_TOP { out.push(pitch + by) } }
+        return out
+    }
+    for i in 0..up.len() {
+        if up[i] != pitch { continue }
+        for k in 1..(count + 2) { if i + 2 * k < up.len() { out.push(up[i + 2 * k]) } }
+    }
+    out
+}
+
+/// The loop moved `by` sixteenths later, round the end; and the scale's steps `by` up or down, as
+/// far as the notes have room.
+pub fn sy_shifted(y: Synth, by: i64) -> Vec<SyNote> {
+    let steps = sy_steps(y).to_i64()
+    let out: Vec<SyNote> = []
+    for n in y.notes {
+        let m = n
+        m.start = ((n.start.to_i64() + by + steps) % steps).to_u64()
+        out.push(m)
+    }
+    out
+}
+
+pub fn sy_lifted(y: Synth, up: bool) -> Vec<SyNote> {
+    let rows = sy_ladder(y)
+    let out: Vec<SyNote> = []
+    for n in y.notes {
+        let to: Option<u64> = .None
+        for r in rows {
+            if up && r > n.pitch && to.is_none() { to = .Some(r) }
+            if !up && r < n.pitch { to = .Some(r) }
+        }
+        let .Some(p) = to else { return y.notes.clone() }
+        let m = n
+        m.pitch = p
+        out.push(m)
+    }
+    out
+}
+
+/// Sets how hard, or how often, the notes that begin at `x` are played, from a height 0..1 on the
+/// bars under the grid. Whether that changed any.
+pub fn sy_lane_set(mut y: Synth, x: f32, up: f32) -> bool {
+    let step = std.num.clamp<f32>(x, 0.0, sy_steps(y).to_f32() - 0.01).to_u64()
+    let was = y.notes.clone()
+    for i in 0..y.notes.len() {
+        let n = y.notes[i]
+        if n.start != step { continue }
+        if y.lane == 0 { n.vel = std.num.clamp<f32>(std.f32.round(up * 127.0), 8.0, 127.0).to_u64() }
+        else { n.chance = std.num.clamp<f32>(std.f32.round(up * 10.0), 1.0, 10.0).to_u64() }
+        y.notes[i] = n
+    }
+    was != y.notes
+}
+
+pub fn sy_steps(y: Synth) -> u64 { std.num.max<u64>(sy_get(y, SY_BARS).to_u64(), 1) * 16 }
+
+/// The note under a place on the grid (`x` in sixteenths).
+pub fn sy_note_at(notes: Vec<SyNote>, x: f32, pitch: u64) -> Option<u64> {
+    for i in 0..notes.len() {
+        let n = notes[i]
+        if n.pitch == pitch && x >= n.start.to_f32() && x < (n.start + n.len).to_f32() { return .Some(i) }
+    }
+    .None
+}
+
+/// What a pointer on the grid did.
+@derive(Copy, Eq, Show)
+pub struct SyDid {
+    /// The notes changed.
+    pub changed: bool = false
+    /// A pitch to hear.
+    pub hear: i64 = -1
+}
+
+priv fn sy_without(notes: Vec<SyNote>, ix: u64) -> Vec<SyNote> {
+    let out: Vec<SyNote> = []
+    for i in 0..notes.len() { if i != ix { out.push(notes[i]) } }
+    out
+}
+
+/// The held note, and the rest of its chord, among the others.
+priv fn sy_put_held(mut y: Synth) {
+    y.notes = y.rest.clone()
+    y.notes.push(y.held)
+    for p in y.also {
+        let n = y.held
+        n.pitch = p
+        y.notes.push(n)
+    }
+}
+
+/// Draws on the grid. `x` is in sixteenths and `row` in rows from the top; `edge` is how much of a
+/// note's end, in sixteenths, stretches it. Phase 0 down, 1 moved, 2 up, 3 given up; `right` is
+/// the other button, which takes a note away.
+pub fn sy_draw(mut y: Synth, phase: u64, right: bool, x: f32, row: f32, edge: f32) -> SyDid {
+    let steps = sy_steps(y)
+    let rows = sy_rows(y)
+    let r = std.num.clamp<f32>(row, 0.0, rows.len().to_f32() - 0.01).to_u64()
+    let at = std.num.clamp<f32>(x, 0.0, steps.to_f32() - 0.01)
+    let pitch = rows[r]
+    if phase == 0 {
+        if y.doing != SY_IDLE { return SyDid {} }
+        let hit = sy_note_at(y.notes, at, pitch)
+        if right {
+            let .Some(i) = hit else { return SyDid {} }
+            y.also = []
+            y.notes = sy_without(y.notes, i)
+            return SyDid { changed: true }
+        }
+        y.grab_x = at
+        y.left = false
+        y.moved = false
+        if hit is .Some(i) {
+            let n = y.notes[i]
+            y.also = []
+            y.held = n
+            y.from = n.start
+            y.rest = sy_without(y.notes, i)
+            let grip = std.num.min<f32>(edge, n.len.to_f32() * 0.35)
+            y.doing = if at > (n.start + n.len).to_f32() - grip { SY_SIZING } else { SY_MOVING }
+            return SyDid {}
+        }
+        // A new note: as long as the last one, unless the pointer goes on to say.
+        let start = at.to_u64()
+        y.rest = y.notes.clone()
+        // It stops where the next one at its pitch begins.
+        let len = std.num.min<u64>(y.len, steps - start)
+        for n in y.rest { if n.pitch == pitch && n.start > start && n.start < start + len { len = n.start - start } }
+        y.held = SyNote { start, len, pitch, vel: 100 }
+        y.doing = SY_SIZING
+        y.moved = true
+        y.also = sy_chord(y, pitch, y.stamp)
+        sy_put_held(mut y)
+        return SyDid { changed: true, hear: pitch.to_i64() }
+    }
+    if y.doing == SY_IDLE { return SyDid {} }
+    if phase == 1 {
+        let was = y.held
+        let now = was
+        if y.doing == SY_SIZING {
+            // Not until the pointer leaves the step it went down on, so a click keeps the length.
+            if at.to_u64() != y.grab_x.to_u64() { y.left = true }
+            if y.left { now.len = std.num.max<u64>(at.to_u64() + 1, was.start + 1) - was.start }
+        } else {
+            let start = y.from.to_i64() + std.f32.round(x - y.grab_x).to_i64()
+            now.start = std.num.clamp<i64>(start, 0, (steps - was.len).to_i64()).to_u64()
+            now.pitch = pitch
+        }
+        if now == was { return SyDid {} }
+        y.moved = true
+        y.held = now
+        sy_put_held(mut y)
+        return SyDid { changed: true, hear: if now.pitch != was.pitch { now.pitch.to_i64() } else { -1 } }
+    }
+    // Let go: a note clicked and not moved is taken away.
+    let taken = !y.moved && phase == 2
+    if y.doing == SY_SIZING && y.moved { y.len = y.held.len }
+    y.doing = SY_IDLE
+    if taken { y.notes = y.rest.clone() }
+    y.rest = []
+    SyDid { changed: taken || y.moved }
+}
+
+/// The envelope's picture, 0..1 across: where the peak is, where it has settled, where the key is
+/// let go, and where it is silent.
+pub fn sy_env_marks(y: Synth) -> (f32, f32, f32, f32) {
+    let a = 0.03 + 0.24 * sy_pos(SY_ATTACK, sy_get(y, SY_ATTACK))
+    let d = a + 0.04 + 0.24 * sy_pos(SY_DECAY, sy_get(y, SY_DECAY))
+    let h = d + 0.12
+    (a, d, h, h + 0.03 + 0.26 * sy_pos(SY_RELEASE, sy_get(y, SY_RELEASE)))
+}
+
+priv fn sy_fall(t: f32) -> f32 { (std.f32.exp(-3.0 * t) - 0.049787) / 0.950213 }
+
+/// How high the envelope's picture is at `x`.
+pub fn sy_env_at(y: Synth, x: f32) -> f32 {
+    let (a, d, h, r) = sy_env_marks(y)
+    let s = sy_get(y, SY_SUSTAIN)
+    if x <= 0.0 { return 0.0 }
+    if x < a { return 1.25 * (1.0 - std.f32.exp(-1.6094 * x / a)) }
+    if x < d { return s + (1.0 - s) * sy_fall((x - a) / (d - a)) }
+    if x < h { return s }
+    if x < r { return s * sy_fall((x - h) / (r - h)) }
+    0.0
+}
+
+/// Where on the picture a note is, from how loud its envelope is and was a moment ago.
+pub fn sy_env_spot(y: Synth) -> Option<f32> {
+    if y.env < 0.004 { return .None }
+    let (a, d, h, r) = sy_env_marks(y)
+    let s = sy_get(y, SY_SUSTAIN)
+    let lo = d
+    let hi = h
+    if y.env > y.env_was + 0.002 { return .Some(a * std.num.min<f32>(1.0, 0.0 - std.f32.ln(std.num.max<f32>(1.0 - y.env / 1.25, 0.2)) / 1.6094)) }
+    if y.env > s + 0.015 {
+        lo = a
+        hi = d
+    }
+    else if y.env > s - 0.015 { return .Some((d + h) * 0.5) }
+    else {
+        lo = h
+        hi = r
+    }
+    // The picture falls all the way from `lo` to `hi`: halve until it is found.
+    for i in 0..14 {
+        let m = (lo + hi) * 0.5
+        if sy_env_at(y, m) > y.env { lo = m } else { hi = m }
+    }
+    .Some(lo)
+}
+
+/// What the filter does at `hz` when it is set to `cut`, in dB (as the engine's).
+pub fn sy_filter_db(y: Synth, cut: f32, hz: f32) -> f32 {
+    let w = hz / std.num.max<f32>(cut, 1.0)
+    let k = 2.0 - 1.93 * std.f32.exp(0.7 * std.f32.ln(std.num.max<f32>(sy_get(y, SY_RESO), 0.00001)))
+    let one = 1.0 / std.f32.sqrt((1.0 - w * w) * (1.0 - w * w) + k * k * w * w)
+    let kind = std.f32.round(sy_get(y, SY_FILTER)).to_u64()
+    let gain = if kind == 0 { one / std.f32.sqrt((1.0 - w * w) * (1.0 - w * w) + 1.9881 * w * w) }
+               else if kind == 1 { one * w * (0.84 + 0.7 * k) }
+               else if kind == 2 { one * w * w }
+               else if kind == 3 { one }
+               else { one * std.f32.abs(1.0 - w * w) }
+    20.0 * std.f32.log10(std.num.max<f32>(gain, 0.00001))
+}
+
+pub fn sy_hz_x(hz: f32) -> f32 { sy_pos(SY_CUTOFF, hz) }
+priv fn sy_x_hz(x: f32) -> f32 { 40.0 * std.f32.exp(std.num.clamp<f32>(x, 0.0, 1.0) * std.f32.ln(450.0)) }
+/// dB on the filter's picture, 0 at the bottom.
+priv fn sy_db_up(db: f32) -> f32 { std.num.clamp<f32>((db + 40.0) / 64.0, 0.0, 1.0) }
+
+/// Takes hold of a graph and drags it. `x` and `up` are 0..1 across and up it. Returns the settings
+/// that changed.
+pub fn sy_drag(mut y: Synth, which: u64, phase: u64, x: f32, up: f32) -> Vec<(u64, f32)> {
+    let none: Vec<(u64, f32)> = []
+    if phase >= 2 {
+        y.grip = 0
+        return none
+    }
+    if which == SY_ON_FILTER {
+        if phase == 0 {
+            y.grip = SY_ON_FILTER
+            y.grip_v = sy_get(y, SY_RESO)
+            y.grab_y = up
+        }
+        if y.grip != SY_ON_FILTER { return none }
+        return [(SY_CUTOFF, sy_at(SY_CUTOFF, x)), (SY_RESO, sy_at(SY_RESO, y.grip_v + (up - y.grab_y) * 1.3))]
+    }
+    let (a, d, h, r) = sy_env_marks(y)
+    if phase == 0 {
+        // The nearest of its three points.
+        let s = sy_get(y, SY_SUSTAIN)
+        let da = (x - a) * (x - a) + (up - 1.0) * (up - 1.0) * 0.1
+        let dd = (x - d) * (x - d) + (up - s) * (up - s) * 0.1
+        let dr = (x - r) * (x - r) + up * up * 0.1
+        y.grip = if da < dd && da < dr { SY_ON_ATTACK } else if dd < dr { SY_ON_DECAY } else { SY_ON_RELEASE }
+        // The point stays where it was under the pointer until the pointer moves.
+        y.grab_x = x - (if y.grip == SY_ON_ATTACK { a } else if y.grip == SY_ON_DECAY { d } else { r })
+        y.grab_y = up - s
+        return none
+    }
+    let px = x - y.grab_x
+    if y.grip == SY_ON_ATTACK { return [(SY_ATTACK, sy_at(SY_ATTACK, (px - 0.03) / 0.24))] }
+    if y.grip == SY_ON_DECAY { return [(SY_DECAY, sy_at(SY_DECAY, (px - a - 0.04) / 0.24)), (SY_SUSTAIN, sy_at(SY_SUSTAIN, up - y.grab_y))] }
+    if y.grip == SY_ON_RELEASE { return [(SY_RELEASE, sy_at(SY_RELEASE, (px - h - 0.03) / 0.26))] }
+    none
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+
+/// The settings, notes and names as the engine has them.
+pub fn read_synth(mut s: App) needs { Namb } {
+    let parts: Vec<SyPart> = []
+    for k in 0..SY_PARTS {
+        let _ = Namb.synth_part(k.to_i32())
+        let at: Vec<f32> = []
+        for f in 0..SY_FIELDS { at.push(Namb.get_param((P_SYNTH + k * SY_STRIDE + f).to_i32()).to_f32()) }
+        parts.push(SyPart { at, notes: sy_parse_notes(synth_notes_text()), sound: synth_name_text(0), tune: synth_name_text(1) })
+    }
+    let _ = Namb.synth_part(s.synth.part.to_i32())
+    s.synth.at = parts[s.synth.part].at.clone()
+    s.synth.parts = parts
+    s.synth.sound = synth_name_text(0)
+    s.synth.tune = synth_name_text(1)
+    s.synth.set_name = synth_name_text(2)
+    s.synth.sound_edited = Namb.synth_edited(0i32) != 0i32
+    s.synth.tune_edited = Namb.synth_edited(1i32) != 0i32
+    s.synth.set_edited = Namb.synth_edited(2i32) != 0i32
+    s.synth.sound_ix = Namb.synth_current(0i32).to_i64()
+    s.synth.tune_ix = Namb.synth_current(1i32).to_i64()
+    s.synth.set_ix = Namb.synth_current(2i32).to_i64()
+    sy_read_notes(mut s)
+}
+
+/// The shown part's notes, as the engine has them.
+priv fn sy_read_notes(mut s: App) needs { Namb } {
+    s.synth.notes = sy_parse_notes(synth_notes_text())
+    if s.synth.part < s.synth.parts.len() { s.synth.parts[s.synth.part].notes = s.synth.notes.clone() }
+    sy_find_extra(mut s.synth)
+}
+
+priv fn read_synth_lists(mut s: App) needs { Namb } {
+    s.synth.sounds = sy_parse_list(synth_list_text(0))
+    s.synth.tunes = sy_parse_list(synth_list_text(1))
+    s.synth.sets = sy_parse_list(synth_list_text(2))
+    s.synth.scales = sy_parse_scales(synth_scales_text())
+    read_synth(mut s)
+}
+
+/// The live readings, each tick.
+pub fn read_synth_meters(mut y: Synth) needs { Namb } {
+    for k in 0..y.parts.len() {
+        y.parts[k].pos = Namb.meter(M_SYNTH_POS + 4i32 * k.to_i32()).to_f32()
+        y.parts[k].loud = Namb.meter(M_SYNTH_LEVEL + 4i32 * k.to_i32()).to_f32()
+    }
+    let by = 4i32 * y.part.to_i32()
+    y.pos = Namb.meter(M_SYNTH_POS + by).to_f32()
+    y.loud = Namb.meter(M_SYNTH_LEVEL + by).to_f32()
+    y.cut = Namb.meter(M_SYNTH_CUTOFF + by).to_f32()
+    y.env_was = y.env
+    y.env = Namb.meter(M_SYNTH_ENV + by).to_f32()
+    if y.env > 0.004 { y.turn = y.turn + 0.012 }
+    if y.turn > 64.0 { y.turn = 0.0 }
+}
+
+/// Turns one of the shown part's settings.
+pub fn sy_set(mut s: App, f: u64, value: f32) needs { Namb } { sy_set_part(mut s, s.synth.part, f, value) }
+
+pub fn sy_set_part(mut s: App, part: u64, f: u64, value: f32) needs { Namb } {
+    if part == s.synth.part && f < s.synth.at.len() { s.synth.at[f] = value }
+    if part < s.synth.parts.len() && f < s.synth.parts[part].at.len() { s.synth.parts[part].at[f] = value }
+    set_param(P_SYNTH + part * SY_STRIDE + f, value)
+    if part == s.synth.part && sy_is_sound(f) { s.synth.sound_edited = true }
+    if part == s.synth.part && (sy_is_loop(f) || f == SY_KEY || f == SY_SCALE) { s.synth.tune_edited = true }
+    if f != SY_PLAY && f != SY_LEVEL && f != SY_ROUTE && f != SY_KEYS && f != SY_RECORD { s.synth.set_edited = true }
+    // The notes moved into another scale, or were cut to another length.
+    if f == SY_SCALE { read_synth(mut s) }
+    if f == SY_BARS && part == s.synth.part { sy_read_notes(mut s) }
+    // All of them have it.
+    if sy_is_shared(f) {
+        if f < s.synth.at.len() { s.synth.at[f] = value }
+        for k in 0..s.synth.parts.len() { if f < s.synth.parts[k].at.len() { s.synth.parts[k].at[f] = value } }
+    }
+}
+
+/// Shows another part. A MIDI keyboard that plays the synth plays the one that shows.
+pub fn sy_on_part(mut s: App, part: u64) needs { Namb } {
+    if part >= SY_PARTS || part == s.synth.part { return }
+    sy_hands_off(mut s)
+    s.synth.part = part
+    s.synth.naming = false
+    s.synth.doing = SY_IDLE
+    s.synth.grip = 0
+    s.synth.env = 0.0
+    let _ = Namb.synth_part(part.to_i32())
+    if sy_get(s.synth, SY_KEYS) > 0.5 {
+        sy_set(mut s, SY_KEYS, part.to_f32() + 1.0)
+        // Not a step to go back over.
+        if !s.synth.now.is_empty() { s.synth.now = synth_state_text() }
+    }
+    read_synth(mut s)
+}
+
+/// A key down (`vel` 1..127) or up (0), as a MIDI number. It plays the part that shows.
+pub fn sy_key(note: i64, vel: u64) needs { Namb } {
+    if note >= 0 && note < 128 { Namb.synth_key(note.to_i32(), vel.to_i32()) }
+}
+
+/// Lets go of every key held in the window.
+pub fn sy_hands_off(mut s: App) needs { Namb } {
+    if s.synth.touch >= 0 { sy_key(s.synth.touch, 0) }
+    s.synth.touch = -1
+    for n in s.synth.typed { sy_key(n, 0) }
+    s.synth.typed = []
+    s.synth.typed_left = []
+}
+
+/// The pointer on the keyboard: down, over to another key, or up. `note` is the key under it.
+pub fn sy_on_touch(mut s: App, note: i64, vel: u64) needs { Namb } {
+    if note == s.synth.touch { return }
+    let was = s.synth.touch
+    if note >= 0 { sy_key(note, vel) }
+    if was >= 0 { sy_key(was, 0) }
+    s.synth.touch = note
+}
+
+/// The computer's keys as a piano: A S D F G H J K L are white, W E T Y U O P black.
+pub fn sy_letter(ch: u32) -> Option<i64> {
+    let keys = "awsedftgyhujkolp;"
+    let low = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+    let bytes = std.bytes.of_str(keys)
+    for i in 0..bytes.len() { if bytes[i].to_u32() == low { return .Some(i.to_i64()) } }
+    .None
+}
+
+/// The first letter of what was typed, when it is a plain one; or 0.
+pub fn sy_first(text: str) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    if bytes.is_empty() || bytes[0].to_u32() > 127u32 { 0u32 } else { bytes[0].to_u32() }
+}
+
+pub fn sy_on_letter(mut s: App, ch: u32, down: bool) needs { Namb } {
+    let .Some(k) = sy_letter(ch) else {
+        // Z and X go an octave down and up.
+        if down && (ch == 122u32 || ch == 120u32) {
+            sy_hands_off(mut s)
+            s.synth.typed_at = std.num.clamp<i64>(s.synth.typed_at + (if ch == 122u32 { -12 } else { 12 }), SY_BOTTOM, SY_HIGHEST - 12)
+            // The keys on show follow.
+            let y = s.synth
+            let last = y.typed_at - 12 * (y.board_octaves.to_i64() - 1)
+            if y.typed_at < y.board_low { sy_set_board(mut s.synth, y.typed_at, y.board_octaves) }
+            else if y.board_low < last { sy_set_board(mut s.synth, last, y.board_octaves) }
+        }
+        return
+    }
+    let note = s.synth.typed_at + k
+    let held: Option<u64> = .None
+    for i in 0..s.synth.typed.len() { if s.synth.typed[i] == note { held = .Some(i) } }
+    if held is .Some(i) {
+        // Pressed again while it is down: the key repeats.
+        if down { sy_repeated(mut s) } else { sy_let_go(mut s, i) }
+        return
+    }
+    // Its octave may have changed since it went down.
+    if !down { return }
+    s.synth.typed.push(note)
+    s.synth.typed_left.push(SY_FIRST_REPEAT)
+    sy_key(note, 100)
+}
+
+/// On Linux a window hears of a key going down, and again and again while it is held, but not of
+/// it coming up. So a note there ends when its key has stopped repeating: ticks until the first
+/// repeat has to come, and until the next.
+priv const SY_FIRST_REPEAT: i64 = 20
+priv const SY_REPEAT: i64 = 5
+
+/// Only the last key down repeats. It speaks for a chord's other keys: those that went down with
+/// it, so still sound when it first repeats, ring as long as it does.
+priv fn sy_repeated(mut s: App) {
+    for i in 0..s.synth.typed_left.len() { s.synth.typed_left[i] = SY_REPEAT }
+}
+
+priv fn sy_let_go(mut s: App, i: u64) needs { Namb } {
+    sy_key(s.synth.typed[i], 0)
+    let _ = try s.synth.typed.remove(i)
+    let _ = try s.synth.typed_left.remove(i)
+}
+
+/// Each tick, where keys don't say when they come up.
+pub fn sy_typed_tick(mut s: App) needs { Namb } {
+    let i: u64 = 0
+    while i < s.synth.typed.len() {
+        s.synth.typed_left[i] = s.synth.typed_left[i] - 1
+        if s.synth.typed_left[i] <= 0 { sy_let_go(mut s, i) } else { i = i + 1 }
+    }
+}
+
+/// After a finished change: something to go back to.
+pub fn sy_examine(mut s: App) needs { Namb } {
+    let now = synth_state_text()
+    if now == s.synth.now { return }
+    if !s.synth.now.is_empty() {
+        s.synth.undo.push(s.synth.now.clone())
+        if s.synth.undo.len() > 100 { let _ = try s.synth.undo.remove(0) }
+        s.synth.redo = []
+    }
+    s.synth.now = now
+}
+
+/// Whether a message can finish a change to the synth (and is not a step on the way to one).
+pub fn sy_finishes(m: Msg) -> bool {
+    match m {
+        Msg.Tick => false
+        Msg.Heartbeat => false
+        Msg.Noop => false
+        Msg.KnobField { id, change } => false
+        Msg.Knob { id, dy, phase } => phase == 2u8
+        Msg.SyDraw { phase, right, x, row, edge } => phase >= 2 || right
+        Msg.SyDrag { which, phase, x, up } => phase >= 2
+        Msg.SyLouder { x, row, dy, precise } => false
+        Msg.SyNameDraft { text } => false
+        Msg.SyHear { pitch } => false
+        Msg.SyTouch { note, vel } => false
+        Msg.SyLetter { ch, down } => false
+        Msg.SyBoard { low, octaves } => false
+        Msg.SyBoardDrag { phase, by } => false
+        Msg.SyPart { ix } => false
+        Msg.SyView { ix } => false
+        Msg.SyLane { phase, x, up } => phase >= 2
+        _ => true
+    }
+}
+
+pub fn sy_on_window(mut s: App, open: bool) needs { Namb } {
+    if !open { sy_hands_off(mut s) }
+    s.synth.open = open
+    s.synth.naming = false
+    s.synth.lane_on = false
+    s.synth.doing = SY_IDLE
+    s.synth.grip = 0
+    s.synth.undo = []
+    s.synth.redo = []
+    s.synth.now = ""
+    if open {
+        s.picker = false
+        s.drums.open = false
+        s.menu = .None
+        read_synth_lists(mut s)
+        s.synth.now = synth_state_text()
+    }
+}
+
+pub fn sy_on_pick(mut s: App, ix: u64) needs { Namb } {
+    if Namb.synth_pick(s.synth.page.to_i32(), ix.to_i32()) != 0i32 { return }
+    s.synth.naming = false
+    read_synth(mut s)
+}
+
+pub fn sy_on_surprise(mut s: App) needs { Namb } {
+    Namb.synth_surprise(s.synth.page.to_i32())
+    s.synth.naming = false
+    read_synth(mut s)
+}
+
+priv fn sy_send_notes(mut s: App) needs { Namb } {
+    Namb.synth_set_notes(std.bytes.of_str(sy_notes_text(s.synth.notes.clone())))
+    s.synth.tune_edited = true
+    s.synth.set_edited = true
+    if s.synth.part < s.synth.parts.len() { s.synth.parts[s.synth.part].notes = s.synth.notes.clone() }
+}
+
+pub fn sy_on_clear(mut s: App) needs { Namb } {
+    s.synth.notes = []
+    sy_send_notes(mut s)
+}
+
+/// What the buttons over the grid do: 0 and 1 earlier and later, 2 and 3 up and down the scale, 4
+/// twice as long.
+pub fn sy_on_edit(mut s: App, what: u64) needs { Namb } {
+    if s.synth.doing != SY_IDLE { return }
+    if what <= 1 { s.synth.notes = sy_shifted(s.synth, if what == 0 { -1 } else { 1 }) }
+    else if what <= 3 { s.synth.notes = sy_lifted(s.synth, what == 2) }
+    else {
+        let steps = sy_steps(s.synth)
+        if steps >= 128 { return }
+        let twice = s.synth.notes.clone()
+        for n in s.synth.notes {
+            let m = n
+            m.start = n.start + steps
+            twice.push(m)
+        }
+        sy_set(mut s, SY_BARS, (steps / 8).to_f32())
+        s.synth.notes = twice
+    }
+    sy_send_notes(mut s)
+    sy_read_notes(mut s)
+}
+
+/// The pointer on the bars under the grid. Phase 0 down, 1 moved, 2 up, 3 given up.
+pub fn sy_on_lane(mut s: App, phase: u64, x: f32, up: f32) needs { Namb } {
+    if phase == 0 { s.synth.lane_on = true }
+    if phase >= 2 {
+        s.synth.lane_on = false
+        return
+    }
+    if s.synth.lane_on && sy_lane_set(mut s.synth, x, up) { sy_send_notes(mut s) }
+}
+
+/// Returns a pitch to hear, or -1.
+pub fn sy_on_draw(mut s: App, phase: u64, right: bool, x: f32, row: f32, edge: f32) -> i64 needs { Namb } {
+    let did = sy_draw(mut s.synth, phase, right, x, row, edge)
+    if did.changed {
+        sy_send_notes(mut s)
+        // The engine cuts notes that run over each other: show what it made of them.
+        if s.synth.doing == SY_IDLE { sy_read_notes(mut s) }
+    }
+    if s.synth.pos >= 0.0 { -1 } else { did.hear }
+}
+
+/// Scrolling over a note plays it louder or softer.
+pub fn sy_on_louder(mut s: App, x: f32, row: f32, dy: f32, precise: bool) needs { Namb } {
+    let rows = sy_rows(s.synth)
+    if s.synth.doing != SY_IDLE || row < 0.0 || row.to_u64() >= rows.len() { return }
+    let .Some(i) = sy_note_at(s.synth.notes, x, rows[row.to_u64()]) else { return }
+    let n = s.synth.notes[i]
+    let by = if precise { 0.0 - dy } else if dy < 0.0 { 6.0 } else { -6.0 }
+    n.vel = std.num.clamp<f32>(std.f32.round(n.vel.to_f32() + by), 20.0, 127.0).to_u64()
+    if n == s.synth.notes[i] { return }
+    s.synth.notes[i] = n
+    sy_send_notes(mut s)
+}
+
+pub fn sy_on_drag(mut s: App, which: u64, phase: u64, x: f32, up: f32) needs { Namb } {
+    let changes = sy_drag(mut s.synth, which, phase, x, up)
+    for c in changes {
+        let (f, value) = c
+        if sy_get(s.synth, f) != value { sy_set(mut s, f, value) }
+    }
+}
+
+pub fn sy_on_undo(mut s: App, forward: bool) needs { Namb } {
+    let from = if forward { s.synth.redo.clone() } else { s.synth.undo.clone() }
+    if from.is_empty() || s.synth.doing != SY_IDLE { return }
+    let text = from[from.len() - 1].clone()
+    let _ = try from.pop()
+    if Namb.synth_state_apply(std.bytes.of_str(text)) != 0i32 { return }
+    if forward {
+        s.synth.undo.push(s.synth.now.clone())
+        s.synth.redo = from
+    } else {
+        s.synth.redo.push(s.synth.now.clone())
+        s.synth.undo = from
+    }
+    s.synth.now = synth_state_text()
+    read_synth(mut s)
+}
+
+/// Returns what went wrong, or "".
+pub fn sy_on_save(mut s: App) -> str needs { Namb } {
+    let name = trimmed(s.synth.name_draft)
+    if Namb.synth_save(s.synth.page.to_i32(), std.bytes.of_str(name)) < 0i32 { return engine_error() }
+    s.synth.naming = false
+    read_synth_lists(mut s)
+    ""
+}
+
+/// The list the shown page starts from, and what is picked in it.
+priv fn sy_list_of(y: Synth) -> Vec<GrooveRef> { if y.page == SY_SOUND { y.sounds.clone() } else if y.page == SY_LOOP { y.tunes.clone() } else { y.sets.clone() } }
+priv fn sy_list_at(y: Synth) -> i64 { if y.page == SY_SOUND { y.sound_ix } else if y.page == SY_LOOP { y.tune_ix } else { y.set_ix } }
+
+pub fn sy_picked(y: Synth) -> Option<GrooveRef> {
+    let ix = sy_list_at(y)
+    let list = sy_list_of(y)
+    if ix < 0 || ix.to_u64() >= list.len() { return .None }
+    .Some(list[ix.to_u64()].clone())
+}
+
+/// Deletes the player's own that is picked. Returns its name, or "".
+pub fn sy_on_delete(mut s: App) -> str needs { Namb } {
+    let .Some(it) = sy_picked(s.synth) else { return "" }
+    if !it.user { return "" }
+    let ix = sy_list_at(s.synth)
+    if Namb.synth_delete(s.synth.page.to_i32(), ix.to_i32()) != 0i32 { return "" }
+    read_synth_lists(mut s)
+    it.name
+}
+
+pub fn sy_name_field_id() -> ui.Id {
+    ui.key("root").child("synth").child("center").child("panel").child("body").child("page").child("acts").child("name").child("synth_name")
+}
+
+/// What it is called outside its window: the set, or the sound when only one part is on.
+pub fn sy_name(y: Synth) -> str {
+    let on: Vec<u64> = []
+    for k in 0..y.parts.len() { if sy_part_get(y, k, SY_ON) > 0.5 { on.push(k) } }
+    if on.len() == 1 {
+        let (sound, tune) = sy_part_names(y, on[0])
+        return sound
+    }
+    y.set_name.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Draw: the bar at the bottom
+
+pub fn draw_synth_foot(s: App, mut v: ui.View<Msg>) {
+    let on = sy_get(s.synth, SY_PLAY) > 0.5
+    let st = v.style(ui.Style {
+        bg: .Some(if on { c_blood() } else { c_raised() })
+        hover_bg: .Some(if on { c_blood().with_alpha(0.85) } else { c_line() })
+        corners: .Capsule
+    })
+    v.row("splay", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(Msg.SyPlay)
+        v.describe_click_label(if on { "Stop the synth" } else { "Play the synth" })
+        sf_icon(mut v, "s", if on { "stop.fill" } else { "play.fill" }, 10.0, 9.0, 6u8, .Color { color: c_text() })
+    }
+    let hit = v.style(ui.Style { radius: 6.0, corners: .Rounded, pad: ui.Insets.xy(8.0, 5.0), hover_bg: .Some(c_raised()) })
+    v.row("sname", ui.Box { w: .Hug, align: .Center, style: hit }) { mut v =>
+        v.on_click(Msg.SyWindow { open: true })
+        v.describe_click_label("Open the synth")
+        txt(mut v, "t", shorten(sy_name(s.synth), 22), 12.0, ui.FACE_REGULAR, if on { c_text() } else { c_muted() })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Draw: the window
+
+priv const SY_HEAD: f32 = 72.0
+priv const SY_SIDE: f32 = 210.0
+priv const SY_KNOB: f32 = 44.0
+/// A knob with its value and its name.
+priv const SY_KNOB_H: f32 = 82.0
+/// The window's size, on a screen with room to spare.
+priv const SY_MAX_W: f32 = 1480.0
+priv const SY_MAX_H: f32 = 940.0
+
+/// The three things the slow wave moves, and their colors.
+priv fn sy_ink_pitch() -> ui.Color { ui.Color.from_rgb(0x5aa9e6u32, 1.0) }
+priv fn sy_ink_pan() -> ui.Color { ui.Color.from_rgb(0x7cc48au32, 1.0) }
+priv fn sy_ink_width() -> ui.Color { ui.Color.from_rgb(0xb58ae0u32, 1.0) }
+
+/// How high the parts and the keys are: less in a low window.
+priv fn sy_strip_h(ph: f32) -> f32 { if ph < 760.0 { 50.0 } else { 60.0 } }
+/// The keys: as high as was asked for, or as there is room for with the page above whole.
+pub fn sy_keys_h(y: Synth, ph: f32) -> f32 {
+    if y.board_h > 0.0 { return std.num.clamp<f32>(y.board_h, SY_BOARD_MIN, sy_board_max(ph)) }
+    std.num.clamp<f32>(ph - SY_HEAD - sy_strip_h(ph) - 83.0 - SY_PAGE_MIN, SY_BOARD_MIN, SY_BOARD_H)
+}
+/// The page is at least this high: with less room it scrolls.
+priv const SY_PAGE_MIN: f32 = 396.0
+priv const SY_BOARD_MIN: f32 = 62.0
+priv const SY_BOARD_H: f32 = 124.0
+priv const SY_BOARD_TALL: f32 = 210.0
+/// The strip over the keys that is dragged.
+priv const SY_GRIP: f32 = 12.0
+pub fn sy_board_max(ph: f32) -> f32 { std.num.clamp<f32>(ph * 0.45, SY_BOARD_MIN, 320.0) }
+
+pub fn draw_synth(s: App, mut v: ui.View<Msg>) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000u32, 0.6)) })
+    let pw = std.num.min<f32>(v.width() - 32.0, SY_MAX_W)
+    let ph = std.num.min<f32>(v.height() - 56.0, SY_MAX_H)
+    let keys_h = sy_keys_h(s.synth, ph)
+    v.stack("synth", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        let back = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: back })
+        v.on_click(Msg.SyWindow { open: false })
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 16.0, top: 40.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(c_panel())
+                border_w: 1.0
+                border: .Some(c_line_strong())
+                radius: 14.0
+                corners: .Rounded
+                clip_children: true
+                shadow_blur: 40.0
+                shadow_dy: 18.0
+                shadow_alpha: 0.5
+                fade_enter: true
+                enter_dy: -10.0
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, style: panel_st }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, if s.synth.naming { Msg.SyNaming { open: false } } else { Msg.SyWindow { open: false } })
+                if !s.synth.naming && s.kedit.id == NO_KNOB {
+                    v.key(.Space, ui.Mods {}, Msg.SyPlay)
+                    v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true }, Msg.SyUndo { forward: false })
+                    v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, Msg.SyUndo { forward: true })
+                }
+                sy_head(s, mut v)
+                pd_rule(mut v, "r1", false)
+                sy_strips(s, mut v, pw - 2.0, sy_strip_h(ph))
+                pd_rule(mut v, "r3", false)
+                v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    sy_list(s, mut v)
+                    pd_rule(mut v, "r2", true)
+                    let w = pw - SY_SIDE - 3.0 - 32.0
+                    let h = ph - SY_HEAD - sy_strip_h(ph) - keys_h - SY_GRIP - 5.0 - 24.0 - 42.0
+                    v.col("page", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                        sy_actions(s, mut v)
+                        if h >= SY_PAGE_MIN - 1.0 {
+                            sy_page(s, mut v, w, h)
+                        } else {
+                            // The keys took its room.
+                            v.scroll("less", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v => sy_page(s, mut v, w, SY_PAGE_MIN) }
+                        }
+                    }
+                }
+                pd_rule(mut v, "r4", false)
+                sy_board_grip(mut v, keys_h)
+                sy_keyboard(s, mut v, pw - 2.0, keys_h)
+            }
+        }
+    }
+}
+
+priv fn sy_page(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if s.synth.page == SY_SOUND { sy_sound_page(s, mut v, w, h) }
+    else if s.synth.page == SY_LOOP { sy_loop_page(s, mut v, w, h) }
+    else { sy_set_page(s, mut v, w, h) }
+}
+
+priv fn sy_head(s: App, mut v: ui.View<Msg>) {
+    let y = s.synth
+    let on = sy_get(y, SY_PLAY) > 0.5
+    v.row("head", ui.Box { align: .Center, gap: 14.0, h: .Fixed { pt: SY_HEAD }, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(if on { c_blood() } else { c_raised() })
+            border_w: 1.0
+            border: .Some(if on { c_blood() } else { c_line_strong() })
+            corners: .Capsule
+            hover_bg: .Some(if on { c_blood().with_alpha(0.85) } else { c_line() })
+            pressed_bg: .Some(c_line_strong())
+            animate: true
+        })
+        v.col("play", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+            v.on_click(Msg.SyPlay)
+            v.describe_click_label(if on { "Stop the synth" } else { "Play the synth" })
+            sf_icon(mut v, "icon", if on { "stop.fill" } else { "play.fill" }, 22.0, 16.0, 6u8, .Color { color: c_text() })
+        }
+        v.col("title", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.row("name", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                txt(mut v, "t", shorten(y.set_name, 24), 17.0, ui.FACE_SEMIBOLD, c_text())
+                if y.set_edited { chip(mut v, "edited", "Edited", c_warn(), c_warn().with_alpha(0.12)) }
+            }
+            let where = if s.drums.host { "Plays with the DAW" } else if s.linked { "Plays in the plugin" } else if s.drums.play { "Plays with the drums" } else { "Space plays and stops" }
+            txt(mut v, "sub", where, 12.0, ui.FACE_REGULAR, c_muted())
+        }
+        ui.kit.segments(mut v, "route", ["On its own", "Through my rig"], if sy_get(y, SY_ROUTE) > 0.5 { 1 } else { 0 }, 224.0, .Dark) { ix => Msg.SySet { field: SY_ROUTE, value: ix.to_f32() } }
+        drum_action(mut v, "fx", "Effects", "", synth_chain_used(s.chain), Msg.SyEffects)
+        v.describe_click_label("Effects: a chain of pedals and captures of the synth's own")
+        v.row("knobs", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            if !s.drums.host {
+                knob_inline(mut v, s.kedit, "tempo", "Tempo", tempo_label(s.drums.tempo), knob_pos(P_DRUM_TEMPO, s.drums.tempo), P_DRUM_TEMPO, true, c_soft(), 48.0)
+            }
+            let level = sy_get(y, SY_LEVEL)
+            knob_inline(mut v, s.kedit, "level", "Level", db_label(level), sy_pos(SY_LEVEL, level), K_SYNTH + SY_LEVEL, true, c_soft(), 48.0)
+        }
+        v.row("steps", ui.Box { w: .Hug, gap: 0.0, align: .Center }) { mut v =>
+            pd_icon(mut v, "undo", "arrow.uturn.backward", "Undo", !y.undo.is_empty(), Msg.SyUndo { forward: false })
+            pd_icon(mut v, "redo", "arrow.uturn.forward", "Redo", !y.redo.is_empty(), Msg.SyUndo { forward: true })
+            pd_icon(mut v, "close", "xmark", "Close the synth", true, Msg.SyWindow { open: false })
+        }
+    }
+}
+
+// --- The parts
+
+/// The three parts side by side: on or off, the sound and its loop, how loud and where.
+priv fn sy_strips(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let y = s.synth
+    let each = std.f32.floor((w - 2.0) / SY_PARTS.to_f32())
+    v.row("strips", ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+        for k in 0..std.num.min<u64>(y.parts.len(), SY_PARTS) {
+            if k > 0 { pd_rule(mut v, "s${k}", true) }
+            sy_strip(s, mut v, k, each, h)
+        }
+    }
+}
+
+/// The names of a part's sound and loop.
+priv fn sy_part_names(y: Synth, k: u64) -> (str, str) {
+    if k == y.part { (y.sound.clone(), y.tune.clone()) } else { (y.parts[k].sound.clone(), y.parts[k].tune.clone()) }
+}
+
+priv fn sy_part_notes(y: Synth, k: u64) -> Vec<SyNote> { if k == y.part { y.notes.clone() } else { y.parts[k].notes.clone() } }
+
+/// The part's number, lit while it is on; a click turns it on or off.
+priv fn sy_badge(y: Synth, mut v: ui.View<Msg>, k: u64) {
+    let on = sy_part_get(y, k, SY_ON) > 0.5
+    let st = v.style(ui.Style {
+        bg: .Some(if on { c_blood() } else { ui.Color.clear() })
+        hover_bg: .Some(if on { c_blood().with_alpha(0.85) } else { c_line() })
+        border_w: 1.5
+        border: .Some(if on { c_blood() } else { c_faint() })
+        corners: .Capsule
+        animate: true
+    })
+    v.row("on", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(Msg.SyPartOn { ix: k })
+        v.describe_click_label(if on { "Turn part ${k + 1} off" } else { "Turn part ${k + 1} on" })
+        txt(mut v, "n", "${k + 1}", 13.0, ui.FACE_SEMIBOLD, if on { c_text() } else { c_muted() })
+    }
+}
+
+priv fn sy_strip(s: App, mut v: ui.View<Msg>, k: u64, w: f32, h: f32) {
+    let y = s.synth
+    let shown = k == y.part && y.page != SY_SET
+    let on = sy_part_get(y, k, SY_ON) > 0.5
+    let (sound, tune) = sy_part_names(y, k)
+    let st = v.style(ui.Style {
+        bg: .Some(if shown { c_raised() } else { ui.Color.clear() })
+        hover_bg: .Some(if shown { c_raised() } else { ui.Color.from_rgb(0xffffffu32, 0.03) })
+        pad: ui.Insets.xy(14.0, 0.0)
+    })
+    v.row_ix(k, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, gap: 11.0, style: st }) { mut v =>
+        v.on_click(Msg.SyPart { ix: k })
+        v.describe_click_label("Part ${k + 1}: ${sound}, ${tune}")
+        sy_badge(y, mut v, k)
+        v.col("names", ui.Box { w: .Fixed { pt: 116.0 }, gap: 2.0 }) { mut v =>
+            txt(mut v, "t", shorten(sound, 17), 13.0, if shown { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if !on { c_muted() } else if shown { c_text() } else { c_soft() })
+            txt(mut v, "l", shorten(tune, 20), 11.0, ui.FACE_REGULAR, if on { c_muted() } else { c_faint() })
+        }
+        sy_small_loop(y, mut v, k, w - 28.0 - 28.0 - 116.0 - 2.0 * 46.0 - 4.0 * 11.0, h - 18.0)
+        sy_strip_knob(s, mut v, "vol", k, SY_VOLUME, on)
+        sy_strip_knob(s, mut v, "pan", k, SY_PAN, on)
+    }
+}
+
+/// A small knob with its value under it.
+priv fn sy_strip_knob(s: App, mut v: ui.View<Msg>, key: str, k: u64, f: u64, on: bool) {
+    let x = sy_part_get(s.synth, k, f)
+    v.col(key, ui.Box { w: .Fixed { pt: 46.0 }, gap: 1.0, align: .Center }) { mut v =>
+        knob_dial(mut v, K_SYNTH + k * SY_STRIDE + f, sy_pos(f, x), on, c_soft(), 28.0)
+        txt(mut v, "v", if f == SY_VOLUME { "${fixed1(x)} dB" } else { sy_text(f, x) }, 9.0, ui.FACE_MEDIUM, c_muted())
+    }
+}
+
+/// The part's loop, small, with where it is and how loud.
+priv fn sy_small_loop(y: Synth, mut v: ui.View<Msg>, k: u64, w: f32, h: f32) {
+    let notes = sy_part_notes(y, k)
+    let steps = std.num.max<f32>(sy_part_get(y, k, SY_BARS), 1.0) * 16.0
+    let pos = y.parts[k].pos
+    let loud = y.parts[k].loud
+    let on = sy_part_get(y, k, SY_ON) > 0.5
+    let st = v.style(ui.Style { bg: .Some(c_bg()), radius: 5.0, corners: .Rounded, clip_children: true })
+    v.stack("loop", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.canvas("p", ui.Size { w, h }) { mut g, _ =>
+            sy_paint_notes(mut g, notes, steps, w - 6.0, h, 2.0, on, pos)
+            if pos >= 0.0 { g.line(ui.canvas.Pt.new(pos / steps * (w - 6.0), 0.0), ui.canvas.Pt.new(pos / steps * (w - 6.0), h), ui.canvas.StrokeStyle { width: 1.0, ink: c_text().with_alpha(0.7) }) }
+            if loud > 0.01 { g.line(ui.canvas.Pt.new(w - 2.5, h), ui.canvas.Pt.new(w - 2.5, h * (1.0 - std.num.min<f32>(std.f32.sqrt(loud), 1.0))), ui.canvas.StrokeStyle { width: 3.0, ink: c_ok() }) }
+        }
+    }
+}
+
+/// Notes over the two octaves there are, as many as a canvas has room for.
+priv fn sy_paint_notes(mut g: ui.canvas.Ctx, notes: Vec<SyNote>, steps: f32, w: f32, h: f32, thick: f32, on: bool, pos: f32) {
+    for i in 0..std.num.min<u64>(notes.len(), 240) {
+        let n = notes[i]
+        let up = h - 4.0 - thick * 0.5 - n.pitch.to_f32() / SY_TOP.to_f32() * (h - 8.0 - thick)
+        let xa = n.start.to_f32() / steps * w + 0.5
+        let xb = std.num.max<f32>(xa + 1.0, (n.start + n.len).to_f32() / steps * w - 0.5)
+        let ink = if !on { c_faint() } else if sy_sounds(n, pos) { ui.Color.from_rgb(0xff6b7cu32, 1.0) } else { c_blood() }
+        g.line(ui.canvas.Pt.new(xa, up), ui.canvas.Pt.new(xb, up), ui.canvas.StrokeStyle { width: thick, ink })
+    }
+}
+
+/// The three pages, and under them what each can start from.
+priv fn sy_list(s: App, mut v: ui.View<Msg>) {
+    let y = s.synth
+    let list = sy_list_of(y)
+    let cur = sy_list_at(y)
+    let side = v.style(ui.Style { bg: .Some(c_side()) })
+    v.col("side", ui.Box { w: .Fixed { pt: SY_SIDE }, h: .Fill, style: side }) { mut v =>
+        v.row("tabs", ui.Box { pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 4.0 } }) { mut v =>
+            ui.kit.segments(mut v, "seg", ["Sound", "Loop", "Sets"], y.page, SY_SIDE - 24.0, .Dark) { ix => Msg.SyPage { ix } }
+        }
+        v.scroll(if y.page == SY_SOUND { "sounds" } else if y.page == SY_LOOP { "loops" } else { "sets" }, ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            let last = ""
+            for i in 0..list.len() {
+                let it = list[i].clone()
+                if it.style != last {
+                    v.row_ix(1000 + i, ui.Box { pad: ui.Insets { left: 8.0, top: if i == 0 { 2.0 } else { 12.0 }, right: 8.0, bottom: 4.0 } }) { mut v => eyebrow(mut v, "h", it.style, c_muted()) }
+                    last = it.style.clone()
+                }
+                let on = cur == i.to_i64()
+                let st = v.style(ui.Style {
+                    bg: .Some(if on { c_raised() } else { ui.Color.clear() })
+                    radius: 7.0
+                    corners: .Rounded
+                    pad: ui.Insets.xy(10.0, 7.0)
+                    hover_bg: .Some(if on { c_raised() } else { ui.Color.from_rgb(0xffffffu32, 0.04) })
+                    pressed_bg: .Some(c_line())
+                })
+                v.row_ix(i, ui.Box { gap: 8.0, align: .Center, style: st }) { mut v =>
+                    v.on_click(Msg.SyPick { ix: i })
+                    txt(mut v, "t", it.name, 13.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { c_text() } else { c_soft() })
+                    if on {
+                        v.space()
+                        let dot = v.style(ui.Style { bg: .Some(if y.pos >= 0.0 { c_blood() } else { c_muted() }), corners: .Capsule })
+                        v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The line over a page: what belongs to all of it at the left, saving at the right.
+priv fn sy_actions(s: App, mut v: ui.View<Msg>) {
+    let y = s.synth
+    v.row("acts", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        if y.page == SY_SOUND {
+            ui.kit.segments(mut v, "view", ["Main", "Wave", "Filter", "Note", "Movement", "Effects"], y.view, 486.0, .Dark) { ix => Msg.SyView { ix } }
+            v.rect("g", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 1.0 } })
+            txt(mut v, "ol", "Octave", 12.0, ui.FACE_MEDIUM, c_muted())
+            let oct = std.num.clamp<i64>(std.f32.round(sy_get(y, SY_OCTAVE)).to_i64() + 2, 0, 4).to_u64()
+            ui.kit.segments(mut v, "oct", ["−2", "−1", "0", "+1", "+2"], oct, 170.0, .Dark) { ix => Msg.SySet { field: SY_OCTAVE, value: ix.to_f32() - 2.0 } }
+        } else {
+            dropdown(s, mut v, DD_SY_KEY, 62.0)
+            dropdown(s, mut v, DD_SY_SCALE, 142.0)
+            if y.page == SY_LOOP {
+                let bars = sy_get(y, SY_BARS).to_u64()
+                txt(mut v, "bl", "Bars", 12.0, ui.FACE_MEDIUM, c_muted())
+                ui.kit.segments(mut v, "bars", ["1", "2", "4", "8"], if bars >= 8 { 3 } else if bars >= 4 { 2 } else if bars >= 2 { 1 } else { 0 }, 128.0, .Dark) { ix => Msg.SySet { field: SY_BARS, value: if ix == 0 { 1.0 } else if ix == 1 { 2.0 } else if ix == 2 { 4.0 } else { 8.0 } } }
+                ui.kit.segments(mut v, "stamp", ["Note", "Chord", "7th"], y.stamp, 158.0, .Dark) { ix => Msg.SyStamp { ix } }
+                // Naming it needs the room.
+                if !y.naming { v.row("edit", ui.Box { w: .Hug, gap: 0.0, align: .Center }) { mut v =>
+                    let some = !y.notes.is_empty()
+                    sy_tool(mut v, "early", "arrow.left", "A sixteenth earlier", some, Msg.SyEdit { what: 0 })
+                    sy_tool(mut v, "late", "arrow.right", "A sixteenth later", some, Msg.SyEdit { what: 1 })
+                    sy_tool(mut v, "up", "arrow.up", "Up a step of the scale", some, Msg.SyEdit { what: 2 })
+                    sy_tool(mut v, "down", "arrow.down", "Down a step of the scale", some, Msg.SyEdit { what: 3 })
+                    sy_tool(mut v, "twice", "plus.square.on.square", "Twice as long: the loop again after itself", some && sy_steps(y) < 128, Msg.SyEdit { what: 4 })
+                    sy_tool(mut v, "clear", "trash", "Clear the loop", some, Msg.SyClear)
+                } }
+            }
+        }
+        v.space()
+        if y.naming {
+            v.row("name", ui.Box { w: .Fixed { pt: 150.0 } }) { mut v =>
+                v.field("synth_name", if y.page == SY_SOUND { "Sound name" } else if y.page == SY_LOOP { "Loop name" } else { "Set name" }, y.name_draft, ui.FieldSpec { h: .Fixed { pt: 30.0 } }) { move text => Msg.SyNameDraft { text: move text } }
+                v.on_key(.Enter, ui.Mods {}, Msg.SySave)
+            }
+            button(mut v, "save", "Save", .Primary, Msg.SySave)
+            sy_tool(mut v, "cancel", "xmark", "Cancel", true, Msg.SyNaming { open: false })
+        } else {
+            if sy_picked(y) is .Some(it) && it.user { sy_tool(mut v, "delete", "trash", "Delete ${it.name}", true, Msg.SyDelete) }
+            if y.page == SY_SET {
+                button(mut v, "midi", "Export MIDI…", .Secondary, Msg.SyExport { kind: 0 })
+                button(mut v, "wav", "Export audio…", .Secondary, Msg.SyExport { kind: 1 })
+            } else {
+                button(mut v, "dice", "Surprise", .Secondary, Msg.SySurprise)
+            }
+            button(mut v, "saveas", "Save as…", .Secondary, Msg.SyNaming { open: true })
+        }
+    }
+}
+
+priv fn sy_tool(mut v: ui.View<Msg>, key: str, icon: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 6.0
+        corners: .Rounded
+        hover_bg: .Some(if on { c_raised() } else { ui.Color.clear() })
+        pressed_bg: .Some(if on { c_line() } else { ui.Color.clear() })
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 27.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        if on { v.on_click(move msg) } else { v.on_click(Msg.Noop) }
+        v.describe_click_label(label)
+        sf_icon(mut v, "i", icon, 16.0, 12.0, 5u8, .Color { color: if on { c_soft() } else { c_faint() } })
+    }
+}
+
+// --- The keyboard
+
+/// The lowest and the highest key there can be: C0 and C8, a piano's reach and a little more.
+pub const SY_BOTTOM: i64 = 12
+pub const SY_HIGHEST: i64 = 108
+pub const SY_FEWEST: u64 = 2
+pub const SY_MOST: u64 = 7
+
+/// Shows `octaves` octaves of keys from `low` up, as near as there are.
+pub fn sy_set_board(mut y: Synth, low: i64, octaves: u64) {
+    y.board_octaves = std.num.clamp<u64>(octaves, SY_FEWEST, SY_MOST)
+    let wide = 12 * y.board_octaves.to_i64()
+    y.board_low = std.num.clamp<i64>(low / 12 * 12, SY_BOTTOM, SY_HIGHEST - wide)
+    // The computer's keys play where it can be seen.
+    y.typed_at = std.num.clamp<i64>(y.typed_at, y.board_low, y.board_low + wide - 12)
+}
+
+/// Keeps the keys as they are for the next time.
+pub fn sy_keep_board(y: Synth) needs { Namb } {
+    Namb.set_synth_board(y.board_octaves.to_i32(), y.board_low.to_i32(), y.board_h.to_i32())
+}
+
+pub fn sy_read_board(mut s: App) needs { Namb } {
+    s.synth.board_h = std.num.clamp<f32>(Namb.synth_board(2i32).to_f32(), 0.0, 320.0)
+    sy_set_board(mut s.synth, Namb.synth_board(1i32).to_i64(), std.num.max<i32>(Namb.synth_board(0i32), 0i32).to_u64())
+}
+
+/// One octave more or less: more go below and above in turn, so the middle stays about where it is.
+pub fn sy_more_keys(y: Synth, more: bool) -> (i64, u64) {
+    let odd = y.board_octaves % 2 == 1
+    if more { (if odd { y.board_low } else { y.board_low - 12 }, y.board_octaves + 1) }
+    else { (if odd { y.board_low + 12 } else { y.board_low }, y.board_octaves - 1) }
+}
+
+/// Dragging the strip over the keys: `by` is how far up it has come, and how high the keys were is
+/// told when it begins (phase 0). Let go without a drag, it turns them tall, or back.
+pub fn sy_on_board_drag(mut s: App, phase: u64, by: f32) {
+    if phase == 0 {
+        s.synth.board_h0 = by
+        return
+    }
+    if phase == 1 {
+        if std.f32.abs(by) >= 3.0 { s.synth.board_h = std.num.clamp<f32>(s.synth.board_h0 + by, SY_BOARD_MIN, 320.0) }
+        return
+    }
+    if phase == 2 && std.f32.abs(by) < 3.0 {
+        s.synth.board_h = if s.synth.board_h0 < SY_BOARD_TALL - 20.0 { SY_BOARD_TALL } else { 0.0 }
+    }
+}
+
+/// The white keys under a key of the octave, and whether it is a black one.
+priv fn sy_white(tone: u64) -> (u64, bool) {
+    let at: Vec<u64> = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6]
+    (at[tone % 12], tone % 12 == 1 || tone % 12 == 3 || tone % 12 == 6 || tone % 12 == 8 || tone % 12 == 10)
+}
+
+/// The key at a place on the keyboard, 0..1 across and down it.
+pub fn sy_key_at(y: Synth, x: f32, down: f32) -> i64 {
+    let keys = 12 * y.board_octaves + 1
+    let across = std.num.clamp<f32>(x, 0.0, 0.9999) * sy_whites(y)
+    if down < SY_BLACK {
+        for n in 0..keys {
+            let (white, black) = sy_white(n)
+            if !black { continue }
+            let mid = (n / 12 * 7 + white + 1).to_f32()
+            if std.f32.abs(across - mid) < 0.31 { return y.board_low + n.to_i64() }
+        }
+    }
+    for n in 0..keys {
+        let (white, black) = sy_white(n)
+        if !black && n / 12 * 7 + white == across.to_u64() { return y.board_low + n.to_i64() }
+    }
+    y.board_low + keys.to_i64() - 1
+}
+
+/// How far down the black keys come.
+priv const SY_BLACK: f32 = 0.6
+
+/// How many white keys there are: the octaves', and the last C.
+priv fn sy_whites(y: Synth) -> f32 { (y.board_octaves * 7 + 1).to_f32() }
+
+/// The keys that sound: held by hand, and the loop's.
+pub fn sy_lit_keys(y: Synth) -> Vec<i64> {
+    let out = y.typed.clone()
+    if y.touch >= 0 { out.push(y.touch) }
+    if y.pos >= 0.0 && sy_get(y, SY_ON) > 0.5 && sy_get(y, SY_ARP) < 0.5 {
+        for n in y.notes { if sy_sounds(n, y.pos) { out.push(48 + sy_get(y, SY_KEY).to_i64() + n.pitch.to_i64()) } }
+    }
+    out
+}
+
+pub fn sy_keys_id() -> ui.Id { ui.key("root").child("synth").child("center").child("panel").child("keys").child("board") }
+
+/// Recording and the MIDI keyboard at the left, and keys to play on.
+priv fn sy_keyboard(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let y = s.synth
+    let bg = v.style(ui.Style { bg: .Some(c_side()), pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } })
+    v.row("keys", ui.Box { w: .Fill, h: .Fixed { pt: h }, align: .Center, gap: 12.0, style: bg }) { mut v =>
+        let rec = sy_get(y, SY_RECORD) > 0.5
+        let midi = sy_get(y, SY_KEYS) > 0.5
+        v.col("left", ui.Box { w: .Fixed { pt: SY_SIDE - 24.0 }, gap: 3.0 }) { mut v =>
+            v.row("row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                sy_pill(mut v, "rec", "Record", rec, true, if rec { "Stop recording" } else { "Record what you play into the loop" }, Msg.SyRecord)
+                sy_pill(mut v, "midi", "MIDI keys", midi, false, if midi { "Stop playing the synth from a MIDI keyboard" } else { "Play this part from a MIDI keyboard" }, Msg.SyMidi)
+            }
+            if h < 90.0 {
+                // All on one line.
+                v.row("where", ui.Box { gap: 0.0, align: .Center }) { mut v =>
+                    let end = y.board_low + 12 * y.board_octaves.to_i64()
+                    let (low1, less) = sy_more_keys(y, false)
+                    let (low2, more) = sy_more_keys(y, true)
+                    sy_tool(mut v, "down", "chevron.left", "An octave lower", y.board_low > SY_BOTTOM, Msg.SyBoard { low: y.board_low - 12, octaves: y.board_octaves })
+                    sy_mid(mut v, "C${y.board_low / 12 - 1} – C${end / 12 - 1}", 54.0)
+                    sy_tool(mut v, "up", "chevron.right", "An octave higher", end < SY_HIGHEST, Msg.SyBoard { low: y.board_low + 12, octaves: y.board_octaves })
+                    v.space()
+                    sy_tool(mut v, "less", "minus", "Fewer octaves, wider keys", y.board_octaves > SY_FEWEST, Msg.SyBoard { low: low1, octaves: less })
+                    sy_tool(mut v, "more", "plus", "More octaves", y.board_octaves < SY_MOST, Msg.SyBoard { low: low2, octaves: more })
+                }
+                return
+            }
+            // Which keys, and how many.
+            v.row("where", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+                let end = y.board_low + 12 * y.board_octaves.to_i64()
+                sy_tool(mut v, "down", "chevron.left", "An octave lower", y.board_low > SY_BOTTOM, Msg.SyBoard { low: y.board_low - 12, octaves: y.board_octaves })
+                sy_mid(mut v, "C${y.board_low / 12 - 1} – C${end / 12 - 1}", 58.0)
+                sy_tool(mut v, "up", "chevron.right", "An octave higher", end < SY_HIGHEST, Msg.SyBoard { low: y.board_low + 12, octaves: y.board_octaves })
+            }
+            v.row("many", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+                let (low1, less) = sy_more_keys(y, false)
+                let (low2, more) = sy_more_keys(y, true)
+                sy_tool(mut v, "less", "minus", "Fewer octaves, wider keys", y.board_octaves > SY_FEWEST, Msg.SyBoard { low: low1, octaves: less })
+                sy_mid(mut v, "${y.board_octaves} octaves", 58.0)
+                sy_tool(mut v, "more", "plus", "More octaves", y.board_octaves < SY_MOST, Msg.SyBoard { low: low2, octaves: more })
+            }
+            if h >= 118.0 { txt(mut v, "hint", if rec { "Recording into the loop" } else { "Click a key, then A to L play too" }, 10.0, ui.FACE_REGULAR, if rec { c_blood() } else { c_faint() }) }
+        }
+        sy_board(y, mut v, w - SY_SIDE - 12.0, h - 14.0)
+    }
+}
+
+priv fn sy_mid(mut v: ui.View<Msg>, text: str, w: f32) {
+    v.row("mid", ui.Box { w: .Fixed { pt: w }, justify: .Center }) { mut v => txt(mut v, "t", text, 11.0, ui.FACE_MEDIUM, c_soft()) }
+}
+
+/// The strip over the keys: drag it to make them higher or lower.
+priv fn sy_board_grip(mut v: ui.View<Msg>, h: f32) {
+    let st = v.style(ui.Style { bg: .Some(c_side()), hover_bg: .Some(c_raised()) })
+    v.row("grip", ui.Box { w: .Fill, h: .Fixed { pt: SY_GRIP }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_drag { ev =>
+            let by = ev.start_y - ev.y
+            match ev.kind {
+                .Start => .Some(Msg.SyBoardDrag { phase: 0, by: h })
+                .Move => .Some(Msg.SyBoardDrag { phase: 1, by })
+                .End => .Some(Msg.SyBoardDrag { phase: 2, by })
+                .Cancel => .Some(Msg.SyBoardDrag { phase: 3, by })
+            }
+        }
+        v.describe_click_label("Drag to make the keys taller, or click for tall ones")
+        let bar = v.style(ui.Style { bg: .Some(c_line_strong()), corners: .Capsule })
+        v.rect("bar", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 4.0 }, style: bar })
+    }
+}
+
+priv fn sy_pill(mut v: ui.View<Msg>, key: str, label: str, on: bool, dot: bool, says: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { c_blood_dim() } else { c_raised() })
+        hover_bg: .Some(c_line())
+        border_w: 1.0
+        border: .Some(if on { c_blood() } else { c_line_strong() })
+        corners: .Capsule
+        pad: ui.Insets.xy(10.0, 0.0)
+        animate: true
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(says)
+        if dot {
+            let d = v.style(ui.Style { bg: .Some(c_blood()), corners: .Capsule })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: d })
+        }
+        txt(mut v, "t", label, 11.0, ui.FACE_SEMIBOLD, if on { c_text() } else { c_soft() })
+    }
+}
+
+priv fn sy_board(y: Synth, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let lit = sy_lit_keys(y)
+    let root = sy_get(y, SY_KEY).to_i64()
+    let held = y.touch >= 0
+    let st = v.style(ui.Style { bg: .Some(c_bg()), radius: 5.0, corners: .Rounded, clip_children: true })
+    v.stack("board", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.canvas("p", ui.Size { w, h }) { mut g, _ =>
+            let ww = w / sy_whites(y)
+            for round in 0..2 {
+                for n in 0..12 * y.board_octaves + 1 {
+                    let (white, black) = sy_white(n)
+                    if black != (round == 1) { continue }
+                    let note = y.board_low + n.to_i64()
+                    let on = lit.contains(note)
+                    let at = (n / 12 * 7 + white).to_f32()
+                    let mid = if black { (at + 1.0) * ww } else { (at + 0.5) * ww }
+                    let wide = if black { ww * 0.6 } else { ww - 1.5 }
+                    let tall = if black { h * SY_BLACK } else { h }
+                    let ink = if on { c_blood() } else if black { ui.Color.from_rgb(0x17171cu32, 1.0) } else { ui.Color.from_rgb(0xc9c7c2u32, 1.0) }
+                    g.line(ui.canvas.Pt.new(mid, 0.0), ui.canvas.Pt.new(mid, tall), ui.canvas.StrokeStyle { width: wide, ink })
+                    // The key the loops are in; over the name, on a C.
+                    if note % 12 == root { g.arc(ui.canvas.Pt.new(mid, tall - (if n % 12 == 0 { 22.0 } else { 7.0 })), 1.5, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 3.0, ink: if on { c_text() } else { c_blood() } }) }
+                }
+            }
+        }
+        // Each C by name.
+        let ww = w / sy_whites(y)
+        v.row("names", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+            for o in 0..y.board_octaves + 1 {
+                let note = y.board_low + 12 * o.to_i64()
+                v.row_ix(o, ui.Box { w: .Fixed { pt: if o == y.board_octaves { ww } else { ww * 7.0 } } }) { mut v =>
+                    v.row("c", ui.Box { w: .Fixed { pt: ww }, justify: .Center }) { mut v =>
+                        txt(mut v, "t", "C${note / 12 - 1}", 9.0, ui.FACE_SEMIBOLD, if lit.contains(note) { c_text() } else { ui.Color.from_rgb(0x6b6964u32, 1.0) })
+                    }
+                }
+            }
+        }
+    }
+    v.on_input { move ev =>
+        let x = if ev.rect.w > 0.0 { ev.x / ev.rect.w } else { 0.0 }
+        let down = if ev.rect.h > 0.0 { std.num.clamp<f32>(ev.y / ev.rect.h, 0.0, 1.0) } else { 0.0 }
+        // Nearer the edge of the key is harder, as on a real one.
+        let vel = (56.0 + 70.0 * down).to_u64()
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.SyTouch { note: sy_key_at(y, x, down), vel })
+            .Move => if held { .Send(Msg.SyTouch { note: sy_key_at(y, x, down), vel }) } else { .Pass }
+            .Up { button } => if held { .Send(Msg.SyTouch { note: -1, vel: 0 }) } else { .Pass }
+            .Cancel => if held { .Send(Msg.SyTouch { note: -1, vel: 0 }) } else { .Pass }
+            // A letter comes as what it types, again and again while it is held.
+            .Text { text } => {
+                let ch = sy_first(text)
+                if sy_letter(ch).is_some() || ch == 122u32 || ch == 120u32 { .Send(Msg.SyLetter { ch, down: true }) } else { .Pass }
+            }
+            .KeyUp { key } => match key {
+                .Char { ch } => if sy_letter(ch).is_none() { .Pass } else { .Send(Msg.SyLetter { ch, down: false }) }
+                _ => .Pass
+            }
+            .Blur => .Send(Msg.SyLetter { ch: 0u32, down: false })
+            _ => .Pass
+        }
+    }
+}
+
+// --- The set's page: all the parts at once
+
+priv fn sy_set_page(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let y = s.synth
+    let each = std.f32.floor((h - 2.0 * 10.0) / 3.0)
+    for k in 0..std.num.min<u64>(y.parts.len(), SY_PARTS) {
+        let on = sy_part_get(y, k, SY_ON) > 0.5
+        let (sound, tune) = sy_part_names(y, k)
+        let st = v.style(ui.Style { bg: .Some(c_side()), border_w: 1.0, border: .Some(c_line()), radius: 10.0, corners: .Rounded, pad: ui.Insets.all(11.0) })
+        v.col_ix(k, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: each }, gap: 8.0, style: st }) { mut v =>
+            v.row("title", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                sy_badge(y, mut v, k)
+                txt(mut v, "t", sound, 13.0, ui.FACE_SEMIBOLD, if on { c_text() } else { c_muted() })
+                txt(mut v, "l", tune, 12.0, ui.FACE_REGULAR, c_muted())
+                v.space()
+                link(mut v, "sound", "Edit the sound", c_soft(), Msg.SyOpen { part: k, page: SY_SOUND })
+                link(mut v, "loop", "Edit the loop", c_soft(), Msg.SyOpen { part: k, page: SY_LOOP })
+            }
+            sy_overview(y, mut v, k, w - 24.0, each - 24.0 - 28.0 - 8.0)
+        }
+    }
+}
+
+/// A part's loop across the longest one's length, as often as it goes round in it.
+priv fn sy_overview(y: Synth, mut v: ui.View<Msg>, k: u64, w: f32, h: f32) {
+    let longest: f32 = 1.0
+    for p in 0..y.parts.len() { longest = std.num.max<f32>(longest, sy_part_get(y, p, SY_BARS)) }
+    let steps = longest * 16.0
+    let own = std.num.max<f32>(sy_part_get(y, k, SY_BARS), 1.0) * 16.0
+    let on = sy_part_get(y, k, SY_ON) > 0.5
+    let notes = sy_part_notes(y, k)
+    let pos = y.parts[k].pos
+    let st = v.style(sy_plot_style())
+    v.stack("roll", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.on_click(Msg.SyOpen { part: k, page: SY_LOOP })
+        v.describe_click_label("Edit part ${k + 1}'s loop")
+        v.canvas("bars", ui.Size { w, h }) { mut g, _ =>
+            for b in 1..(longest.to_u64() * 4) {
+                let x = b.to_f32() / (longest * 4.0) * w
+                g.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), ui.canvas.StrokeStyle { width: 1.0, ink: if b % 4 == 0 { c_line_strong() } else { c_line().with_alpha(0.5) } })
+            }
+        }
+        for r in 0..(steps / own).to_u64() {
+            let round: Vec<SyNote> = []
+            for n in notes {
+                let m = n
+                m.start = n.start + r * own.to_u64()
+                round.push(m)
+            }
+            v.canvas("n${r}", ui.Size { w, h }) { mut g, _ => sy_paint_notes(mut g, round, steps, w, h, std.num.clamp<f32>(h / 30.0, 2.0, 5.0), on, -1.0) }
+        }
+        if pos >= 0.0 {
+            // Each knows where it is in its own loop only.
+            v.canvas("head", ui.Size { w, h }) { mut g, _ =>
+                for r in 0..(steps / own).to_u64() {
+                    let x = (pos + r.to_f32() * own) / steps * w
+                    g.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), ui.canvas.StrokeStyle { width: if r == 0 { 2.0 } else { 1.0 }, ink: c_text().with_alpha(if r == 0 { 0.85 } else { 0.3 }) })
+                }
+            }
+        }
+    }
+}
+
+// --- The sound's page
+
+priv fn sy_card(mut v: ui.View<Msg>, key: str, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(c_side()), border_w: 1.0, border: .Some(c_line()), radius: 10.0, corners: .Rounded, pad: ui.Insets.all(11.0) })
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 9.0, style: st }) { mut v => body(mut v) }
+}
+
+/// A card's title. With `view`, a click goes to everything there is about it.
+priv fn sy_title(mut v: ui.View<Msg>, title: str, view: u64) {
+    v.row("title", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        if view == 0 { txt(mut v, "t", title, 13.0, ui.FACE_SEMIBOLD, c_text()) }
+        else { sy_more(mut v, title, view) }
+    }
+}
+
+priv fn sy_more(mut v: ui.View<Msg>, title: str, view: u64) {
+    let st = v.style(ui.Style { radius: 5.0, corners: .Rounded, hover_bg: .Some(c_raised()) })
+    v.row("more", ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, align: .Center, gap: 5.0, style: st }) { mut v =>
+        v.on_click(Msg.SyView { ix: view })
+        v.describe_click_label("All of ${title.lower()}")
+        txt(mut v, "t", title, 13.0, ui.FACE_SEMIBOLD, c_text())
+        sf_icon(mut v, "i", "chevron.right", 10.0, 9.0, 6u8, .Color { color: c_muted() })
+    }
+}
+
+/// One knob of the part that shows.
+priv fn sy_one_knob(s: App, mut v: ui.View<Msg>, f: u64, name: str, ink: ui.Color) {
+    let x = sy_get(s.synth, f)
+    knob_with(mut v, s.kedit, "k${f}", name, sy_text(f, x), sy_pos(f, x), K_SYNTH + s.synth.part * SY_STRIDE + f, true, ink, SY_KNOB)
+}
+
+/// The page's knobs, spread along the card.
+priv fn sy_knobs(s: App, mut v: ui.View<Msg>, fields: Vec<u64>, names: Vec<str>, inks: Vec<ui.Color>) {
+    // A few stand in the middle.
+    let few = fields.len() < 4
+    v.row("knobs", ui.Box { w: .Fill, align: .Start }) { mut v =>
+        for i in 0..fields.len() {
+            if i > 0 || few { v.space() }
+            sy_one_knob(s, mut v, fields[i], names[i], if i < inks.len() { inks[i] } else { c_blood() })
+        }
+        if few { v.space() }
+    }
+}
+
+/// A card with a title, a choice beside it when there are `labels`, and knobs. The choice sets
+/// `field` to `from` + `by` for each step.
+@derive(Copy)
+priv struct SyChoice {
+    field: u64 = 0
+    from: f32 = 0.0
+    by: f32 = 1.0
+    w: f32 = 0.0
+}
+
+priv fn sy_choose(s: App, mut v: ui.View<Msg>, c: SyChoice, labels: Vec<str>) {
+    let at = std.f32.round((sy_get(s.synth, c.field) - c.from) / c.by)
+    let ix = std.num.clamp<f32>(at, 0.0, (labels.len() - 1).to_f32()).to_u64()
+    ui.kit.segments(mut v, "c${c.field}", labels, ix, c.w, .Dark) { i => Msg.SySet { field: c.field, value: c.from + c.by * i.to_f32() } }
+}
+
+priv fn sy_group(s: App, mut v: ui.View<Msg>, key: str, title: str, w: f32, h: f32, c: SyChoice, labels: Vec<str>, fields: Vec<u64>, names: Vec<str>, ink: ui.Color) {
+    sy_card(mut v, key, w, h) { mut v =>
+        v.row("title", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            if !title.is_empty() {
+                txt(mut v, "t", title, 13.0, ui.FACE_SEMIBOLD, c_text())
+                v.space()
+            }
+            if !labels.is_empty() { sy_choose(s, mut v, c, labels) }
+        }
+        let inks: Vec<ui.Color> = []
+        for f in fields { inks.push(ink) }
+        sy_knobs(s, mut v, fields, names, inks)
+    }
+}
+
+priv fn sy_plot_style() -> ui.Style { ui.Style { bg: .Some(c_bg()), radius: 7.0, corners: .Rounded, clip_children: true } }
+
+priv fn sy_kind_names() -> Vec<str> { ["Low", "Middle", "High", "Gentle", "Notch"] }
+priv fn sy_wave_names() -> Vec<str> { ["Sine", "Triangle", "Saw", "Square", "Random"] }
+
+/// How high a card with one row of knobs is.
+priv const SY_GROUP: f32 = 24.0 + 22.0 + 9.0 + SY_KNOB_H
+
+priv fn sy_sound_page(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let view = s.synth.view
+    if view == 0 {
+        sy_main_view(s, mut v, w, h)
+        return
+    }
+    let gh = h - 10.0 - SY_GROUP
+    let two = std.f32.floor((w - 12.0) * 0.5)
+    let none = SyChoice {}
+    if view == 1 {
+        sy_wave_plot(s.synth, mut v, w, gh)
+        let a = std.f32.floor((w - 24.0) * 0.41)
+        let b = std.f32.floor((w - 24.0) * 0.32)
+        v.row("cards", ui.Box { gap: 12.0 }) { mut v =>
+            sy_group(s, mut v, "one", "First wave", a, SY_GROUP, SyChoice { field: SY_VOICES, from: 3.0, by: 2.0, w: 228.0 }, ["3 voices", "5", "7"], [SY_SHAPE, SY_WIDTH, SY_SPREAD, SY_FM, SY_RING], ["Shape", "Pulse", "Wide", "FM", "Ring"], c_blood())
+            sy_group(s, mut v, "two", "Second wave", b, SY_GROUP, none, [], [SY_SHAPE2, SY_MIX2, SY_TUNE2, SY_FINE2], ["Shape", "Blend", "Tune", "Fine"], c_blood())
+            sy_group(s, mut v, "sub", "Underneath", w - 24.0 - a - b, SY_GROUP, SyChoice { field: SY_SUB_OCT, from: 1.0, by: 1.0, w: 130.0 }, ["−1 oct", "−2"], [SY_SUB, SY_NOISE], ["Sub", "Noise"], c_soft())
+        }
+    } else if view == 2 {
+        sy_filter_plot(s.synth, mut v, w, gh)
+        let a = std.f32.floor((w - 24.0) * 0.42)
+        let b = std.f32.floor((w - 24.0) * 0.3)
+        v.row("cards", ui.Box { gap: 12.0 }) { mut v =>
+            sy_group(s, mut v, "filter", "Filter", a, SY_GROUP, SyChoice { field: SY_FILTER, w: a - 24.0 - 52.0 }, sy_kind_names(), [SY_CUTOFF, SY_RESO, SY_TRACK, SY_VEL_FILTER], ["Cutoff", "Peak", "Follow", "Touch"], c_blood())
+            sy_group(s, mut v, "sweep", "Sweep on each note", b, SY_GROUP, none, [], [SY_SWEEP, SY_SWEEP_ATTACK, SY_SWEEP_TIME, SY_SWEEP_SUSTAIN], ["Amount", "Attack", "Time", "Hold"], c_blood())
+            sy_group(s, mut v, "drive", "", w - 24.0 - a - b, SY_GROUP, SyChoice { field: SY_DRIVE_TYPE, w: w - 24.0 - a - b - 24.0 }, ["Warm", "Hard", "Fold", "Crush"], [SY_DRIVE], ["Drive"], c_warn())
+        }
+    } else if view == 3 {
+        sy_env_plot(s.synth, mut v, w, gh)
+        v.row("cards", ui.Box { gap: 12.0 }) { mut v =>
+            sy_group(s, mut v, "env", "Volume of each note", two, SY_GROUP, none, [], [SY_ATTACK, SY_DECAY, SY_SUSTAIN, SY_RELEASE], ["Attack", "Decay", "Hold", "Release"], c_blood())
+            sy_group(s, mut v, "play", "Playing", w - 12.0 - two, SY_GROUP, SyChoice { field: SY_MONO, w: 180.0 }, ["Chords", "One note"], [SY_GLIDE, SY_VEL_VOLUME, SY_TRIM], ["Glide", "Touch", "Level"], c_soft())
+        }
+    } else if view == 4 {
+        let ph = h - 24.0 - 22.0 - 9.0 - 9.0 - SY_KNOB_H
+        v.row("cards", ui.Box { gap: 12.0 }) { mut v =>
+            sy_card(mut v, "one", two, h) { mut v =>
+                v.row("title", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                    txt(mut v, "t", "Slow wave", 13.0, ui.FACE_SEMIBOLD, c_text())
+                    v.space()
+                    sy_choose(s, mut v, SyChoice { field: SY_MOVE_SHAPE, w: 330.0 }, sy_wave_names())
+                }
+                sy_move_plot(s.synth, mut v, two - 24.0, ph)
+                sy_knobs(s, mut v, [SY_MOVE_RATE, SY_MOVE_FILTER, SY_MOVE_PITCH, SY_MOVE_VOLUME, SY_MOVE_PAN, SY_MOVE_WIDTH, SY_MOVE_FADE], ["Every", "Filter", "Pitch", "Volume", "Pan", "Pulse", "Fade in"], [c_soft(), c_blood(), sy_ink_pitch(), c_warn(), sy_ink_pan(), sy_ink_width(), c_soft()])
+            }
+            sy_card(mut v, "two", w - 12.0 - two, h) { mut v =>
+                v.row("title", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                    txt(mut v, "t", "Another", 13.0, ui.FACE_SEMIBOLD, c_text())
+                    v.space()
+                    sy_choose(s, mut v, SyChoice { field: SY_MOVE2_SHAPE, w: 330.0 }, sy_wave_names())
+                }
+                sy_move2_plot(s.synth, mut v, w - 12.0 - two - 24.0, ph)
+                v.row("knobs", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+                    sy_one_knob(s, mut v, SY_MOVE2_RATE, "Every", c_soft())
+                    sy_one_knob(s, mut v, SY_MOVE2_AMOUNT, "Amount", c_blood())
+                    v.col("to", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        txt(mut v, "t", "Moves", 11.0, ui.FACE_MEDIUM, c_muted())
+                        sy_choose(s, mut v, SyChoice { field: SY_MOVE2_TO, w: w - 12.0 - two - 24.0 - 136.0 }, ["Filter", "Pitch", "Vol", "Pan", "Pulse", "Blend", "FM"])
+                    }
+                }
+            }
+        }
+    } else {
+        sy_space_plot(s.synth, mut v, w, h - 2.0 * (10.0 + SY_GROUP))
+        let unit = (w - 24.0) / 12.0
+        v.row("cards", ui.Box { gap: 12.0 }) { mut v =>
+            let a = std.f32.floor(unit * 5.4)
+            let b = std.f32.floor(unit * 3.3)
+            sy_group(s, mut v, "echo", "Echo", a, SY_GROUP, none, [], [SY_DELAY, SY_DELAY_TIME, SY_FEEDBACK, SY_DELAY_TONE, SY_DELAY_WIDTH], ["Amount", "Every", "Repeats", "Tone", "Width"], c_blood())
+            sy_group(s, mut v, "reverb", "Reverb", b, SY_GROUP, none, [], [SY_REVERB, SY_REVERB_SIZE, SY_REVERB_TONE], ["Amount", "Size", "Tone"], sy_ink_pitch())
+            sy_group(s, mut v, "chorus", "Chorus", w - 24.0 - a - b, SY_GROUP, none, [], [SY_CHORUS, SY_CHORUS_RATE, SY_CHORUS_DEPTH], ["Amount", "Speed", "Depth"], c_warn())
+        }
+        v.row("cards2", ui.Box { gap: 12.0 }) { mut v =>
+            sy_group(s, mut v, "eq", "Tone", two, SY_GROUP, none, [], [SY_LOW_CUT, SY_BASS, SY_TREBLE, SY_STEREO], ["Low cut", "Bass", "Treble", "Width"], c_soft())
+            sy_group(s, mut v, "phaser", "Phaser", w - 12.0 - two, SY_GROUP, none, [], [SY_PHASER, SY_PHASER_RATE], ["Amount", "Speed"], sy_ink_width())
+        }
+    }
+}
+
+/// The knobs one turns the most, of everything.
+priv fn sy_main_view(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let ch = std.f32.floor((h - 10.0) * 0.5)
+    // What is left for the picture: the card less its edges, its title and its knobs.
+    let gh = ch - 24.0 - 22.0 - 9.0 - 9.0 - SY_KNOB_H
+    let w1 = std.f32.floor((w - 12.0) * 0.49)
+    let w2 = w - 12.0 - w1
+    let w3 = std.f32.floor((w - 24.0) * 0.37)
+    let w4 = std.f32.floor((w - 24.0 - w3) * 0.5)
+    v.row("one", ui.Box { gap: 12.0 }) { mut v =>
+        sy_card(mut v, "wave", w1, ch) { mut v =>
+            sy_title(mut v, "Wave", 1)
+            sy_wave_plot(s.synth, mut v, w1 - 24.0, gh)
+            sy_knobs(s, mut v, [SY_SHAPE, SY_SHAPE2, SY_MIX2, SY_TUNE2, SY_SPREAD, SY_SUB, SY_NOISE], ["Shape", "Shape 2", "Blend", "Tune 2", "Wide", "Sub", "Noise"], [])
+        }
+        sy_card(mut v, "filter", w2, ch) { mut v =>
+            v.row("title", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                sy_more(mut v, "Filter", 2)
+                v.space()
+                sy_choose(s, mut v, SyChoice { field: SY_FILTER, w: 300.0 }, sy_kind_names())
+            }
+            sy_filter_plot(s.synth, mut v, w2 - 24.0, gh)
+            sy_knobs(s, mut v, [SY_CUTOFF, SY_RESO, SY_SWEEP, SY_SWEEP_TIME, SY_DRIVE], ["Cutoff", "Peak", "Sweep", "Time", "Drive"], [])
+        }
+    }
+    v.row("two", ui.Box { gap: 12.0 }) { mut v =>
+        sy_card(mut v, "env", w3, ch) { mut v =>
+            v.row("title", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                sy_more(mut v, "Each note", 3)
+                v.space()
+                sy_choose(s, mut v, SyChoice { field: SY_MONO, w: 160.0 }, ["Chords", "One note"])
+            }
+            sy_env_plot(s.synth, mut v, w3 - 24.0, gh)
+            sy_knobs(s, mut v, [SY_ATTACK, SY_DECAY, SY_SUSTAIN, SY_RELEASE, SY_GLIDE], ["Attack", "Decay", "Hold", "Release", "Glide"], [])
+        }
+        sy_card(mut v, "move", w4, ch) { mut v =>
+            sy_title(mut v, "Movement", 4)
+            sy_move_plot(s.synth, mut v, w4 - 24.0, gh)
+            sy_knobs(s, mut v, [SY_MOVE_RATE, SY_MOVE_FILTER, SY_MOVE_PITCH, SY_MOVE_VOLUME], ["Every", "Filter", "Pitch", "Volume"], [c_soft(), c_blood(), sy_ink_pitch(), c_warn()])
+        }
+        sy_card(mut v, "space", w - 24.0 - w3 - w4, ch) { mut v =>
+            sy_title(mut v, "Effects", 5)
+            sy_space_plot(s.synth, mut v, w - 24.0 - w3 - w4 - 24.0, gh)
+            sy_knobs(s, mut v, [SY_CHORUS, SY_DELAY, SY_DELAY_TIME, SY_REVERB], ["Chorus", "Echo", "Every", "Reverb"], [c_warn(), c_blood(), c_soft(), sy_ink_pitch()])
+        }
+    }
+}
+
+/// A line through heights 0 (bottom) .. 1 (top), with a shade under it down to `floor`.
+priv fn sy_paint(mut g: ui.canvas.Ctx, ys: Vec<f32>, floor: f32, ink: ui.Color, width: f32, shade: f32) {
+    let n = ys.len()
+    if n < 2 { return }
+    let w = g.bounds.w
+    let h = g.bounds.h - 8.0
+    let to = (n - 1).to_f32()
+    let base = 4.0 + (1.0 - floor) * h
+    if shade > 0.0 {
+        let cols = std.num.min<u64>(60, n - 1)
+        let fill = ink.with_alpha(shade)
+        for c in 0..cols {
+            let i = c * (n - 1) / cols
+            let j = (c + 1) * (n - 1) / cols
+            let xa = i.to_f32() / to * w
+            let xb = j.to_f32() / to * w
+            let ya = 4.0 + (1.0 - ys[i]) * h
+            let yb = 4.0 + (1.0 - ys[j]) * h
+            g.tri_solid(ui.canvas.Pt.new(xa, base), ui.canvas.Pt.new(xa, ya), ui.canvas.Pt.new(xb, yb), fill, 0u32)
+            g.tri_solid(ui.canvas.Pt.new(xa, base), ui.canvas.Pt.new(xb, yb), ui.canvas.Pt.new(xb, base), fill, 0u32)
+        }
+    }
+    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    for i in 0..(n - 1) {
+        g.line(ui.canvas.Pt.new(i.to_f32() / to * w, 4.0 + (1.0 - ys[i]) * h), ui.canvas.Pt.new((i + 1).to_f32() / to * w, 4.0 + (1.0 - ys[i + 1]) * h), st)
+    }
+}
+
+priv fn sy_dot(mut g: ui.canvas.Ctx, x: f32, up: f32, r: f32, ink: ui.Color, edge: ui.Color) {
+    // Whole at the edges too.
+    let c = ui.canvas.Pt.new(std.num.clamp<f32>(x * g.bounds.w, r + 1.0, g.bounds.w - r - 1.0), std.num.clamp<f32>(4.0 + (1.0 - up) * (g.bounds.h - 8.0), r + 1.0, g.bounds.h - r - 1.0))
+    g.arc(c, r * 0.5, 0.0, 6.2832, ui.canvas.StrokeStyle { width: r, ink })
+    g.arc(c, r, 0.0, 6.2832, ui.canvas.StrokeStyle { width: 1.5, ink: edge })
+}
+
+/// One shape at a place in its cycle, as the engine's: 0 sine, 1 triangle, 2 saw, 3 square, or
+/// between. A square is up for `width` of the time.
+pub fn sy_wave(shape: f32, turns: f32, width: f32) -> f32 {
+    let p = turns - std.f32.floor(turns)
+    let a = std.num.min<u64>(shape.to_u64(), 3)
+    let f = shape - a.to_f32()
+    let x = sy_plain(a, p, width)
+    if a == 3 || f < 0.001 { x } else { x + f * (sy_plain(a + 1, p, width) - x) }
+}
+
+priv fn sy_plain(kind: u64, p: f32, width: f32) -> f32 {
+    if kind == 0 { return std.f32.sin(6.2831853 * p) }
+    if kind == 1 { return if p < 0.25 { 4.0 * p } else if p < 0.75 { 2.0 - 4.0 * p } else { 4.0 * p - 4.0 } }
+    if kind == 2 { return 0.62 * (2.0 * p - 1.0) }
+    (if p < width { 1.0 - width } else { 0.0 - width })
+}
+
+/// Two turns of the wave, all of it added up, 0..1.
+pub fn sy_wave_points(y: Synth) -> Vec<f32> {
+    let n: u64 = 180
+    let mix = sy_get(y, SY_MIX2)
+    let sub = sy_get(y, SY_SUB)
+    let wide = std.num.min<f32>(sy_get(y, SY_SPREAD) * 3.0, 1.0) * 0.75
+    let noise = sy_get(y, SY_NOISE)
+    let ratio = std.f32.exp(sy_get(y, SY_TUNE2) / 12.0 * 0.6931472)
+    let shape = sy_get(y, SY_SHAPE)
+    let shape2 = sy_get(y, SY_SHAPE2)
+    let width = sy_get(y, SY_WIDTH)
+    let fm = sy_get(y, SY_FM)
+    let bent = 0.9 * fm * fm + 0.25 * fm
+    let ring = sy_get(y, SY_RING)
+    let low: f32 = if sy_get(y, SY_SUB_OCT) > 1.5 { 0.25 } else { 0.5 }
+    let raw: Vec<f32> = []
+    let top: f32 = 0.001
+    for i in 0..n {
+        let t = i.to_f32() / (n - 1).to_f32() * 2.0
+        // The copies drift against the first while it sounds, as they do in the engine.
+        let two = sy_wave(shape2, t * ratio + y.turn * 0.5, width)
+        // The second one bends the first, or multiplies it.
+        let q = t + bent * two
+        let x = sy_wave(shape, q, width) + 0.85 * wide * (sy_wave(shape, q + 0.07 + y.turn, width) + sy_wave(shape, q - 0.07 - y.turn, width))
+        x = x * (1.0 - ring + ring * 1.5 * two) + mix * two + sub * std.f32.sin(6.2831853 * t * low)
+        // A fixed scatter stands for the noise.
+        let r = std.f32.sin(i.to_f32() * 127.1 + 3.0) * 43758.5
+        x = x + noise * ((r - std.f32.floor(r)) * 2.0 - 1.0)
+        top = std.num.max<f32>(top, std.f32.abs(x))
+        raw.push(x)
+    }
+    let out: Vec<f32> = []
+    for x in raw { out.push(0.5 + 0.46 * x / top) }
+    out
+}
+
+priv fn sy_wave_plot(y: Synth, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let st = v.style(sy_plot_style())
+    let pts = sy_wave_points(y)
+    let live = y.env > 0.004
+    v.stack("plot", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.canvas("p", ui.Size { w, h }) { mut g, _ =>
+            g.line(ui.canvas.Pt.new(0.0, g.bounds.h * 0.5), ui.canvas.Pt.new(g.bounds.w, g.bounds.h * 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: c_line() })
+            sy_paint(mut g, pts, 0.5, if live { c_blood() } else { c_soft() }, 2.0, 0.12)
+        }
+    }
+}
+
+/// Lets the pointer drag a graph: anywhere on it, not only on its points.
+priv fn sy_grip(mut v: ui.View<Msg>, which: u64, held: bool) {
+    v.on_input { move ev =>
+        let x = if ev.rect.w > 0.0 { ev.x / ev.rect.w } else { 0.0 }
+        let up = if ev.rect.h > 8.0 { 1.0 - (ev.y - 4.0) / (ev.rect.h - 8.0) } else { 0.0 }
+        match ev.kind {
+            .Down { button, clicks } => match button {
+                .Left => .Send(Msg.SyDrag { which, phase: 0, x, up })
+                _ => .Pass
+            }
+            .Move => if held { .Send(Msg.SyDrag { which, phase: 1, x, up }) } else { .Pass }
+            .Up { button } => if held { .Send(Msg.SyDrag { which, phase: 2, x, up }) } else { .Pass }
+            .Cancel => if held { .Send(Msg.SyDrag { which, phase: 3, x, up }) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+priv fn sy_filter_plot(y: Synth, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let st = v.style(sy_plot_style())
+    let cut = sy_get(y, SY_CUTOFF)
+    let still: Vec<f32> = []
+    let live: Vec<f32> = []
+    let moves = y.cut > 1.0 && y.env > 0.004
+    for i in 0..120 {
+        let hz = sy_x_hz(i.to_f32() / 119.0)
+        still.push(sy_db_up(sy_filter_db(y, cut, hz)))
+        if moves { live.push(sy_db_up(sy_filter_db(y, y.cut, hz))) }
+    }
+    let up = sy_db_up(sy_filter_db(y, cut, cut))
+    let held = y.grip == SY_ON_FILTER
+    v.stack("plot", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.canvas("p", ui.Size { w, h }) { mut g, _ =>
+            let thin = ui.canvas.StrokeStyle { width: 1.0, ink: c_line().with_alpha(0.7) }
+            for hz in [100.0f32, 1000.0f32, 10000.0f32] {
+                let x = std.f32.round(sy_hz_x(hz) * g.bounds.w) + 0.5
+                g.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, g.bounds.h), thin)
+            }
+            sy_paint(mut g, still, 0.0, if moves { c_muted() } else { c_soft() }, 2.0, if moves { 0.05 } else { 0.1 })
+        }
+        // Where the newest note's filter is right now.
+        if moves { v.canvas("live", ui.Size { w, h }) { mut g, _ => sy_paint(mut g, live, 0.0, c_blood(), 2.0, 0.14) } }
+        v.canvas("dot", ui.Size { w, h }) { mut g, _ => sy_dot(mut g, sy_hz_x(cut), up, if held { 7.0 } else { 5.5 }, c_blood(), c_text()) }
+    }
+    sy_grip(mut v, SY_ON_FILTER, held)
+}
+
+priv fn sy_env_plot(y: Synth, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let st = v.style(sy_plot_style())
+    let pts: Vec<f32> = []
+    for i in 0..140 { pts.push(sy_env_at(y, i.to_f32() / 139.0)) }
+    let (a, d, hold, r) = sy_env_marks(y)
+    let s = sy_get(y, SY_SUSTAIN)
+    let grip = y.grip
+    let spot = sy_env_spot(y)
+    let env = y.env
+    v.stack("plot", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.canvas("p", ui.Size { w, h }) { mut g, _ =>
+            sy_paint(mut g, pts, 0.0, c_soft(), 2.0, 0.1)
+            sy_dot(mut g, a, 1.0, if grip == SY_ON_ATTACK { 7.0 } else { 5.0 }, c_blood(), c_text())
+            sy_dot(mut g, d, s, if grip == SY_ON_DECAY { 7.0 } else { 5.0 }, c_blood(), c_text())
+            sy_dot(mut g, r, 0.0, if grip == SY_ON_RELEASE { 7.0 } else { 5.0 }, c_blood(), c_text())
+            if spot is .Some(x) { sy_dot(mut g, x, env, 3.5, c_text(), c_text()) }
+        }
+    }
+    sy_grip(mut v, SY_ON_ATTACK, grip >= SY_ON_ATTACK)
+}
+
+/// A slow wave, -1..1, a number of turns in: sine, triangle, saw, square, or a new level each turn.
+pub fn sy_slow(shape: u64, turns: f32) -> f32 {
+    let p = turns - std.f32.floor(turns)
+    if shape == 0 { return std.f32.sin(6.2831853 * p) }
+    if shape == 1 { return sy_plain(1, p, 0.5) }
+    if shape == 2 { return 1.0 - 2.0 * p }
+    if shape == 3 { return if p < 0.5 { 1.0 } else { -1.0 } }
+    let r = std.f32.sin(std.f32.floor(turns) * 91.7 + 1.3) * 4375.85
+    (r - std.f32.floor(r)) * 2.0 - 1.0
+}
+
+/// The slow wave over a bar (or over itself, when it is longer), one line for each thing it moves,
+/// and where it is now.
+priv fn sy_move_plot(y: Synth, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let depth: Vec<f32> = [sy_get(y, SY_MOVE_FILTER), sy_get(y, SY_MOVE_PITCH), sy_get(y, SY_MOVE_VOLUME), sy_get(y, SY_MOVE_PAN), sy_get(y, SY_MOVE_WIDTH)]
+    sy_slow_plot(y, mut v, w, h, SY_MOVE_RATE, SY_MOVE_SHAPE, depth, [c_blood(), sy_ink_pitch(), c_warn(), sy_ink_pan(), sy_ink_width()])
+}
+
+priv fn sy_move2_plot(y: Synth, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let to = std.num.min<u64>(std.f32.round(sy_get(y, SY_MOVE2_TO)).to_u64(), 6)
+    let inks: Vec<ui.Color> = [c_blood(), sy_ink_pitch(), c_warn(), sy_ink_pan(), sy_ink_width(), c_soft(), c_ok()]
+    sy_slow_plot(y, mut v, w, h, SY_MOVE2_RATE, SY_MOVE2_SHAPE, [sy_get(y, SY_MOVE2_AMOUNT)], [inks[to]])
+}
+
+priv fn sy_slow_plot(y: Synth, mut v: ui.View<Msg>, w: f32, h: f32, rate: u64, kind: u64, depth: Vec<f32>, inks: Vec<ui.Color>) {
+    let st = v.style(sy_plot_style())
+    let beats = sy_rate_beats(std.f32.round(sy_get(y, rate)).to_u64())
+    let shape = std.num.min<u64>(std.f32.round(sy_get(y, kind)).to_u64(), 4)
+    let long = std.num.max<f32>(4.0, beats)
+    // The loop says where the wave is only when it holds whole ones.
+    let whole = y.pos >= 0.0 && beats <= sy_steps(y).to_f32() / 4.0
+    let now = (y.pos / 4.0) % long
+    v.stack("plot", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        for k in 0..depth.len() {
+            let pts: Vec<f32> = []
+            for i in 0..161 { pts.push(0.5 + 0.46 * depth[k] * sy_slow(shape, i.to_f32() / 160.0 * long / beats)) }
+            let ink = inks[k]
+            let some = std.f32.abs(depth[k]) > 0.004
+            let x = now / long
+            let up = 0.5 + 0.46 * depth[k] * sy_slow(shape, now / beats)
+            v.canvas("m${k}", ui.Size { w, h }) { mut g, _ =>
+                if k == 0 { g.line(ui.canvas.Pt.new(0.0, g.bounds.h * 0.5), ui.canvas.Pt.new(g.bounds.w, g.bounds.h * 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: c_line() }) }
+                if some {
+                    sy_paint(mut g, pts, 0.5, ink, 2.0, 0.0)
+                    if whole { sy_dot(mut g, x, up, 3.5, c_text(), c_text()) }
+                }
+            }
+        }
+    }
+}
+
+/// A note, its echoes and the room after it, over two beats.
+priv fn sy_space_plot(y: Synth, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let st = v.style(sy_plot_style())
+    let echo = sy_get(y, SY_DELAY)
+    let room = sy_get(y, SY_REVERB)
+    let chorus = sy_get(y, SY_CHORUS)
+    let every = sy_delay_beats(std.f32.round(sy_get(y, SY_DELAY_TIME)).to_u64())
+    let size = sy_get(y, SY_REVERB_SIZE)
+    let again = sy_get(y, SY_FEEDBACK)
+    let tail: Vec<f32> = []
+    for i in 0..60 {
+        let t = i.to_f32() / 59.0
+        tail.push(if t < 0.05 { 0.0 } else { room * 0.75 * std.f32.exp(0.0 - (t - 0.05) * (6.4 - 3.0 * room - 4.4 * size + (if size > 0.5 { 0.0 } else { (0.5 - size) * 6.0 }))) })
+    }
+    v.stack("plot", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.canvas("p", ui.Size { w, h }) { mut g, _ =>
+            if room > 0.004 { sy_paint(mut g, tail, 0.0, sy_ink_pitch(), 1.5, 0.12) }
+            let base = g.bounds.h - 4.0
+            let span = g.bounds.w * 0.93
+            let x0 = g.bounds.w * 0.05
+            let tall = g.bounds.h - 12.0
+            // The chorus doubles the note.
+            if chorus > 0.004 {
+                let by = 3.0 + 6.0 * chorus
+                let st = ui.canvas.StrokeStyle { width: 3.0, ink: c_warn().with_alpha(0.25 + 0.6 * chorus), caps: ui.CAP_ROUND }
+                g.line(ui.canvas.Pt.new(x0 - by, base), ui.canvas.Pt.new(x0 - by, base - tall * 0.8), st)
+                g.line(ui.canvas.Pt.new(x0 + by, base), ui.canvas.Pt.new(x0 + by, base - tall * 0.8), st)
+            }
+            g.line(ui.canvas.Pt.new(x0, base), ui.canvas.Pt.new(x0, base - tall), ui.canvas.StrokeStyle { width: 4.0, ink: c_text(), caps: ui.CAP_ROUND })
+            if echo > 0.004 {
+                let level = echo
+                for k in 1..14 {
+                    let x = x0 + span * k.to_f32() * every / 4.0
+                    if x > g.bounds.w - 4.0 || level < 0.03 { break }
+                    g.line(ui.canvas.Pt.new(x, base), ui.canvas.Pt.new(x, base - tall * level), ui.canvas.StrokeStyle { width: 4.0, ink: c_blood().with_alpha(0.35 + 0.65 * level), caps: ui.CAP_ROUND })
+                    level = level * again
+                }
+            }
+        }
+    }
+}
+
+// --- The loop's page
+
+priv const SY_NAMES: f32 = 46.0
+priv const SY_RULER: f32 = 16.0
+
+priv fn sy_loop_page(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let y = s.synth
+    let steps = sy_steps(y)
+    let rows = sy_rows(y)
+    let gw = w - SY_NAMES
+    let lane = std.num.clamp<f32>(h * 0.1, 30.0, 52.0)
+    // The rest holds the beats above, the bars and a line of settings below.
+    let gh = h - SY_RULER - 8.0 - lane - 10.0 - 30.0
+    let rh = gh / rows.len().to_f32()
+    let cw = gw / steps.to_f32()
+    v.col("grid", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: SY_RULER + gh + 8.0 + lane } }) { mut v =>
+        v.stack("beats", ui.Box { w: .Fill, h: .Fixed { pt: SY_RULER } }) { mut v =>
+            for b in 0..(steps / 4) {
+                let bar = b % 4 == 0
+                if bar || steps <= 32 {
+                    v.row_ix(b, ui.Box { w: .Hug, pad: ui.Insets { left: SY_NAMES + b.to_f32() * 4.0 * cw + 3.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        txt(mut v, "t", if bar { "${b / 4 + 1}" } else { "${b / 4 + 1}.${b % 4 + 1}" }, 10.0, if bar { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if bar { c_soft() } else { c_faint() })
+                    }
+                }
+            }
+        }
+        v.row("area", ui.Box { w: .Fill, h: .Fixed { pt: gh } }) { mut v =>
+            sy_row_names(y, mut v, rows.clone(), rh)
+            sy_grid(y, mut v, rows, gw, gh, cw, rh)
+        }
+        v.rect("gap", ui.Box { w: .Fill, h: .Fixed { pt: 8.0 } })
+        sy_lane(y, mut v, gw, lane, cw)
+    }
+    let wide = w > 980.0
+    v.row("foot", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        txt(mut v, "al", "Arpeggio", 12.0, ui.FACE_MEDIUM, c_muted())
+        ui.kit.segments(mut v, "arp", ["Off", "Up", "Down", "Both", if wide { "Random" } else { "Rand." }, "Chord"], sy_get(y, SY_ARP).to_u64(), if wide { 396.0 } else { 336.0 }, .Dark) { ix => Msg.SySet { field: SY_ARP, value: ix.to_f32() } }
+        if sy_get(y, SY_ARP) > 0.5 {
+            ui.kit.segments(mut v, "rate", ["1/4", "1/8", "1/8T", "1/16"], sy_get(y, SY_ARP_RATE).to_u64(), 174.0, .Dark) { ix => Msg.SySet { field: SY_ARP_RATE, value: ix.to_f32() } }
+        }
+        v.space()
+        if sy_get(y, SY_ARP) > 0.5 {
+            if sy_get(y, SY_ARP) < 4.5 { sy_foot_value(s, mut v, "octs", "Octaves", SY_ARP_OCT) }
+            sy_foot_value(s, mut v, "gate", "Length", SY_GATE)
+        }
+        sy_foot_value(s, mut v, "swing", "Swing", SY_SWING)
+        sy_foot_value(s, mut v, "human", "Loose", SY_HUMAN)
+    }
+}
+
+/// A small knob with its name and value beside it.
+priv fn sy_foot_value(s: App, mut v: ui.View<Msg>, key: str, name: str, f: u64) {
+    let x = sy_get(s.synth, f)
+    v.row(key, ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+        knob_dial(mut v, K_SYNTH + s.synth.part * SY_STRIDE + f, sy_pos(f, x), true, c_soft(), 26.0)
+        v.col("t", ui.Box { w: .Fixed { pt: 42.0 }, gap: 0.0 }) { mut v =>
+            txt(mut v, "v", sy_text(f, x), 11.0, ui.FACE_MEDIUM, c_text())
+            txt(mut v, "n", name, 10.0, ui.FACE_REGULAR, c_muted())
+        }
+    }
+}
+
+/// A bar for each note, under it: how hard it is played, or how often. Drawn over, they change.
+priv fn sy_lane(y: Synth, mut v: ui.View<Msg>, w: f32, h: f32, cw: f32) {
+    v.row("lane", ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+        let hit = v.style(ui.Style { radius: 4.0, corners: .Rounded, hover_bg: .Some(c_raised()), pad: ui.Insets { left: 6.0, top: 0.0, right: 2.0, bottom: 0.0 } })
+        v.col("which", ui.Box { w: .Fixed { pt: SY_NAMES - 4.0 }, h: .Fill, justify: .Center, style: hit }) { mut v =>
+            v.on_click(Msg.SyLaneKind { ix: 1 - y.lane })
+            v.describe_click_label(if y.lane == 0 { "Show how often each note plays" } else { "Show how hard each note is played" })
+            txt(mut v, "t", if y.lane == 0 { "Hard" } else { "Often" }, 10.0, ui.FACE_SEMIBOLD, c_soft())
+            sf_icon(mut v, "i", "chevron.up.chevron.down", 10.0, 8.0, 5u8, .Color { color: c_muted() })
+        }
+        v.rect("g", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 1.0 } })
+        let st = v.style(ui.Style { bg: .Some(c_bg()), radius: 5.0, corners: .Rounded, clip_children: true })
+        let notes = y.notes.clone()
+        let lane = y.lane
+        let pos = y.pos
+        let held = y.lane_on
+        v.stack("bars", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+            v.canvas("p", ui.Size { w, h }) { mut g, _ =>
+                for i in 0..std.num.min<u64>(notes.len(), 250) {
+                    let n = notes[i]
+                    let up = if lane == 0 { n.vel.to_f32() / 127.0 } else { n.chance.to_f32() / 10.0 }
+                    let x = n.start.to_f32() * cw + std.num.min<f32>(cw * 0.5, 5.0)
+                    g.line(ui.canvas.Pt.new(x, h), ui.canvas.Pt.new(x, h - up * (h - 3.0)), ui.canvas.StrokeStyle { width: std.num.clamp<f32>(cw - 3.0, 2.0, 6.0), ink: if sy_sounds(n, pos) { c_text() } else if lane == 0 { c_blood() } else { sy_ink_pitch() } })
+                }
+            }
+        }
+        v.on_input { move ev =>
+            let x = ev.x / cw
+            let up = std.num.clamp<f32>(1.0 - ev.y / h, 0.0, 1.0)
+            match ev.kind {
+                .Down { button, clicks } => .Send(Msg.SyLane { phase: 0, x, up })
+                .Move => if held { .Send(Msg.SyLane { phase: 1, x, up }) } else { .Pass }
+                .Up { button } => if held { .Send(Msg.SyLane { phase: 2, x, up }) } else { .Pass }
+                .Cancel => if held { .Send(Msg.SyLane { phase: 3, x, up }) } else { .Pass }
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// The rows' names, a click on one plays it.
+priv fn sy_row_names(y: Synth, mut v: ui.View<Msg>, rows: Vec<u64>, rh: f32) {
+    v.col("names", ui.Box { w: .Fixed { pt: SY_NAMES }, h: .Fill }) { mut v =>
+        for i in 0..rows.len() {
+            let p = rows[i]
+            let root = p % 12 == 0
+            let st = v.style(ui.Style { radius: 4.0, corners: .Rounded, hover_bg: .Some(c_raised()), pressed_bg: .Some(c_blood_dim()), pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 } })
+            v.row_ix(i, ui.Box { w: .Fixed { pt: SY_NAMES - 4.0 }, h: .Fixed { pt: rh }, align: .Center, style: st }) { mut v =>
+                v.on_click(Msg.SyHear { pitch: p })
+                v.describe_click_label("Hear ${sy_note_name(y, p)}")
+                txt(mut v, "t", sy_note_name(y, p), if rh < 20.0 { 10.0 } else { 11.0 }, if root { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if root { c_text() } else { c_muted() })
+            }
+        }
+    }
+}
+
+/// Which of the notes sound at the playhead.
+pub fn sy_sounds(n: SyNote, pos: f32) -> bool { pos >= n.start.to_f32() && pos < (n.start + n.len).to_f32() }
+
+priv fn sy_grid(y: Synth, mut v: ui.View<Msg>, rows: Vec<u64>, w: f32, h: f32, cw: f32, rh: f32) {
+    let steps = sy_steps(y)
+    let st = v.style(ui.Style { bg: .Some(c_bg()), radius: 7.0, corners: .Rounded, clip_children: true })
+    let busy = y.doing != SY_IDLE
+    let notes = y.notes.clone()
+    let pos = y.pos
+    let list = rows.clone()
+    v.stack("grid", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        v.canvas("lines", ui.Size { w, h }) { mut g, _ =>
+            for i in 0..rows.len() {
+                // The key's own rows stand out, to find the way by.
+                if rows[i] % 12 == 0 { g.line(ui.canvas.Pt.new(0.0, (i.to_f32() + 0.5) * rh), ui.canvas.Pt.new(w, (i.to_f32() + 0.5) * rh), ui.canvas.StrokeStyle { width: rh, ink: c_side() }) }
+            }
+            for i in 1..rows.len() { g.line(ui.canvas.Pt.new(0.0, i.to_f32() * rh), ui.canvas.Pt.new(w, i.to_f32() * rh), ui.canvas.StrokeStyle { width: 1.0, ink: c_line().with_alpha(0.5) }) }
+            for c in 1..steps {
+                if steps > 64 && c % 2 == 1 { continue }
+                let ink = if c % 16 == 0 { c_faint() } else if c % 4 == 0 { c_line_strong() } else { c_line().with_alpha(0.55) }
+                g.line(ui.canvas.Pt.new(c.to_f32() * cw, 0.0), ui.canvas.Pt.new(c.to_f32() * cw, h), ui.canvas.StrokeStyle { width: 1.0, ink })
+            }
+        }
+        v.canvas("notes", ui.Size { w, h }) { mut g, _ =>
+            for k in 0..std.num.min<u64>(notes.len(), 250) {
+                let n = notes[k]
+                let row: Option<u64> = .None
+                for i in 0..list.len() { if list[i] == n.pitch { row = .Some(i) } }
+                let .Some(r) = row else { continue }
+                let my = (r.to_f32() + 0.5) * rh
+                let xa = n.start.to_f32() * cw + 1.0
+                let xb = (n.start + n.len).to_f32() * cw - 1.0
+                let lit = sy_sounds(n, pos)
+                // Louder notes are brighter, and ones that are left out now and then blue.
+                let ink = if lit { ui.Color.from_rgb(0xff6b7cu32, 1.0) } else { (if n.chance < 10 { sy_ink_pitch() } else { c_blood() }).with_alpha(0.42 + 0.58 * n.vel.to_f32() / 127.0) }
+                g.line(ui.canvas.Pt.new(xa, my), ui.canvas.Pt.new(xb, my), ui.canvas.StrokeStyle { width: std.num.max<f32>(rh - 3.0, 4.0), ink })
+            }
+        }
+        if pos >= 0.0 {
+            v.canvas("head", ui.Size { w, h }) { mut g, _ => g.line(ui.canvas.Pt.new(pos * cw, 0.0), ui.canvas.Pt.new(pos * cw, h), ui.canvas.StrokeStyle { width: 2.0, ink: c_text().with_alpha(0.85) }) }
+        }
+    }
+    v.on_input { move ev =>
+        let x = ev.x / cw
+        let row = ev.y / rh
+        let edge = 7.0 / cw
+        match ev.kind {
+            .Down { button, clicks } => match button {
+                .Left => .Send(Msg.SyDraw { phase: 0, right: false, x, row, edge })
+                .Right => .Send(Msg.SyDraw { phase: 0, right: true, x, row, edge })
+                _ => .Pass
+            }
+            .Move => if busy { .Send(Msg.SyDraw { phase: 1, right: false, x, row, edge }) } else { .Pass }
+            .Up { button } => if busy { .Send(Msg.SyDraw { phase: 2, right: false, x, row, edge }) } else { .Pass }
+            .Cancel => if busy { .Send(Msg.SyDraw { phase: 3, right: false, x, row, edge }) } else { .Pass }
+            .Wheel { dx, dy, precise } => .Send(Msg.SyLouder { x, row, dy, precise })
+            _ => .Pass
+        }
+    }
+}
+
+/// The file's name at the end of a path.
+pub fn name_of_path(path: str) -> str {
+    let last = path.clone()
+    for part in path.split("/") { if !part.is_empty() { last = "${part}" } }
+    for part in last.clone().split("\\") { if !part.is_empty() { last = "${part}" } }
+    last
+}

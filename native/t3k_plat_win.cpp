@@ -3,6 +3,8 @@
 
 #include "t3k_plat.h"
 
+#include "namb_paths.h"
+
 #include <windows.h>
 #include <bcrypt.h>
 #include <shellapi.h>
@@ -16,25 +18,8 @@
 
 namespace
 {
-std::wstring wide(const std::string& s)
-{
-  if (s.empty())
-    return std::wstring();
-  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
-  std::wstring w(size_t(n), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
-  return w;
-}
-
-std::string narrow(const std::wstring& w)
-{
-  if (w.empty())
-    return std::string();
-  const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
-  std::string s(size_t(n), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), s.data(), n, nullptr, nullptr);
-  return s;
-}
+using namb_paths::narrow;
+std::wstring wide(const std::string& s) { return namb_paths::widen(s); }
 
 std::wstring target(const std::string& account) { return L"org.namblood.tone3000/" + wide(account); }
 

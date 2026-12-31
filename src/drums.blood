@@ -394,7 +394,7 @@ pub fn draw_drums(s: App, mut v: ui.View<Msg>) {
             v.col("panel", ui.Box { w: .Fill, max_w: DRUM_W, h: .Fill, max_h: 640.0, style: panel_st }) { mut v =>
                 v.describe_dialog()
                 v.key(.Escape, ui.Mods {}, if s.drums.naming { Msg.DrumNaming { open: false } } else { Msg.DrumWindow { open: false } })
-                if !s.drums.naming && s.kedit.id == NO_KNOB { v.key(.Char { ch: 32u32 }, ui.Mods {}, Msg.DrumPlay) }
+                if !s.drums.naming && s.kedit.id == NO_KNOB { v.key(.Space, ui.Mods {}, Msg.DrumPlay) }
                 drum_header(s, mut v)
                 let rule = v.style(ui.Style { bg: .Some(c_line()) })
                 v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: rule })
@@ -442,7 +442,7 @@ priv fn drum_header(s: App, mut v: ui.View<Msg>) {
 }
 
 /// A header button: 32 points tall, lit (red) while what it stands for is on.
-priv fn drum_action(mut v: ui.View<Msg>, key: str, label: str, symbol: str, lit: bool, move msg: Msg) {
+pub fn drum_action(mut v: ui.View<Msg>, key: str, label: str, symbol: str, lit: bool, move msg: Msg) {
     let st = v.style(ui.Style {
         bg: .Some(if lit { c_blood_dim() } else { c_raised() })
         border_w: 1.0
@@ -542,8 +542,8 @@ priv fn drum_editor(s: App, mut v: ui.View<Msg>) {
             v.space()
             if d.naming {
                 v.row("name", ui.Box { w: .Fixed { pt: 200.0 } }) { mut v =>
-                    v.on_key(.Enter, ui.Mods {}, Msg.DrumSave)
                     v.field("groove_name", "Groove name", d.name_draft, ui.FieldSpec { h: .Fixed { pt: 30.0 } }) { move text => Msg.DrumNameDraft { text: move text } }
+                    v.on_key(.Enter, ui.Mods {}, Msg.DrumSave)
                 }
                 button(mut v, "save", "Save", .Primary, Msg.DrumSave)
                 link(mut v, "cancel", "Cancel", c_muted(), Msg.DrumNaming { open: false })

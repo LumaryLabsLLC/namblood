@@ -1,15 +1,14 @@
 // Both ends of the link in one process: an "editor" engine whose setters and finished changes
 // reach a "plugin" engine. make link-test
 #include "../native/namb.h"
+#include "nam_blood_clap.h"
+#include "test_sys.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
 
 static int failures = 0;
 #define CHECK(c, msg)                                                                                                 \
@@ -28,15 +27,17 @@ static void settle(void* srv, int ms)
   for (int i = 0; i < ms / 10; ++i)
   {
     namb_link_pump(srv);
-    usleep(10000);
+    test::sleep_ms(10);
   }
 }
 
 int main(int argc, char** argv)
 {
-  const std::string capture = argc > 1 ? argv[1] : "";
+  test::OwnHome home("namblood-link-test");
+  const std::string capture = argc > 1 ? home.copy(test::args(argc, argv)[1]) : "";
   void* plugin = namb_instance_new();
   void* srv = namb_link_serve(plugin, wake, nullptr, "Link Test DAW");
+  namb_link_set_synth(srv);
   char path[512] = {0};
   namb_link_path(srv, reinterpret_cast<uint8_t*>(path), sizeof(path) - 1);
 
@@ -49,6 +50,7 @@ int main(int argc, char** argv)
   char host[64] = {0};
   namb_link_host(reinterpret_cast<uint8_t*>(host), sizeof(host) - 1);
   CHECK(std::string(host) == "Link Test DAW", "and learns the DAW's name");
+  CHECK(namb_link_wants_synth() == 1, "and that it is the synth");
   CHECK(namb_audio_running() == 1, "the editor shows audio running (in the DAW)");
 
   namb_set_param(NAMB_P_OUTPUT_DB, -12.0);
@@ -72,7 +74,7 @@ int main(int argc, char** argv)
       namb_instance_use(editor);
       if (n == 1)
         break;
-      usleep(10000);
+      test::sleep_ms(10);
     }
     namb_instance_use(plugin);
     CHECK(namb_chain_count() == 1, "and the plugin loads it");
@@ -208,40 +210,125 @@ int main(int argc, char** argv)
   CHECK(pcell == 127 && pedited == 1, "with the editor's step (accent on the kick)");
   CHECK(std::fabs(namb_instance_get_param(plugin, NAMB_P_DRUM_TEMPO) - etempo) < 1e-9, "at the groove's tempo");
   CHECK(namb_instance_get_param(plugin, NAMB_P_DRUM_PLAY) > 0.5, "and the drums are on in the plugin");
+  // The synth: its knobs, a sound picked and notes drawn.
+  {
+    auto text = [](auto f) {
+      std::vector<uint8_t> t(65536);
+      return std::string(t.begin(), t.begin() + long(f(t.data(), t.size())));
+    };
+    auto state = [&] { return text([](uint8_t* b, size_t n) { return namb_synth_state(b, n); }); };
+    namb_instance_use(editor);
+    const std::string drawn = "0,4,3,100;8,8,7,90";
+    CHECK(namb_synth_pick(0, 5) == 0, "the editor picks a synth sound");
+    namb_synth_set_notes(reinterpret_cast<const uint8_t*>(drawn.data()), drawn.size());
+    namb_set_param(int(NAMB_P_SYNTH) + NAMB_SY_CUTOFF, 777.0);
+    namb_set_param(int(NAMB_P_SYNTH) + NAMB_SY_PLAY, 1.0);
+    const std::string mine = state();
+    settle(srv, 300);
+    namb_instance_use(plugin);
+    const std::string theirs = state();
+    namb_instance_use(editor);
+    CHECK(theirs == mine && mine.find("0,4,3,100;8,8,7,90") != std::string::npos, "and the plugin has the same synth");
+    CHECK(namb_instance_get_param(plugin, int(NAMB_P_SYNTH) + NAMB_SY_PLAY) > 0.5, "playing");
+    // It plays there, and the editor follows it.
+    namb_host_start(plugin, 48000, 128);
+    double pos = -1;
+    for (int i = 0; i < 20 && pos <= 0; ++i)
+    {
+      float in[128] = {0}, l[128], r[128];
+      namb_instance_use(plugin);
+      for (int k = 0; k < 60; ++k)
+        namb_host_process(plugin, in, l, r, 128);
+      namb_instance_use(editor);
+      settle(srv, 60);
+      pos = namb_meter(NAMB_M_SYNTH_POS);
+    }
+    CHECK(pos > 0 && namb_meter(NAMB_M_SYNTH_LEVEL) > 0, "the editor sees where it is");
+    namb_host_stop(plugin);
+    settle(srv, 100);
+    namb_set_param(int(NAMB_P_SYNTH) + NAMB_SY_PLAY, 0.0);
+    settle(srv, 200);
+  }
+  // Changed in the plugin by playing: the editor follows, and does not send it back.
+  {
+    settle(srv, 200);
+    namb_instance_use(editor);
+    namb_link_poll();
+    namb_instance_use(plugin);
+    const std::string played = "0,2,5,80;4,2,9,110";
+    namb_synth_set_notes(reinterpret_cast<const uint8_t*>(played.data()), played.size());
+    namb_link_push_synth(srv);
+    settle(srv, 200); // (both ends share this process: the change went out from the editor's too)
+    namb_instance_use(editor);
+    const int got = namb_link_poll();
+    std::string here(size_t(namb_synth_state(nullptr, 0)), ' ');
+    namb_synth_state(reinterpret_cast<uint8_t*>(here.data()), here.size());
+    CHECK((got & 8) && here.find(played) != std::string::npos, "what was played in the DAW shows in the editor");
+    test::sleep_ms(100);
+    CHECK(namb_link_pump(srv) == 0, "and is not sent back");
+    // The keys play the part picked in the editor.
+    namb_synth_part(2);
+    namb_synth_key(60, 100);
+    settle(srv, 200);
+    namb_instance_use(plugin);
+    CHECK(namb_synth_part(-1) == 2, "a key plays the part picked in the editor");
+    namb_instance_use(editor);
+    namb_synth_key(60, 0);
+    namb_synth_part(0);
+    settle(srv, 100);
+  }
   const int drum_echo = namb_link_pump(srv) & 2;
   (void)drum_echo;
 
   namb_instance_set_param(plugin, NAMB_P_TREBLE, 2.0); // automation in the DAW
   namb_link_push_param(srv, NAMB_P_TREBLE, 2.0);
-  usleep(200000);
+  test::sleep_ms(200);
   namb_instance_use(editor);
   bits = namb_link_poll();
   CHECK((bits & 1) && std::fabs(namb_get_param(NAMB_P_TREBLE) - 2.0) < 1e-9, "automation in the DAW shows in the editor");
-  usleep(100000);
+  test::sleep_ms(100);
   const int echo = namb_link_pump(srv);
   CHECK(echo == 0, "without echoing back as a change");
 
   // An editor that goes without a word (a crash) leaves no sample playing.
   {
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    std::strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
-    CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "another editor links");
-    const std::string line = "{\"t\":\"rf\",\"i\":1}\n";
-    CHECK(::write(fd, line.data(), line.size()) == ssize_t(line.size()), "and starts a sample");
+    bool ok = false;
+    const test::Sock fd = test::link(path, ok);
+    CHECK(ok, "another editor links");
+    CHECK(test::write(fd, "{\"t\":\"rf\",\"i\":1}\n"), "and starts a sample");
     settle(srv, 300);
     namb_instance_use(plugin);
     const int on = namb_riff_playing();
-    ::close(fd);
+    test::close(fd);
     settle(srv, 300);
     namb_instance_use(plugin);
     CHECK(on == 1 && namb_riff_playing() == -1, "which stops when it is gone");
     namb_instance_use(editor);
   }
 
+  // One that hangs, never reading: the plugin goes on as ever, and can be closed.
+  {
+    void* other = namb_instance_new();
+    void* s2 = namb_link_serve(other, wake, nullptr, "Link Test DAW");
+    char p2[512] = {0};
+    namb_link_path(s2, reinterpret_cast<uint8_t*>(p2), sizeof(p2) - 1);
+    bool ok = false;
+    const test::Sock fd = test::link(p2, ok);
+    settle(s2, 200);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 5000; ++i)
+      namb_link_push_state(s2);
+    namb_link_close(s2);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5000;
+    char msg[128];
+    std::snprintf(msg, sizeof msg, "an editor that hangs holds nothing up (%.2f ms a rig)", ms);
+    CHECK(ok && ms < 2.0, msg);
+    test::close(fd);
+    namb_instance_use(editor);
+  }
+
   namb_link_close(srv);
-  usleep(200000);
+  test::sleep_ms(200);
   namb_instance_use(editor);
   CHECK(namb_link_poll() & 2, "closing the plugin tells the editor to close");
   std::printf(failures ? "%d failed\n" : "all passed\n", failures);

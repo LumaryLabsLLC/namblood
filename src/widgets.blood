@@ -137,6 +137,12 @@ pub fn has_drawn_icon(name: str) -> bool {
         "folder.fill" => true
         "arrow.down.circle.fill" => true
         "info.circle.fill" => true
+        "arrow.left" => true
+        "arrow.right" => true
+        "arrow.up" => true
+        "arrow.down" => true
+        "plus.square.on.square" => true
+        "trash" => true
         _ => false
     }
 }
@@ -261,6 +267,36 @@ pub fn paint_icon(mut g: ui.canvas.Ctx, name: str, ink: ui.Color, d: f32, stroke
             iline(mut g, d, st, [12.0, 11.0, 12.0, 16.5])
             iline(mut g, d, st, [12.0, 7.5, 12.0, 7.6])
         }
+        "arrow.left" => {
+            iline(mut g, d, st, [20.0, 12.0, 4.0, 12.0])
+            iline(mut g, d, st, [10.0, 6.0, 4.0, 12.0, 10.0, 18.0])
+        }
+        "arrow.right" => {
+            iline(mut g, d, st, [4.0, 12.0, 20.0, 12.0])
+            iline(mut g, d, st, [14.0, 6.0, 20.0, 12.0, 14.0, 18.0])
+        }
+        "arrow.up" => {
+            iline(mut g, d, st, [12.0, 20.0, 12.0, 4.0])
+            iline(mut g, d, st, [6.0, 10.0, 12.0, 4.0, 18.0, 10.0])
+        }
+        "arrow.down" => {
+            iline(mut g, d, st, [12.0, 4.0, 12.0, 20.0])
+            iline(mut g, d, st, [6.0, 14.0, 12.0, 20.0, 18.0, 14.0])
+        }
+        "plus.square.on.square" => {
+            // A square with a plus, and the corner of the one behind it.
+            iline(mut g, d, st, [8.5, 8.5, 21.0, 8.5, 21.0, 21.0, 8.5, 21.0, 8.5, 8.5])
+            iline(mut g, d, st, [14.75, 11.5, 14.75, 18.0])
+            iline(mut g, d, st, [11.5, 14.75, 18.0, 14.75])
+            iline(mut g, d, st, [5.5, 15.5, 3.0, 15.5, 3.0, 3.0, 15.5, 3.0, 15.5, 5.5])
+        }
+        "trash" => {
+            iline(mut g, d, st, [4.0, 6.5, 20.0, 6.5])
+            iline(mut g, d, st, [9.0, 6.5, 9.0, 3.5, 15.0, 3.5, 15.0, 6.5])
+            iline(mut g, d, st, [6.0, 6.5, 7.0, 20.5, 17.0, 20.5, 18.0, 6.5])
+            iline(mut g, d, st, [10.0, 10.5, 10.0, 16.5])
+            iline(mut g, d, st, [14.0, 10.5, 14.0, 16.5])
+        }
         _ => {}
     }
 }
@@ -384,7 +420,7 @@ pub fn knob_inline(mut v: ui.View<Msg>, edit: KnobEdit, key: str, label: str, sh
 }
 
 /// A knob's dial: drag up and down to turn it, click to step it.
-priv fn knob_dial(mut v: ui.View<Msg>, id: u64, ratio: f32, lit: bool, ink: ui.Color, size: f32) {
+pub fn knob_dial(mut v: ui.View<Msg>, id: u64, ratio: f32, lit: bool, ink: ui.Color, size: f32) {
     v.stack("dial", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
         v.canvas("paint", ui.Size { w: size, h: size }) { mut c, _ => paint_knob(ratio, lit, ink, mut c) }
         let grab = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
@@ -416,10 +452,12 @@ priv fn knob_field(mut v: ui.View<Msg>, edit: KnobEdit, id: u64, shown: str, lit
         pad: ui.Insets.xy(2.0, 0.0)
     })
     v.row("val", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 } }) { mut v =>
-        v.on_key(.Enter, ui.Mods {}, Msg.CommitKnob)
-        v.on_key(.Escape, ui.Mods {}, Msg.CancelKnob)
         let f = if editing { edit.field.clone() } else { ui.TextField { value: shown.clone() } }
         v.text_field("value", shown, f, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: fst }) { move change => Msg.KnobField { id, change: FieldEdit { change: move change } } }
+        if editing {
+            v.on_key(.Enter, ui.Mods {}, Msg.CommitKnob)
+            v.on_key(.Escape, ui.Mods {}, Msg.CancelKnob)
+        }
     }
 }
 

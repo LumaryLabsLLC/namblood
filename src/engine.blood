@@ -32,8 +32,11 @@ pub extern service Namb {
     fn window_size(w: f64, h: f64) -> i32 = "namb_window_size"
     fn file_dialog(mode: i32, title: [u8], exts: [u8], dir: [u8], name: [u8], mut buf: [u8]) -> i64 = "namb_file_dialog"
     fn ui_zoom() -> i32 = "namb_ui_zoom"
+    fn synth_board(which: i32) -> i32 = "namb_synth_board"
+    fn set_synth_board(octaves: i32, low: i32, height: i32) = "namb_set_synth_board"
     fn update_auto() -> i32 = "namb_update_auto"
     fn update_set_auto(on: i32) = "namb_update_set_auto"
+    fn note_app() = "namb_note_app"
     fn update_check(version: [u8], force: i32) -> i32 = "namb_update_check"
     fn update_state() -> i32 = "namb_update_state"
     fn update_info(mut buf: [u8]) -> u64 = "namb_update_info"
@@ -121,6 +124,27 @@ pub extern service Namb {
     fn drum_sound_clear(lane: i32) = "namb_drum_sound_clear"
     fn drum_sound_folder(dir: [u8]) -> i32 = "namb_drum_sound_folder"
     fn drum_sounds(mut buf: [u8]) -> u64 = "namb_drum_sounds"
+    // The looping synth (synth.blood). `which`: 0 its sounds, 1 its loops, 2 its sets. What follows
+    // is about the part last shown with `synth_part`.
+    fn synth_part(part: i32) -> i32 = "namb_synth_part"
+    fn synth_key(note: i32, vel: i32) = "namb_synth_key"
+    fn synth_take() -> i32 = "namb_synth_take"
+    fn synth_export(kind: i32, path: [u8]) -> i32 = "namb_synth_export"
+    fn link_wants_synth() -> i32 = "namb_link_wants_synth"
+    fn synth_notes(mut buf: [u8]) -> u64 = "namb_synth_notes"
+    fn synth_set_notes(text: [u8]) = "namb_synth_set_notes"
+    fn synth_scales(mut buf: [u8]) -> u64 = "namb_synth_scales"
+    fn synth_list(which: i32, mut buf: [u8]) -> u64 = "namb_synth_list"
+    fn synth_current(which: i32) -> i32 = "namb_synth_current"
+    fn synth_name(which: i32, mut buf: [u8]) -> u64 = "namb_synth_name"
+    fn synth_edited(which: i32) -> i32 = "namb_synth_edited"
+    fn synth_pick(which: i32, index: i32) -> i32 = "namb_synth_pick"
+    fn synth_save(which: i32, name: [u8]) -> i32 = "namb_synth_save"
+    fn synth_delete(which: i32, index: i32) -> i32 = "namb_synth_delete"
+    fn synth_surprise(which: i32) = "namb_synth_surprise"
+    fn synth_play_note(pitch: i32) = "namb_synth_play_note"
+    fn synth_state(mut buf: [u8]) -> u64 = "namb_synth_state"
+    fn synth_state_apply(text: [u8]) -> i32 = "namb_synth_state_apply"
     fn midi_open() -> i32 = "namb_midi_open"
     fn midi_sources(mut buf: [u8]) -> u64 = "namb_midi_sources"
     fn midi_count() -> i32 = "namb_midi_count"
@@ -159,6 +183,8 @@ pub const P_TUNER_MUTE: u64 = 18
 pub const P_TUNER_REF: u64 = 19
 pub const P_METRO: u64 = 20
 pub const P_METRO_DB: u64 = 21
+/// + SY_* (synth.blood): the looping synth's settings.
+pub const P_SYNTH: u64 = 123
 
 // Per-block parameter ids, as in `namb.h`.
 pub const B_ENABLED: i32 = 0
@@ -181,7 +207,9 @@ pub const ROWS: u64 = 4
 pub const COLS: u64 = 8
 /// The drums' own chain: a row below the grid that the drum machine plays through.
 pub const DRUM_ROW: u64 = 4
-pub const MAX_BLOCKS: u64 = 40
+/// And the synth's, below that.
+pub const SYNTH_ROW: u64 = 5
+pub const MAX_BLOCKS: u64 = 48
 
 // Routing ids, as in `namb.h`.
 pub const R_LEVEL_DB: u64 = 0
@@ -215,6 +243,10 @@ pub const M_TUNER_HZ: i32 = 12
 pub const M_TUNER_DB: i32 = 13
 pub const M_METRO_BEAT: i32 = 14
 pub const M_MIDI_VERSION: i32 = 15
+pub const M_SYNTH_POS: i32 = 16
+pub const M_SYNTH_LEVEL: i32 = 17
+pub const M_SYNTH_CUTOFF: i32 = 18
+pub const M_SYNTH_ENV: i32 = 19
 
 priv const TEXT_CAP: u64 = 8192
 
@@ -246,6 +278,13 @@ pub fn pedal_live_text() -> str needs { Namb } { read_text { mut b => Namb.pedal
 /// What `pedal_look` found, once; empty until then.
 pub fn pedal_looked_text() -> str needs { Namb } { read_long_text { mut b => Namb.pedal_looked(mut b) } }
 pub fn pedal_report_text(text: str) -> str needs { Namb } { read_long_text { mut b => Namb.pedal_examine(std.bytes.of_str(text), mut b) } }
+
+pub fn synth_notes_text() -> str needs { Namb } { read_text { mut b => Namb.synth_notes(mut b) } }
+pub fn synth_scales_text() -> str needs { Namb } { read_text { mut b => Namb.synth_scales(mut b) } }
+pub fn synth_list_text(which: u64) -> str needs { Namb } { read_long_text { mut b => Namb.synth_list(which.to_i32(), mut b) } }
+pub fn synth_name_text(which: u64) -> str needs { Namb } { read_text { mut b => Namb.synth_name(which.to_i32(), mut b) } }
+/// All of the synth but whether it plays, to go back to.
+pub fn synth_state_text() -> str needs { Namb } { read_long_text { mut b => Namb.synth_state(mut b) } }
 
 /// Paths from the native file picker (Linux), one per line: `.None` when cancelled or when
 /// there is no picker.

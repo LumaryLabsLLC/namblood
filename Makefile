@@ -73,7 +73,7 @@ riffs:
 release:
 	sh tools/release.sh
 
-.PHONY: circuit-test release drumkit riffs plugin-deps plugin plugin-install plugin-test link-test all lib run app cli test clean deps
+.PHONY: synth-test circuit-test release drumkit riffs plugin-deps plugin plugin-install plugin-test plugin-validate link-test all lib run app cli test clean deps
 
 all: $(APP_BIN)
 
@@ -107,7 +107,7 @@ $(OBJDIR)/nam/%.o: $(NAM)/NAM/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(OBJDIR)/namb_engine.o: native/namb_engine.cpp native/namb.h native/namb_drums.h native/namb_paths.h native/namb_logo.h native/namb_circuit.h native/namb_pedals.h native/namb_scope.h
+$(OBJDIR)/namb_engine.o: native/namb_engine.cpp native/namb.h native/namb_drums.h native/namb_synth.h native/namb_paths.h native/namb_logo.h native/namb_circuit.h native/namb_pedals.h native/namb_scope.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -172,44 +172,74 @@ app: $(APP_BIN)
 	codesign --force $(SIGN_FLAGS) --sign "$(SIGN_ID)" --entitlements assets/namblood.entitlements "$(APP)"
 	@echo "built $(APP)"
 
-# The plugin: CLAP, VST3 and AU (build/plugin/plugins). Needs make plugin-deps once.
-plugin: $(LIB)
+# The plugins (build/plugin/plugins): CLAP, VST3 and on macOS AU, each with the effect and the
+# synth. Needs make plugin-deps once.
+PLUGDIR := build/plugin/plugins
+plugin: lib
 	@test -d third_party/clap-wrapper/src || $(MAKE) plugin-deps
-	cmake -S plugin -B build/plugin -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release >/dev/null
+	cmake -S plugin -B build/plugin -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=$(CXX) -DCMAKE_C_COMPILER=$(CC) >/dev/null
 	cmake --build build/plugin -j 10
-	@mkdir -p "build/plugin/plugins/NAM Blood.component/Contents/Resources"
-	cp plugin/resources/NAMBlood-icon.png "build/plugin/plugins/NAM Blood.component/Contents/Resources/"
-	@for p in "NAM Blood.clap" "NAM Blood.vst3" "NAM Blood.component"; do mkdir -p "build/plugin/plugins/$$p/Contents/Resources"; for a in drums riffs; do rm -rf "build/plugin/plugins/$$p/Contents/Resources/$$a"; cp -R assets/$$a "build/plugin/plugins/$$p/Contents/Resources/$$a"; done; done
+ifeq ($(UNAME),Darwin)
+	@mkdir -p "$(PLUGDIR)/NAM Blood.component/Contents/Resources"
+	cp plugin/resources/NAMBlood-icon.png "$(PLUGDIR)/NAM Blood.component/Contents/Resources/"
+	@for p in "NAM Blood.clap" "NAM Blood.vst3" "NAM Blood.component"; do mkdir -p "$(PLUGDIR)/$$p/Contents/Resources"; for a in drums riffs; do rm -rf "$(PLUGDIR)/$$p/Contents/Resources/$$a"; cp -R assets/$$a "$(PLUGDIR)/$$p/Contents/Resources/$$a"; done; done
 	@# The AU's component list comes from clap-wrapper's build helper; a relink can drop it.
-	cp build/plugin/nam-blood_auv2-build-helper-output/auv2_Info.plist "build/plugin/plugins/NAM Blood.component/Contents/Info.plist"
-	@for p in "NAM Blood.clap" "NAM Blood.vst3" "NAM Blood.component"; do codesign --force $(SIGN_FLAGS) --sign "$(SIGN_ID)" "build/plugin/plugins/$$p"; done
-	@echo "built build/plugin/plugins"
+	cp build/plugin/nam-blood_auv2-build-helper-output/auv2_Info.plist "$(PLUGDIR)/NAM Blood.component/Contents/Info.plist"
+	@for p in "NAM Blood.clap" "NAM Blood.vst3" "NAM Blood.component"; do codesign --force $(SIGN_FLAGS) --sign "$(SIGN_ID)" "$(PLUGDIR)/$$p"; done
+else
+	@# A CLAP is one file on Linux: it goes in a folder of its own, with its sounds beside it.
+	@mkdir -p "$(PLUGDIR)/CLAP/NAM Blood" "$(PLUGDIR)/NAM Blood.vst3/Contents/Resources"
+	cp "$(PLUGDIR)/NAM Blood.clap" "$(PLUGDIR)/CLAP/NAM Blood/NAM Blood.clap"
+	@for d in "$(PLUGDIR)/CLAP/NAM Blood" "$(PLUGDIR)/NAM Blood.vst3/Contents/Resources"; do rm -rf "$$d/drums" "$$d/riffs"; cp -R assets/drums assets/riffs plugin/resources/NAMBlood-icon.png "$$d/"; done
+endif
+	@echo "built $(PLUGDIR)"
 
-# Copies the plugins to ~/Library/Audio/Plug-Ins, where DAWs look for them.
+# Copies the plugins to where DAWs look for them.
 plugin-install: plugin
+ifeq ($(UNAME),Darwin)
 	@for d in CLAP VST3 Components; do mkdir -p ~/Library/Audio/Plug-Ins/$$d; done
 	rm -rf ~/Library/Audio/Plug-Ins/CLAP/"NAM Blood.clap" ~/Library/Audio/Plug-Ins/VST3/"NAM Blood.vst3" ~/Library/Audio/Plug-Ins/Components/"NAM Blood.component"
-	cp -R "build/plugin/plugins/NAM Blood.clap" ~/Library/Audio/Plug-Ins/CLAP/
-	cp -R "build/plugin/plugins/NAM Blood.vst3" ~/Library/Audio/Plug-Ins/VST3/
-	cp -R "build/plugin/plugins/NAM Blood.component" ~/Library/Audio/Plug-Ins/Components/
+	cp -R "$(PLUGDIR)/NAM Blood.clap" ~/Library/Audio/Plug-Ins/CLAP/
+	cp -R "$(PLUGDIR)/NAM Blood.vst3" ~/Library/Audio/Plug-Ins/VST3/
+	cp -R "$(PLUGDIR)/NAM Blood.component" ~/Library/Audio/Plug-Ins/Components/
 	@killall -9 AudioComponentRegistrar 2>/dev/null || true
+else
+	@mkdir -p ~/.clap ~/.vst3
+	rm -rf ~/.clap/"NAM Blood" ~/.vst3/"NAM Blood.vst3"
+	cp -R "$(PLUGDIR)/CLAP/NAM Blood" ~/.clap/
+	cp -R "$(PLUGDIR)/NAM Blood.vst3" ~/.vst3/
+endif
 	@echo "installed; restart your DAW (or rescan plugins) to see NAM Blood"
 
 # Loads the built .clap in a small test host: make plugin-test CAPTURE=/path/to/capture.nam
 CAPTURE ?=
-build/plugin/test_host: plugin/test_host.cpp
-	$(CXX) -std=c++20 -O2 -Ithird_party/clap/include $< -o $@
+ifeq ($(UNAME),Darwin)
+CLAP_BUILT := $(PLUGDIR)/NAM Blood.clap
+else
+CLAP_BUILT := $(PLUGDIR)/CLAP/NAM Blood/NAM Blood.clap
+endif
+build/plugin/test_host: plugin/test_host.cpp plugin/test_sys.h native/namb.h
+	$(CXX) -std=c++20 -O2 -Ithird_party/clap/include $< -o $@ $(if $(filter Linux,$(UNAME)),-ldl)
 
 # Both ends of the plugin link in one process: make link-test CAPTURE=/path/to/capture.nam
-build/link_test: plugin/link_test.cpp $(LIB)
-	$(CXX) -std=c++20 -stdlib=libc++ -O2 $< $(LIB) $(FRAMEWORKS) -o $@
+build/link_test: plugin/link_test.cpp plugin/test_sys.h $(LIB)
+	$(CXX) -std=c++20 $(STDLIB) -O2 $< $(LIB) $(FRAMEWORKS) -o $@
 
 link-test: build/link_test
 	build/link_test "$(CAPTURE)"
 
+# Steinberg's own check of the VST3, both plugins in it: make plugin-validate
+build/validator/bin/Release/validator:
+	cmake -S third_party/vst3sdk -B build/validator -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=$(CXX) -DCMAKE_C_COMPILER=$(CC) -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+	  -DSMTG_ENABLE_VSTGUI_SUPPORT=OFF -DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF -DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=ON -DSMTG_RUN_VST_VALIDATOR=OFF >/dev/null
+	cmake --build build/validator -j 10 --target validator
+
+plugin-validate: plugin build/validator/bin/Release/validator
+	build/validator/bin/Release/validator "$(PLUGDIR)/NAM Blood.vst3"
+
 plugin-test: plugin build/plugin/test_host
 	@test -n "$(CAPTURE)" || (echo "give a capture: make plugin-test CAPTURE=/path/to/capture.nam" && false)
-	build/plugin/test_host "build/plugin/plugins/NAM Blood.clap" "$(CAPTURE)"
+	build/plugin/test_host "$(CLAP_BUILT)" "$(CAPTURE)"
 
 # The pedal circuit engine: against theory, and with circuits wired at random.
 build/circuit_test: native/circuit_test.cpp native/namb_circuit.h native/namb_pedals.h
@@ -218,6 +248,19 @@ build/circuit_test: native/circuit_test.cpp native/namb_circuit.h native/namb_pe
 
 build/pedal_test: native/pedal_test.cpp $(LIB)
 	$(CXX) -std=c++20 $(STDLIB) -O2 -Inative $< $(LIB) $(FRAMEWORKS) -o $@
+
+build/synth_test: native/synth_test.cpp native/namb_synth.h
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+build/synth_rig_test: native/synth_rig_test.cpp $(LIB)
+	$(CXX) -std=c++20 $(STDLIB) -O2 $< $(LIB) $(FRAMEWORKS) -o $@
+
+# The looping synth: its sounds and timing on their own, then in the whole engine.
+synth-test: build/synth_test build/synth_rig_test
+	./build/synth_test
+	@rm -rf build/synth_home && mkdir -p build/synth_home
+	HOME=$(CURDIR)/build/synth_home ./build/synth_rig_test
 
 circuit-test: build/circuit_test build/pedal_test
 	./build/circuit_test

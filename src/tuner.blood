@@ -190,6 +190,8 @@ pub fn draw_tuner(s: App, mut v: ui.View<Msg>) {
             v.col("panel", ui.Box { w: .Fixed { pt: TUNER_W }, style: panel_st }) { mut v =>
                 v.describe_dialog()
                 v.key(.Escape, ui.Mods {}, Msg.TunerWindow { open: false })
+                // The window under it doesn't hear its shortcut now.
+                v.key(.Char { ch: 116u32 }, ui.Mods { cmd: true }, Msg.TunerWindow { open: false })
                 // Header.
                 v.row("head", ui.Box { align: .Center, gap: 14.0, h: .Fixed { pt: 64.0 }, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
                     v.col("title", ui.Box { gap: 2.0, w: .Hug }) { mut v =>

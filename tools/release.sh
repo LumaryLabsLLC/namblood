@@ -116,7 +116,8 @@ Copy the one your DAW uses (or all three):
   NAM Blood.vst3       ->  ~/Library/Audio/Plug-Ins/VST3/
   NAM Blood.component  ->  ~/Library/Audio/Plug-Ins/Components/   (Audio Unit: Logic, GarageBand)
 
-Then restart your DAW, or rescan its plugins.
+Then restart your DAW, or rescan its plugins. Each one has two plugins in it: NAM Blood, an effect
+for your guitar, and NAM Blood Synth, an instrument you play from a MIDI track.
 TXT
 (cd "$OUT" && ditto -c -k --keepParent "$(basename "$PSTAGE")" "$(basename "$PLUGZIP")")
 rm -rf "$PSTAGE" "$OUT/notary.json"
